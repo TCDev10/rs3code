@@ -4,6 +4,7 @@ import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
 import {
   draftRuntimeModeLimitsInstance,
@@ -1358,10 +1359,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useLayoutEffect(() => {
     hiddenThreadRef.current = hiddenThread;
   });
+  // The window that shows this composer: a thread pop-out's keys and focus are its own.
+  const view = useOwnerWindow();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to keydown, window blur and the desktop paste-as-text event to arm plain-text paste
   useEffect(() => {
     // A background composer listens on its own form, so it never hears the main composer's keys.
-    const target: EventTarget | null = backgroundThread ? composerFormRef.current : window;
+    const target: EventTarget | null = backgroundThread ? composerFormRef.current : view;
     if (target === null) return;
     const armPasteAsTextShortcut = () => {
       // Electron's menu action can precede paste; browsers deliver keydown first.
@@ -1383,7 +1386,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       pasteAsTextShortcutUntilRef.current = 0;
     };
     const onDesktopPasteAsText = () => {
-      const activeElement = document.activeElement;
+      const activeElement = view.document.activeElement;
       const blocksPasteToFocus =
         activeElement instanceof Element &&
         activeElement.closest(
@@ -1400,13 +1403,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     target.addEventListener(DESKTOP_PASTE_AS_TEXT_EVENT, onDesktopPasteAsText);
     target.addEventListener("keydown", onKeyDown, true);
     // An arm lasts a second, so a background composer can skip the window blur reset.
-    if (!backgroundThread) window.addEventListener("blur", onBlur);
+    if (!backgroundThread) view.addEventListener("blur", onBlur);
     return () => {
       target.removeEventListener(DESKTOP_PASTE_AS_TEXT_EVENT, onDesktopPasteAsText);
       target.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("blur", onBlur);
+      view.removeEventListener("blur", onBlur);
     };
-  }, [backgroundThread]);
+  }, [backgroundThread, view]);
 
   const composerSendState = deriveComposerSendState({
     prompt,
@@ -2365,7 +2368,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     disabled: dictationDisabled,
     terminalOpen,
     modelPickerOpen: isComposerModelPickerOpen,
-    ...(backgroundThread ? { targetRef: composerFormRef } : {}),
+    // The chord is heard on the main window, so a pop-out's composer takes it only with focus.
+    ...(backgroundThread || view !== window ? { targetRef: composerFormRef } : {}),
   });
   // The mic shares the send button's pill. A pending question's text Submit stays apart from it.
   // Either way its status floats above it, so no dictation state moves the footer.
