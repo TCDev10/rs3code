@@ -1,4 +1,4 @@
-import { useFocusEffect } from "@react-navigation/native";
+import { StackActions, useFocusEffect, useRoute } from "@react-navigation/native";
 import { useCallback, useEffect, useRef } from "react";
 import {
   voiceInputBlocksSubmission,
@@ -6,6 +6,8 @@ import {
 } from "@t3tools/client-runtime/voice-input";
 
 import type { ComposerEditorSelection } from "../../components/ComposerEditor";
+import { rootNavigationRef } from "../../lib/rootNavigation";
+import { isNewTaskDraftKey } from "../../state/new-task-draft-key";
 import { useGlobalVoiceInput } from "./VoiceInputProvider";
 import { createVoiceInputTarget } from "./voiceInputSession";
 
@@ -23,6 +25,7 @@ export function useVoiceInputController(input: {
 }) {
   const global = useGlobalVoiceInput();
   const { session } = global;
+  const route = useRoute();
   const latestInput = useRef(input);
   // oxlint-disable-next-line react/refs -- Transcription finishes asynchronously and must reach the composer's current selection setter, not the one captured at start.
   latestInput.current = input;
@@ -46,22 +49,44 @@ export function useVoiceInputController(input: {
 
   const start = useCallback(() => {
     const captured = latestInput.current;
-    if (!captured.ownerKey || captured.disabled) return;
+    const { ownerKey } = captured;
+    if (!ownerKey || captured.disabled) return;
+    const ownsDraft = () => mounted.current && latestInput.current.ownerKey === ownerKey;
     void session.start({
       ...createVoiceInputTarget(
-        captured.ownerKey,
+        ownerKey,
         captured.readDraftMessage,
         (text, selection) => {
           captured.onChangeDraftMessage(text);
-          if (mounted.current && latestInput.current.ownerKey === captured.ownerKey) {
+          if (ownsDraft()) {
             latestInput.current.onChangeSelection(selection);
           }
         },
         captured.selection,
       ),
       label: captured.label,
+      open: () => {
+        // The inspector's private stack can still report its thread after the pane closes.
+        const root = rootNavigationRef.getRootState();
+        if (!root) return;
+        const { routes, index } = root;
+        // Inspector changes replace params, while sidebar selection can reuse a key for another draft.
+        const at = routes.findIndex(
+          (entry) => entry.key === route.key && (entry.params === route.params || ownsDraft()),
+        );
+        if (at !== -1) {
+          if (at !== index) rootNavigationRef.dispatch(StackActions.pop(index - at));
+          return;
+        }
+        // Project picker routes create a new draft unless we reopen the one they created.
+        const params =
+          route.name === "Thread" && isNewTaskDraftKey(ownerKey)
+            ? { draft: { draftId: ownerKey } }
+            : route.params;
+        rootNavigationRef.dispatch(StackActions.push(route.name, params));
+      },
     });
-  }, [session]);
+  }, [route.key, route.name, route.params, session]);
   const owns = global.ownerKey === input.ownerKey;
   const state = owns ? global.state : IDLE_STATE;
   const isBusy = voiceInputBlocksSubmission(state);
