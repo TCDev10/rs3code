@@ -3,7 +3,12 @@ import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-m
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
-import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import {
   isAttachmentOnlyBootstrapPrompt,
@@ -25,6 +30,7 @@ import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
+import { useEnvironmentScope } from "../../state/server.ts";
 import {
   beginQueuedRunEdit,
   removeQueuedRun,
@@ -80,6 +86,8 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const [resuming, setResuming] = useState(false);
   const [failure, setFailure] = useState<{ reason: string; move?: boolean } | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
+  const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
   const editBlockedReason = queuedRunEditBlockedReason(
     { openQuestionCount: pendingRequests?.userInputs.length ?? 0 },
     m,
@@ -125,9 +133,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       uikit().dismissSheet();
       return;
     }
-    const beforeRunId = queuedRunMoves(queuedRuns, index).find(
-      ({ id }) => id === action,
-    )?.beforeRunId;
+    const beforeRunId = movesFor(index).find(({ id }) => id === action)?.beforeRunId;
     if (action !== "steer" && action !== "remove" && beforeRunId === undefined) return;
     if (action === "steer" && workspaceMissing) return;
     setBusyRunId(runId);
@@ -266,7 +272,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                           },
                         ]
                       : []),
-                    ...queuedRunMoves(queuedRuns, index, m).map(({ id, title, beforeRunId }) => ({
+                    ...movesFor(index).map(({ id, title, beforeRunId }) => ({
                       id,
                       title,
                       systemImage: id === "moveUp" ? "chevron.up" : "chevron.down",

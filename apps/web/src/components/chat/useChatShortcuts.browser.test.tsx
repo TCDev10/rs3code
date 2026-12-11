@@ -5,7 +5,7 @@ import {
   type KeybindingCommand,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -14,11 +14,14 @@ import {
   compileResolvedKeybindingsConfig,
   DEFAULT_RESOLVED_KEYBINDINGS,
 } from "@t3tools/shared/keybindings";
+import { isEditableFocused } from "~/lib/editableFocus";
+import { OwnerWindowContext } from "~/lib/ownerWindow";
 import { isPreviewFocused } from "~/lib/previewFocus";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { render } from "../../../test/render";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import type { ChatComposerHandle } from "./ChatComposer";
+import { ComposerStashMenu } from "./ComposerStashMenu";
 import { useAssistantCitationTarget } from "./useAssistantCitationTarget";
 import { useChatShortcuts } from "./useChatShortcuts";
 
@@ -208,9 +211,10 @@ function SideChat(props: {
     composerElement,
     keybindings: sideChatKeybindings,
     scriptKeybindings: [],
-    getShortcutContext: () => ({
+    getShortcutContext: (target) => ({
       ...shortcutContext,
       previewFocus: isPreviewFocused(),
+      editableFocus: isEditableFocused(target),
       composerEmpty: true,
       composerFocus:
         composerElement?.ownerDocument.activeElement?.getAttribute("aria-label") ===
@@ -276,28 +280,52 @@ it("stops its own thread from a thread pop-out window", async () => {
   const stops: string[] = [];
   function PopOut() {
     const [frame, setFrame] = useState<HTMLIFrameElement | null>(null);
+    const [open, setOpen] = useState(true);
+    const composerFormRef = useRef<HTMLFormElement>(null);
     const body = frame?.contentDocument?.body;
     return (
       <>
         <iframe title="Pop-out" sandbox="allow-same-origin" ref={setFrame} />
-        {body && createPortal(<SideChat toggles={[]} stops={stops} />, body)}
+        {body &&
+          createPortal(
+            <OwnerWindowContext value={frame.contentWindow}>
+              <form ref={composerFormRef}>
+                <SideChat toggles={[]} stops={stops} />
+              </form>
+              {open && (
+                <ComposerStashMenu
+                  composerFormRef={composerFormRef}
+                  entries={[]}
+                  stashShortcutLabel={null}
+                  onClose={() => setOpen(false)}
+                  onRestore={() => {}}
+                  onDelete={() => {}}
+                />
+              )}
+            </OwnerWindowContext>,
+            body,
+          )}
       </>
     );
   }
   await using screen = await render(<PopOut />, options);
 
   const frame = screen.getByTitle("Pop-out").element() as HTMLIFrameElement;
-  frame.contentDocument?.querySelector<HTMLElement>("[aria-label='Side chat composer']")?.focus();
+  const popout = frame.contentDocument!;
+  const composer = popout.querySelector<HTMLElement>("[aria-label='Side chat composer']")!;
+  composer.focus();
   await userEvent.keyboard("{Control>}{Shift>}X{/Shift}{/Control}");
 
   expect(stops).toEqual(["stop"]);
 
-  const stash = frame.contentDocument!.createElement("div");
-  stash.dataset.composerStashDrawer = "true";
-  frame.contentDocument!.body.append(stash);
+  expect(popout.querySelector("[data-composer-stash-drawer]")).not.toBeNull();
+  await userEvent.keyboard("{Escape}");
+  expect(popout.querySelector("[data-composer-stash-drawer]")).toBeNull();
+  expect(stops).toEqual(["stop"]);
+  popout.querySelector<HTMLElement>("[aria-label='Side chat find']")!.focus();
   await userEvent.keyboard("{Escape}");
   expect(stops).toEqual(["stop"]);
-  stash.remove();
+  composer.focus();
   await userEvent.keyboard("{Escape}");
   expect(stops).toEqual(["stop", "stop"]);
 });

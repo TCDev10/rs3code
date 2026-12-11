@@ -210,6 +210,7 @@ import {
   composerContextRecordsFromDraft,
 } from "../composerContextPresentation";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import {
   collectInlineContextIds,
   type ComposerContextReference,
@@ -4436,11 +4437,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
     },
   );
-  const stopShortcutLabel = backgroundThread
-    ? null
-    : shortcutLabelForCommand(keybindings, "thread.stop", {
-        context: { composerEmpty: true, turnRunning: true },
-      });
+  const view = useOwnerWindow();
+  const stopShortcutLabel =
+    backgroundThread && view === window
+      ? null
+      : shortcutLabelForCommand(keybindings, "thread.stop", {
+          context: { composerEmpty: true, turnRunning: true },
+        });
   const composerForm = (
     <form
       ref={composerFormRef}
