@@ -457,6 +457,9 @@ const make = Effect.gen(function* () {
   const attempt = <A>(operation: string, run: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({ try: run, catch: (cause) => speechError(operation, cause) });
 
+  // A failed load or discarded stream can also leave no model to start the idle timer.
+  const releaseIfUnloaded = Effect.suspend(() => (model ? Effect.void : cleanupTagger.release));
+
   // The busy slot is released by a finalizer, so interrupting the fiber frees it at
   // once instead of waiting for native work that may never settle.
   const exclusive = <A, E, R>(
@@ -471,6 +474,7 @@ const make = Effect.gen(function* () {
         const gate = Promise.withResolvers<void>();
         activeOperation = gate.promise;
         return restore(effect).pipe(
+          Effect.ensuring(releaseIfUnloaded),
           Effect.ensuring(
             Effect.sync(() => {
               if (activeOperation === gate.promise) activeOperation = undefined;
@@ -664,6 +668,7 @@ const make = Effect.gen(function* () {
             ),
           ),
       }),
+      Effect.onError(() => (activeOperation ? Effect.void : releaseIfUnloaded)),
       Effect.forkIn(scope),
     );
     yield* Fiber.join(load).pipe(
@@ -825,6 +830,7 @@ const make = Effect.gen(function* () {
           released.resolve();
         }),
     );
+    yield* Effect.addFinalizer(() => releaseIfUnloaded);
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         closed = true;
@@ -998,7 +1004,6 @@ const make = Effect.gen(function* () {
         "model unload",
         requireSupported.pipe(
           Effect.andThen(attempt("model unload", unloadModel)),
-          Effect.andThen(cleanupTagger.release),
           Effect.uninterruptible,
         ),
         () => false,
