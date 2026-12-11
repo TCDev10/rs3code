@@ -17,7 +17,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
-import { msg, useGT, useLocale, useMessages } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 import { useId, useState, type ReactNode } from "react";
 
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
@@ -196,9 +196,8 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
       : null;
   const gt = useGT();
   const m = useMessages();
-  const locale = useLocale();
-  const formattingLocale = useFormattingLocale();
-  const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
+  const locale = useFormattingLocale();
+  const usedTokens = formatContextWindowTokens(usage.usedTokens, locale);
   return (
     <ThreadDetailsSection
       headingId="thread-details-context-heading"
@@ -215,7 +214,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
           muted
           value={
             maxTokens !== null
-              ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
+              ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, locale)}`
               : usedTokens
           }
           ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
@@ -245,7 +244,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
               ) : null}
               {threshold !== null && threshold > 0 ? (
                 <span className="text-muted-foreground">
-                  {formatContextWindowCompactionMessage(threshold, m)}
+                  {formatContextWindowCompactionMessage(threshold, m, locale)}
                 </span>
               ) : null}
             </>

@@ -1,7 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
-import { resolveQueuedRunReorderTarget } from "@t3tools/client-runtime/state/thread-workflows";
+import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
@@ -78,7 +78,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const editing = useQueuedRunEdit(target);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [resuming, setResuming] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ reason: string; move?: boolean } | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
   const editBlockedReason = queuedRunEditBlockedReason(
     { openQuestionCount: pendingRequests?.userInputs.length ?? 0 },
@@ -95,7 +95,8 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
 
   const act = async (runId: RunId, action: QueueAction) => {
     if (busyRunId !== null) return;
-    const entry = queuedRuns.find(({ run }) => run.id === runId);
+    const index = queuedRuns.findIndex(({ run }) => run.id === runId);
+    const entry = queuedRuns[index];
     if (entry === undefined) return;
     if (action === "edit") {
       if (editBlockedReason !== null) return;
@@ -124,28 +125,23 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       uikit().dismissSheet();
       return;
     }
-    if (action === "moveUp" || action === "moveDown") {
-      const beforeRunId = resolveQueuedRunReorderTarget(
-        queuedRuns.map(({ run }) => run.id),
-        runId,
-        action === "moveUp" ? "up" : "down",
-      );
-      if (beforeRunId === undefined) return;
-      setBusyRunId(runId);
-      await reorderQueuedRun(target, runId, beforeRunId);
-      setBusyRunId(null);
-      return;
-    }
+    const beforeRunId = queuedRunMoves(queuedRuns, index).find(
+      ({ id }) => id === action,
+    )?.beforeRunId;
+    if (action !== "steer" && action !== "remove" && beforeRunId === undefined) return;
     if (action === "steer" && workspaceMissing) return;
     setBusyRunId(runId);
     setFailure(null);
     const result =
-      action === "remove"
-        ? await removeQueuedRun(target, runId)
-        : await sendQueuedRunNow(target, runId);
+      beforeRunId !== undefined
+        ? await reorderQueuedRun(target, runId, beforeRunId)
+        : action === "remove"
+          ? await removeQueuedRun(target, runId)
+          : await sendQueuedRunNow(target, runId);
     setBusyRunId(null);
-    if (action === "steer" && result?._tag === "Failure") {
-      setFailure(Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")));
+    if (action !== "remove" && result?._tag === "Failure") {
+      const reason = Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
+      setFailure({ reason, move: beforeRunId !== undefined });
     }
   };
 
@@ -164,8 +160,11 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
               setResuming(true);
               void resumeQueue(target).then((result) => {
                 setResuming(false);
-                if (result._tag === "Failure")
-                  setFailure(Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again.")));
+                if (result._tag === "Failure") {
+                  const reason =
+                    Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
+                  setFailure({ reason });
+                }
               });
             }}
           />
@@ -173,7 +172,9 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       ) : null}
       {failure === null ? null : (
         <Text key="failure" fontSize={14} color={theme.danger} layout={{ paddingTop: 12 }}>
-          {m(msg`Could not send queued message. ${{ reason: failure }}`)}
+          {failure.move
+            ? failure.reason
+            : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
         </Text>
       )}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
@@ -265,26 +266,14 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                           },
                         ]
                       : []),
-                    ...(queuedRuns.length > 1
-                      ? [
-                          {
-                            id: "moveUp",
-                            title: m(msg("Move up")),
-                            systemImage: "chevron.up",
-                            disabled: busy || index === 0,
-                            group: "",
-                            on: false,
-                          },
-                          {
-                            id: "moveDown",
-                            title: m(msg("Move down")),
-                            systemImage: "chevron.down",
-                            disabled: busy || index === queuedRuns.length - 1,
-                            group: "",
-                            on: false,
-                          },
-                        ]
-                      : []),
+                    ...queuedRunMoves(queuedRuns, index, m).map(({ id, title, beforeRunId }) => ({
+                      id,
+                      title,
+                      systemImage: id === "moveUp" ? "chevron.up" : "chevron.down",
+                      disabled: busy || beforeRunId === undefined,
+                      group: "",
+                      on: false,
+                    })),
                     {
                       id: "edit",
                       title: m(msg({ context: "verb, menu action" })`Edit`),

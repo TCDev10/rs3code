@@ -243,18 +243,21 @@ export function deriveThreadQueueWorkflowState(
   };
 }
 
-/** `beforeRunId` for moving a queued run one slot: null moves it last, undefined means it cannot move. */
-export function resolveQueuedRunReorderTarget(
-  queuedRunIds: ReadonlyArray<Run["id"]>,
-  runId: Run["id"],
-  direction: "up" | "down",
-): Run["id"] | null | undefined {
-  const index = queuedRunIds.indexOf(runId);
-  if (index === -1) return undefined;
-  if (direction === "up") {
-    return index > 0 ? queuedRunIds[index - 1]! : undefined;
-  }
-  return index < queuedRunIds.length - 1 ? (queuedRunIds[index + 2] ?? null) : undefined;
+/** A move inserts before the destination's successor. Null appends, undefined disables. */
+export function queuedRunMoves(
+  queued: ReadonlyArray<{ readonly run: Pick<Run, "id"> }>,
+  index: number,
+  resolve: M = mFallback,
+) {
+  if (queued.length < 2 || !queued[index]) return [];
+  return [
+    { id: "moveUp", title: resolve(msg("Move up")), beforeRunId: queued[index - 1]?.run.id },
+    {
+      id: "moveDown",
+      title: resolve(msg("Move down")),
+      beforeRunId: queued[index + 1] ? (queued[index + 2]?.run.id ?? null) : undefined,
+    },
+  ] as const;
 }
 
 export function canForkProjectedAssistantItem(input: {

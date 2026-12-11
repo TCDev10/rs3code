@@ -4439,14 +4439,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const stopShortcutLabel = backgroundThread
     ? null
     : shortcutLabelForCommand(keybindings, "thread.stop", {
-        context: {
-          terminalFocus: false,
-          previewFocus: false,
-          editableFocus: false,
-          composerFocus: false,
-          composerEmpty: true,
-          turnRunning: true,
-        },
+        context: { composerEmpty: true, turnRunning: true },
       });
   const composerForm = (
     <form
@@ -4615,6 +4608,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   key={`${environmentId}:${activeThreadId ?? "new"}`}
                   canOperateThread={canOperateThread}
                   canInterrupt={canInterrupt}
+                  stopShortcutLabel={stopShortcutLabel}
                   runId={activeThread?.runtime?.activeRunId ?? null}
                   hasSendableContent={hasMessageToSend}
                   isEditingQueuedMessage={isEditingQueuedMessage}
