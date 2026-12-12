@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct Turns {
     pub(crate) launch: Mutex<()>,
     pub(crate) checkpoints: Mutex<()>,
+    pub(crate) preparations: Mutex<HashMap<String, (String, oneshot::Sender<()>)>>,
     inner: Mutex<HashMap<String, ActiveTurn>>,
 }
 
@@ -62,7 +63,12 @@ fn publish(state: &AppState, thread: &str, sequence: i64) {
     publish_thread(state, thread);
 }
 
-fn update_run(conn: &Connection, run: &Value, status: &str, time: &str) -> rusqlite::Result<()> {
+pub(crate) fn update_run(
+    conn: &Connection,
+    run: &Value,
+    status: &str,
+    time: &str,
+) -> rusqlite::Result<()> {
     let mut payload = run.clone();
     payload["status"] = json!(status);
     if status != "queued" {
@@ -83,13 +89,21 @@ fn update_run(conn: &Connection, run: &Value, status: &str, time: &str) -> rusql
         "UPDATE orchestration_v2_projection_runs SET status = ?2, completed_at = ?3, payload_json = ?4 WHERE run_id = ?1",
         params![run["id"].as_str(), status, payload["completedAt"].as_str(), payload.to_string()],
     )?;
-    if matches!(status, "running" | "interrupted" | "cancelled" | "failed") {
+    if matches!(
+        status,
+        "preparing" | "running" | "interrupted" | "cancelled" | "failed"
+    ) {
+        let node_status = if status == "preparing" {
+            "pending"
+        } else {
+            status
+        };
         conn.execute(
             "UPDATE orchestration_v2_projection_nodes SET status = ?2, started_at = COALESCE(?3, started_at),
                 completed_at = ?4, payload_json = json_set(payload_json,
                 '$.status', ?2, '$.startedAt', COALESCE(?3, started_at), '$.completedAt', ?4)
              WHERE node_id = ?1",
-            params![run["rootNodeId"].as_str(), status, payload["startedAt"].as_str(), payload["completedAt"].as_str()],
+            params![run["rootNodeId"].as_str(), node_status, payload["startedAt"].as_str(), payload["completedAt"].as_str()],
         )?;
     }
     Ok(())
@@ -107,7 +121,19 @@ fn edit(conn: &Connection, input: &Value, run: &Value, time: &str) -> Result<Val
     message["text"] = json!(text);
     message["updatedAt"] = json!(time);
     if let Some(attachments) = input.get("attachments") {
+        crate::orchestration_attachments::cleanup(
+            conn,
+            required(run, "threadId")?,
+            list(&message, "attachments"),
+            attachments.as_array().ok_or("Invalid attachments")?,
+        )?;
         message["attachments"] = attachments.clone();
+    }
+    if let Some(context) = input.get("context") {
+        message["context"] = context.clone();
+    }
+    if let Some(context) = message["context"].as_object_mut() {
+        context.remove("guest");
     }
     conn.execute(
         "UPDATE orchestration_v2_projection_messages SET updated_at = ?2, payload_json = ?3 WHERE message_id = ?1",
@@ -115,22 +141,22 @@ fn edit(conn: &Connection, input: &Value, run: &Value, time: &str) -> Result<Val
     ).map_err(error)?;
     conn.execute(
         "UPDATE orchestration_v2_projection_turn_items SET updated_at = ?2, payload_json = json_set(payload_json,
-            '$.text', ?3, '$.attachments', json(?4), '$.updatedAt', ?2)
+            '$.text', ?3, '$.attachments', json(?4), '$.updatedAt', ?2, '$.context',json(?6))
          WHERE run_id = ?1 AND type = 'user_message' AND json_extract(payload_json, '$.messageId') = ?5",
-        params![run["id"].as_str(), time, text, message["attachments"].to_string(), id],
+        params![run["id"].as_str(), time, text, message["attachments"].to_string(), id,message["context"].to_string()],
     ).map_err(error)?;
     if let Some(model) = model {
         let provider = required(model, "instanceId")?;
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET provider_instance_id = ?2, payload_json = json_set(payload_json,
-             '$.modelSelection', json(?3), '$.providerInstanceId', ?2) WHERE run_id = ?1",
+             '$.modelSelection', json(?3), '$.providerInstanceId', ?2, '$.rs3FollowsThreadSelection',json('false')) WHERE run_id = ?1",
             params![run["id"].as_str(), provider, model.to_string()],
         ).map_err(error)?;
     }
     Ok(message)
 }
 
-fn set_hold(conn: &Connection, thread: &str, hold: bool) -> rusqlite::Result<()> {
+pub(crate) fn set_hold(conn: &Connection, thread: &str, hold: bool) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.rs3QueueHeld', json(?2)) WHERE thread_id = ?1",
         params![thread, hold.to_string()],
@@ -194,34 +220,6 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             }
         }
     }
-    let prepared = if matches!(kind, "prepared-run.release" | "prepared-run.retry") {
-        let run_id = required(cmd, "runId")?;
-        let expected = if kind == "prepared-run.release" {
-            "preparing"
-        } else {
-            "failed"
-        };
-        let record = list(&projection, "runs")
-            .iter()
-            .find(|run| run["id"] == run_id && run["status"] == expected)
-            .ok_or("Run preparation cannot be released in its current state")?;
-        if record["rs3WorkspaceStrategy"].is_object() {
-            let project = state
-                .db
-                .project(required(&projection["thread"], "projectId")?)
-                .ok_or("Project not found")?;
-            Some(crate::orchestration_workspace::prepare(
-                state,
-                thread,
-                &project,
-                &record["rs3WorkspaceStrategy"],
-            )?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     let mut queued = queued_runs(&projection);
     let time = now();
     let finished = {
@@ -232,16 +230,10 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         if let Some(sequence) = lookup_receipt(&tx, command, kind, thread)? {
             return Ok(sequence);
         }
-        if let Some(workspace) = &prepared {
-            tx.execute(
-                "UPDATE orchestration_v2_projection_threads SET
-                    payload_json=json_set(payload_json,'$.branch',json(?2),'$.worktreePath',json(?3),'$.rs3TrackedWorktrees',json(?4))
-                    WHERE thread_id=?1",
-                params![thread,workspace.branch.to_string(),workspace.path.to_string(),json!(workspace.tracked).to_string()],
-            ).map_err(error)?;
-        }
         let mut event = None;
+        let mut preparation = None;
         let mut start = None;
+        let mut retry = None;
         if kind == "queue.resume" {
             set_hold(&tx, thread, false).map_err(error)?;
             if active_run(&projection).is_none() && !turns.contains_key(thread) {
@@ -260,16 +252,45 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                         .iter()
                         .find(|run| {
                             run["id"] == run_id
-                                && matches!(run["status"].as_str(), Some("preparing" | "failed"))
+                                && matches!(
+                                    run["status"].as_str(),
+                                    Some("preparing" | "failed" | "interrupted")
+                                )
                         })
                         .ok_or("Run is not being prepared")?;
                     if kind != "prepared-run.retry" && preparing["status"] != "preparing" {
                         return Err("The run is no longer preparing".into());
                     }
+                    let strategy = preparing
+                        .get("workspacePreparation")
+                        .unwrap_or(&preparing["rs3WorkspaceStrategy"]);
+                    let ticket = preparing["rs3PreparationAttempt"]
+                        .as_str()
+                        .unwrap_or(run_id);
+                    if cmd["rs3PreparationAttempt"]
+                        .as_str()
+                        .is_some_and(|expected| expected != ticket)
+                    {
+                        return Err("Workspace preparation changed".into());
+                    }
                     let mut record = preparing.clone();
                     match kind {
                         "prepared-run.release" => {
-                            if active_run(&projection).is_some() || turns.contains_key(thread) {
+                            if strategy.is_object() && preparing["rs3PreparationStage"] != "ready" {
+                                return Err("Workspace preparation has not finished".into());
+                            }
+                            preparation = Some(crate::orchestration_prepare::item(
+                                &tx,
+                                &record,
+                                "completed",
+                                None,
+                                &time,
+                                command,
+                            )?);
+                            if active_run(&projection).is_some()
+                                || turns.contains_key(thread)
+                                || projection["thread"]["rs3QueueHeld"] == true
+                            {
                                 record["status"] = json!("queued");
                                 record["queuePosition"] = preparing["ordinal"].clone();
                                 update_run(&tx, &record, "queued", &time).map_err(error)?;
@@ -278,26 +299,67 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                             }
                         }
                         "prepared-run.progress" => {
-                            record["workspacePreparationPhase"] = cmd["phase"].clone();
+                            let phase = required(cmd, "phase")?;
+                            if !matches!(phase, "worktree" | "setup") {
+                                return Err("Invalid preparation phase".into());
+                            }
+                            record["workspacePreparationPhase"] = json!(phase);
                             update_run(&tx, &record, "preparing", &time).map_err(error)?;
+                            preparation = Some(crate::orchestration_prepare::item(
+                                &tx,
+                                &record,
+                                "running",
+                                Some(phase),
+                                &time,
+                                command,
+                            )?);
                         }
                         "prepared-run.fail" => {
-                            record["failure"] = cmd["failure"].clone();
+                            let failure = &cmd["failure"];
+                            required(failure, "message")?;
+                            required(failure, "class")?;
+                            record["failure"] = failure.clone();
                             record["status"] = json!("failed");
                             record["completedAt"] = json!(time);
                             update_run(&tx, &record, "failed", &time).map_err(error)?;
+                            preparation = Some(crate::orchestration_prepare::item(
+                                &tx, &record, "failed", None, &time, command,
+                            )?);
                         }
                         _ => {
-                            if preparing["status"] != "failed" {
-                                return Err("Run preparation has not failed".into());
+                            if !strategy.is_object()
+                                || !preparing["startedAt"].is_null()
+                                || !(preparing["status"] == "interrupted"
+                                    || (preparing["status"] == "failed"
+                                        && preparing["failure"]["code"]
+                                            == "workspace_preparation_failed"))
+                            {
+                                return Err("Run has no workspace preparation to retry".into());
                             }
-                            if active_run(&projection).is_some() || turns.contains_key(thread) {
-                                return Err("A turn is already running".into());
+                            if active_run(&projection).is_some()
+                                || turns.contains_key(thread)
+                                || list(&projection, "runs")
+                                    .iter()
+                                    .any(|run| run["id"] != run_id && run["status"] == "preparing")
+                            {
+                                return Err("Another turn is active".into());
                             }
-                            start = Some(preparing);
+                            record["status"] = json!("preparing");
+                            record["completedAt"] = Value::Null;
+                            record["rs3PreparationStage"] = Value::Null;
+                            record["rs3PreparationAttempt"] = json!(command);
+                            record.as_object_mut().unwrap().remove("failure");
+                            set_hold(&tx, thread, false).map_err(error)?;
+                            update_run(&tx, &record, "preparing", &time).map_err(error)?;
+                            preparation = Some(crate::orchestration_prepare::item(
+                                &tx, &record, "running", None, &time, command,
+                            )?);
+                            retry = Some(run_id);
                         }
                     }
-                    event = Some(("run.updated", record));
+                    if kind != "prepared-run.progress" {
+                        event = Some(("run.updated", record));
+                    }
                 }
                 "queued-run.start" => {
                     if active_run(&projection).is_some() || turns.contains_key(thread) {
@@ -312,6 +374,24 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                 }
                 "queued-run.cancel" => {
                     let run = run.ok_or("Run is not queued")?;
+                    if let Some(message) = run["userMessageId"].as_str() {
+                        if let Some(message) = list(&projection, "messages")
+                            .iter()
+                            .find(|row| row["id"] == message)
+                        {
+                            crate::orchestration_guest::transition(
+                                &tx,
+                                thread,
+                                &message["context"]["guest"],
+                                false,
+                                &time,
+                                command,
+                            )?;
+                        }
+                        crate::orchestration_delivery::end_delivery(
+                            &tx, thread, message, "disposed", &time, command,
+                        )?;
+                    }
                     update_run(&tx, run, "cancelled", &time).map_err(error)?;
                     let mut record = run.clone();
                     record["status"] = json!("cancelled");
@@ -356,17 +436,26 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         let seq = if let Some((kind, payload)) = event {
             crate::db::Database::append_thread_event(&tx, thread, kind, command, &time, &payload)
                 .map_err(error)?
+        } else if let Some(sequence) = preparation {
+            sequence
         } else {
             sequence(&tx).map_err(error)?
         };
         receipt(&tx, command, kind, thread, &time, seq)?;
         tx.commit().map_err(error)?;
-        (seq, start.and_then(|run| run["id"].as_str()))
+        (seq, start.and_then(|run| run["id"].as_str()), retry)
     };
     if let Some(run) = finished.1 {
         spawn(state, thread, run, &mut turns)?;
     }
+    if let Some(run) = finished.2 {
+        crate::orchestration_prepare::start(state, thread, run, command);
+    }
     publish(state, thread, finished.0);
+    drop(turns);
+    if matches!(kind, "queue.resume" | "queued-run.cancel") {
+        crate::orchestration_delegation::reconcile_pending(state, Some(thread));
+    }
     Ok(finished.0)
 }
 
@@ -599,6 +688,12 @@ fn detach(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         }
         if let Some(run) = session.strip_prefix("session:rs3:") {
             tx.execute(
+                "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.rs3NativeRetired',json('true'))
+                  WHERE thread_id=?1 AND json_extract(payload_json,'$.rs3NativeThreadId')=(
+                    SELECT json_extract(payload_json,'$.rs3NativeThreadId') FROM orchestration_v2_projection_runs WHERE run_id=?2 AND thread_id=?1)",
+                params![thread,run],
+            ).map_err(error)?;
+            tx.execute(
                 "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=NULL
                  WHERE thread_id=?1 AND active_provider_thread_id=(
                     SELECT 'rs3-native:'||json_extract(payload_json,'$.rs3NativeThreadId')
@@ -703,6 +798,13 @@ fn promote(state: &AppState, cmd: &Value) -> Result<i64, String> {
         .iter()
         .find(|message| message["id"] == queued["userMessageId"])
         .ok_or("The queued message is unavailable")?;
+    if !message["notification"].is_null()
+        || !message["delegatedCompletion"].is_null()
+        || active_run(&projection)
+            .is_none_or(|run| run["modelSelection"] != queued["modelSelection"])
+    {
+        return Err("Only a compatible queued user message can steer the active turn".into());
+    }
     let mut promoted = cmd.clone();
     promoted["messageId"] = message["id"].clone();
     promoted["text"] = message["text"].clone();
@@ -801,6 +903,11 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
             "queued"
         }
         "steer_active" => {
+            if let Some(model) = cmd.get("modelSelection") {
+                if running.is_none_or(|run| run["modelSelection"] != *model) {
+                    return Err("A steer must use the active turn's model selection".into());
+                }
+            }
             let target = required(&cmd["dispatchMode"], "targetRunId")?;
             return send_steer(state, &turns, thread, target, cmd, None);
         }
@@ -817,17 +924,7 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
         spawn(state, thread, &run, &mut turns)?;
     }
     if status == "preparing" && cmd["dispatchMode"]["workspaceStrategy"].is_object() {
-        let state = Arc::clone(state);
-        let thread = thread.to_owned();
-        let command = command.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let release = json!({"commandId":format!("{command}:prepared"),"threadId":thread,"runId":run,"type":"prepared-run.release"});
-            if queued_command(&state, &release).is_err() {
-                let failed = json!({"commandId":format!("{command}:preparation-failed"),"threadId":thread,"runId":run,"type":"prepared-run.fail",
-                    "failure":{"class":"unknown","code":"workspace_preparation_failed","message":"The workspace could not be prepared","retryable":true}});
-                let _ = queued_command(&state, &failed);
-            }
-        });
+        crate::orchestration_prepare::start(state, thread, &run, &run);
     } else if mode == "restart_active" {
         let conn = state.db.conn.lock().unwrap();
         conn.execute(
@@ -846,13 +943,13 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
     Ok(seq)
 }
 
-fn previous_conversation(projection: &Value, ordinal: u64) -> String {
+fn previous_conversation(projection: &Value, ordinal: u64, since: u64) -> String {
     let executed: std::collections::HashSet<_> = list(projection, "runs")
         .iter()
         .filter(|run| {
             run["ordinal"]
                 .as_u64()
-                .is_some_and(|number| number < ordinal)
+                .is_some_and(|number| number > since && number < ordinal)
                 && matches!(run["status"].as_str(), Some("completed" | "interrupted"))
                 && !run["startedAt"].is_null()
         })
@@ -912,11 +1009,12 @@ fn spawn(
     } else {
         crate::orchestration_lineage::pending_context(state, thread)
     };
+    let message_id = required(message, "id")?.to_owned();
     let mut args =
         crate::threads::ProviderTurn::new(state, &projection["thread"], record, message, &context);
-    if args.native.is_none() && record["freshContext"] != true {
-        let history =
-            previous_conversation(&projection, record["ordinal"].as_u64().unwrap_or_default());
+    if (args.native.is_none() || args.last_seen_run.is_some()) && record["freshContext"] != true {
+        let history = previous_conversation(&projection, record["ordinal"].as_u64().unwrap_or_default(),
+            args.last_seen_run.unwrap_or_default());
         if !history.is_empty() {
             args.text = format!(
                 "Prior conversation in this thread:\n\n{history}\n\n{}",
@@ -982,6 +1080,30 @@ fn spawn(
                 None,
             ),
         };
+        if seq.is_ok() {
+            let mut conn = state.db.conn.lock().unwrap();
+            if let Ok(tx) = conn.transaction() {
+                let disposition = if status == "completed" {
+                    "delivered"
+                } else if status == "interrupted" {
+                    "disposed"
+                } else {
+                    "pending"
+                };
+                if crate::orchestration_delivery::end_delivery(
+                    &tx,
+                    &thread,
+                    &message_id,
+                    disposition,
+                    &time,
+                    "",
+                )
+                .is_ok()
+                {
+                    let _ = tx.commit();
+                }
+            };
+        }
         if seq.is_ok() && status == "completed" && !transfers.is_empty() {
             let _ = crate::orchestration_lineage::consume_context(
                 &state, &thread, &run, &transfers, &time,
@@ -1034,10 +1156,21 @@ fn resume_next(
     if active_run(&projection).is_some()
         || projection["thread"]["rs3QueueHeld"] == true
         || !projection["thread"]["archivedAt"].is_null()
+        || projection["thread"]["settledOverride"] == "settled"
+        || crate::orchestration_commands::epoch(&projection["thread"]["snoozedUntil"])
+            .is_some_and(|until| until > crate::auth::now_ms())
+        || list(&projection, "runs")
+            .iter()
+            .any(|run| run["status"] == "preparing")
     {
         return Ok(());
     }
     if let Some(run) = queued_runs(&projection).first() {
+        crate::orchestration::assert_provider_enabled(
+            state,
+            required(&projection["thread"], "projectId")?,
+            required(run, "providerInstanceId")?,
+        )?;
         let seq = {
             let mut conn = state.db.conn.lock().unwrap();
             let tx = conn.transaction().map_err(error)?;
@@ -1085,7 +1218,13 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
         return Err("A new turn started, so nothing was force stopped.".into());
     }
     let run = active_run(&projection)
-        .filter(|run| requested.is_none() || run["id"].as_str() == requested);
+        .filter(|run| requested.is_none() || run["id"].as_str() == requested)
+        .or_else(|| {
+            list(&projection, "runs").iter().rev().find(|run| {
+                run["status"] == "preparing"
+                    && (requested.is_none() || run["id"].as_str() == requested)
+            })
+        });
     let hold = kind == "thread.stop" || cmd["holdQueue"] == true || force;
     let time = now();
     let seq = {
@@ -1096,6 +1235,9 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
         }
         let seq = if let Some(run) = run {
             update_run(&tx, run, "interrupted", &time).map_err(error)?;
+            if run["status"] == "preparing" {
+                crate::orchestration_prepare::item(&tx, run, "interrupted", None, &time, command)?;
+            }
             tx.execute(
                 "UPDATE orchestration_v2_projection_turn_items SET status='interrupted',updated_at=?2,
                    payload_json=json_set(payload_json,'$.status','interrupted','$.completedAt',?2,'$.updatedAt',?2)
@@ -1122,7 +1264,12 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
         seq
     };
     let signalled = if let Some(run) = run {
-        if turns.get(thread).is_some_and(|turn| run["id"] == turn.run) {
+        if let Some(stop) = run["id"]
+            .as_str()
+            .and_then(|id| state.turns.preparations.lock().unwrap().remove(id))
+        {
+            stop.1.send(()).is_ok()
+        } else if turns.get(thread).is_some_and(|turn| run["id"] == turn.run) {
             turns
                 .get_mut(thread)
                 .and_then(|turn| turn.stop.take())

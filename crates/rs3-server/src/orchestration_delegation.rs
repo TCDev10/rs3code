@@ -168,6 +168,42 @@ fn update(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
     if let Some(seq) = lookup_receipt(&state.db.conn.lock().unwrap(), command, kind, thread)? {
         return Ok(seq);
     }
+    if matches!(
+        kind,
+        "delegated_task.completion-delivery.acknowledge"
+            | "delegated_task.completion-delivery.dispose"
+    ) {
+        let now = crate::threads::now();
+        let sequence = {
+            let mut conn = state.db.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(error)?;
+            if let Some(sequence) = lookup_receipt(&tx, command, kind, thread)? {
+                return Ok(sequence);
+            }
+            let disposition = if kind.ends_with("acknowledge") {
+                "acknowledged"
+            } else {
+                "disposed"
+            };
+            let sequence = crate::orchestration_delivery::resolve(
+                &tx,
+                thread,
+                task_id,
+                disposition,
+                cmd["observedByRunId"].clone(),
+                &now,
+                command,
+            )?;
+            receipt(&tx, command, kind, thread, &now, sequence)?;
+            tx.commit().map_err(error)?;
+            sequence
+        };
+        publish(state, thread, sequence);
+        let _ = crate::orchestration_runs::activate_queued(state, thread);
+        return Ok(sequence);
+    }
     let projection = state
         .db
         .thread_projection(thread)
@@ -218,28 +254,6 @@ fn update(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             return Err("Delegated task already has that wake policy".into());
         }
         task["completionWake"] = json!(policy);
-    } else {
-        if let Some(observed) = cmd["observedByRunId"].as_str() {
-            if !list(&projection, "runs")
-                .iter()
-                .any(|run| run["id"] == observed)
-            {
-                return Err("Observing run does not belong to the parent thread".into());
-            }
-        }
-        if matches!(
-            task["status"].as_str(),
-            Some("pending" | "running" | "waiting")
-        ) {
-            return Err("Delegated task has no completed result".into());
-        }
-        let disposition = if kind.ends_with("acknowledge") {
-            "acknowledged"
-        } else {
-            "disposed"
-        };
-        task["completionDelivery"] =
-            json!({"state":disposition,"observedByRunId":cmd["observedByRunId"]});
     }
     task["updatedAt"] = json!(time);
     let seq = {
@@ -250,65 +264,59 @@ fn update(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         if let Some(seq) = lookup_receipt(&tx, command, kind, thread)? {
             return Ok(seq);
         }
-        let seq = write_task(&tx, &task, command, &time)?;
+        let current = crate::orchestration_delivery::task(&tx, thread, task_id)?
+            .ok_or("Delegated task was not found")?;
+        if kind == "delegated_task.wake-policy" {
+            task = current;
+            task["completionWake"] = cmd["completionWake"].clone();
+            task["updatedAt"] = json!(time);
+        } else if matches!(current["status"].as_str(), Some("completed" | "failed")) {
+            task = current;
+            crate::orchestration_delivery::resolve(
+                &tx,
+                thread,
+                task_id,
+                "disposed",
+                Value::Null,
+                &time,
+                command,
+            )?;
+            task = crate::orchestration_delivery::task(&tx, thread, task_id)?.unwrap_or(task);
+        }
+        let mut seq = write_task(&tx, &task, command, &time)?;
+        if kind == "delegated_task.wake-policy" {
+            if let Some(parent) = task["runId"].as_str() {
+                seq = crate::orchestration_delivery::sweep(&tx, thread, parent, &time, command)?
+                    .unwrap_or(seq);
+            }
+        }
         receipt(&tx, command, kind, thread, &time, seq)?;
         tx.commit().map_err(error)?;
         seq
     };
     publish(state, thread, seq);
     if kind == "delegated_task.wake-policy" {
-        offer_completion(state, &task);
+        let _ = crate::orchestration_runs::activate_queued(state, thread);
     }
     Ok(seq)
 }
 
-fn offer_completion(state: &Arc<AppState>, task: &Value) {
-    if task["completionDelivery"]["state"] != "pending" {
-        return;
-    }
-    let Some(parent) = task["threadId"].as_str() else {
-        return;
+pub(crate) fn reconcile(state: &Arc<AppState>, thread: &str, parent: &str) -> Result<(), String> {
+    let now = crate::threads::now();
+    let sequence = {
+        let mut conn = state.db.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        let seq = crate::orchestration_delivery::sweep(&tx, thread, parent, &now, "")?;
+        tx.commit().map_err(error)?;
+        seq
     };
-    let Some(projection) = state.db.thread_projection(parent) else {
-        return;
-    };
-    if task["completionWake"] != "always"
-        && list(&projection, "runs").iter().any(|run| {
-            run["id"] == task["runId"]
-                && matches!(
-                    run["status"].as_str(),
-                    Some("preparing" | "queued" | "starting" | "running" | "waiting")
-                )
-        })
-    {
-        return;
+    if let Some(sequence) = sequence {
+        publish(state, thread, sequence);
+        let _ = crate::orchestration_runs::activate_queued(state, thread);
     }
-    if projection["thread"]["rs3QueueHeld"] == true || !projection["thread"]["archivedAt"].is_null()
-    {
-        return;
-    }
-    let task_id = task["id"].as_str().unwrap_or_default();
-    let result = task["result"].as_str().unwrap_or_default();
-    let message = json!({
-        "threadId":parent,"messageId":format!("message:rs3:completion:{task_id}"),
-        "commandId":format!("rs3:completion:{task_id}"),"creationSource":"server",
-        "text":format!("Delegated task {} {}.\n\n{}",task["title"].as_str().unwrap_or(task_id),
-            task["status"].as_str().unwrap_or("ended"),result),
-        "attachments":[],"dispatchMode":{"type":"queue_after_active"},
-    });
-    if crate::orchestration_runs::dispatch_message(state, &message).is_ok() {
-        let mut task = task.clone();
-        let time = crate::threads::now();
-        task["completionDelivery"] = json!({"state":"delivered","observedByRunId":null});
-        task["updatedAt"] = json!(time);
-        let seq = {
-            let conn = state.db.conn.lock().unwrap();
-            write_task(&conn, &task, "", &time)
-        };
-        if let Ok(seq) = seq {
-            publish(state, parent, seq);
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn finished(
@@ -318,88 +326,74 @@ pub(crate) fn finished(
     result: Option<&str>,
     time: &str,
 ) {
-    let parent = {
-        let conn = state.db.conn.lock().unwrap();
-        let raw: Option<String> = conn.query_row(
-            "SELECT payload_json FROM orchestration_v2_projection_subagents
-             WHERE child_thread_id=?1 AND origin='app_owned' AND status IN ('pending','running','waiting')",
-            [child], |row| row.get(0),
-        ).optional().ok().flatten();
-        raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-    };
-    if let Some(mut task) = parent {
-        task["status"] = json!(status);
-        task["result"] = json!(result);
-        task["completedAt"] = json!(time);
-        task["updatedAt"] = json!(time);
-        task["completionDelivery"] = json!({"state":if status == "interrupted" {"disposed"} else {"pending"},"observedByRunId":null});
-        let seq = {
-            let conn = state.db.conn.lock().unwrap();
-            write_task(&conn, &task, "", time)
-        };
-        if let (Ok(seq), Some(thread)) = (seq, task["threadId"].as_str()) {
-            publish(state, thread, seq);
-            offer_completion(state, &task);
-        }
-    }
-    if let Some(projection) = state.db.thread_projection(child) {
-        for task in list(&projection, "subagents") {
-            offer_completion(state, task);
-        }
-    }
-}
-
-fn accept_notification(state: &AppState, cmd: &Value) -> Result<i64, String> {
-    let thread = required(cmd, "threadId")?;
-    let message = required(cmd, "messageId")?;
-    let command = required(cmd, "commandId")?;
-    let kind = "notification.delivery.accept";
-    let projection = state
-        .db
-        .thread_projection(thread)
-        .ok_or("Thread not found")?;
-    let time = crate::threads::now();
-    let seq = {
+    let update = || -> Result<Option<(String, String, i64)>, String> {
         let mut conn = state.db.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
-        if let Some(seq) = lookup_receipt(&tx, command, kind, thread)? {
-            return Ok(seq);
-        }
-        let mut seq = None;
-        for task in list(&projection, "subagents") {
-            if task["origin"] != "app_owned"
-                || task["id"]
-                    .as_str()
-                    .is_none_or(|id| message != format!("message:rs3:completion:{id}"))
-                || task["completionDelivery"]["state"] != "pending"
-            {
-                continue;
-            }
-            let mut task = task.clone();
-            task["completionDelivery"] = json!({"state":"delivered","observedByRunId":null});
-            task["updatedAt"] = json!(time);
-            seq = Some(write_task(&tx, &task, command, &time)?);
-        }
-        let seq = match seq {
-            Some(seq) => seq,
-            None => crate::db::Database::append_thread_event(
-                &tx,
-                thread,
-                "thread.metadata-updated",
-                command,
-                &time,
-                &projection["thread"],
-            )
-            .map_err(error)?,
+        let raw:Option<String>=tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_subagents
+             WHERE child_thread_id=?1 AND origin='app_owned' AND status IN ('pending','running','waiting')",
+            [child],|row|row.get(0)).optional().map_err(error)?;
+        let Some(raw) = raw else {
+            return Ok(None);
         };
-        receipt(&tx, command, kind, thread, &time, seq)?;
+        let mut task: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        let (thread, parent) = (
+            required(&task, "threadId")?.to_owned(),
+            required(&task, "runId")?.to_owned(),
+        );
+        task["status"] = json!(status);
+        task["result"] = json!(result);
+        task["completedAt"] = json!(time);
+        task["updatedAt"] = json!(time);
+        if task["completionDelivery"].is_null() {
+            task["completionDelivery"] = json!({"state":if status == "interrupted" {"disposed"} else {"pending"},"observedByRunId":null});
+        }
+        let sequence = write_task(&tx, &task, "", time)?;
         tx.commit().map_err(error)?;
-        seq
+        Ok(Some((thread, parent, sequence)))
     };
-    publish(state, thread, seq);
-    Ok(seq)
+    if let Ok(Some((thread, parent, sequence))) = update() {
+        publish(state, &thread, sequence);
+        let _ = reconcile(state, &thread, &parent);
+    }
+    reconcile_pending(state, Some(child));
+}
+
+pub(crate) fn reconcile_pending(state: &Arc<AppState>, filter: Option<&str>) {
+    let pending = crate::orchestration_delivery::recover_pending(&state.db.conn.lock().unwrap())
+        .unwrap_or_default();
+    for (thread, parent) in pending {
+        if filter.is_none_or(|filter| thread == filter) {
+            let _ = reconcile(state, &thread, &parent);
+        }
+    }
+}
+
+fn accept_notification(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
+    let thread = required(cmd, "threadId")?;
+    let message = required(cmd, "messageId")?;
+    let command = required(cmd, "commandId")?;
+    let kind = "notification.delivery.accept";
+    let now = crate::threads::now();
+    let sequence = {
+        let mut conn = state.db.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if let Some(sequence) = lookup_receipt(&tx, command, kind, thread)? {
+            return Ok(sequence);
+        }
+        let sequence = crate::orchestration_delivery::accept(&tx, thread, message, &now, command)?
+            .unwrap_or(crate::orchestration_commands::sequence(&tx).map_err(error)?);
+        receipt(&tx, command, kind, thread, &now, sequence)?;
+        tx.commit().map_err(error)?;
+        sequence
+    };
+    publish(state, thread, sequence);
+    reconcile_pending(state, Some(thread));
+    Ok(sequence)
 }
 
 pub(crate) fn command(state: &Arc<AppState>, cmd: &Value) -> Result<Option<i64>, String> {

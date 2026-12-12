@@ -718,14 +718,16 @@ impl Database {
             .unwrap_or(1);
         let run_id = format!("run:thread:{thread_id}:ordinal:{ordinal}");
         let root_node = format!("node:run:run%3Athread%3A{thread_id}%3Aordinal%3A{ordinal}:root");
+        let actor = input["createdBy"].as_str().unwrap_or("user");
         let mut message = json!({
-            "createdBy":"user", "creationSource":input["creationSource"].as_str().unwrap_or("web"), "id":message_id, "threadId": thread_id,
+            "createdBy":actor, "creationSource":input["creationSource"].as_str().unwrap_or("web"), "id":message_id, "threadId": thread_id,
             "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": attachments,
             "streaming": false, "createdAt": now, "updatedAt": now,
         });
         for field in ["context","notification","delegatedCompletion","scheduledTaskId","senderThreadId","outputSchema"] {
             if let Some(value) = input.get(field) { message[field] = value.clone(); }
         }
+        crate::orchestration_guest::transition(conn,thread_id,&message["context"]["guest"],true,now,command_id)?;
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'user', 0, ?5, ?5, ?6)",
             params![message_id, thread_id, run_id, root_node, now, message.to_string()],
@@ -735,19 +737,28 @@ impl Database {
             "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
             "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
             "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
-            "createdBy":"user", "creationSource":input["creationSource"].as_str().unwrap_or("web"), "type":"user_message", "messageId": message_id,
+            "createdBy":actor, "creationSource":input["creationSource"].as_str().unwrap_or("web"), "type":"user_message", "messageId": message_id,
             "inputIntent": "turn_start", "text": text, "attachments": attachments,
         });
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
             params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
-        let run = json!({
+        let mut run = json!({
             "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
             "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
             "userMessageId": message_id, "rootNodeId": root_node, "status": status, "queuePosition": (status == "queued").then_some(ordinal),
             "requestedAt": now, "startedAt": started_at, "freshContext": input["freshContext"] == true, "rs3WorkspaceStrategy":input["dispatchMode"]["workspaceStrategy"], "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
+        if status == "queued" && input.get("modelSelection").is_none() {
+            run["rs3FollowsThreadSelection"] = json!(true);
+            message["followsThreadSelection"] = json!(true);
+            conn.execute("UPDATE orchestration_v2_projection_messages SET payload_json=?2 WHERE message_id=?1",
+                params![message_id,message.to_string()]).map_err(|error| error.to_string())?;
+        }
+        if status == "preparing" && input["dispatchMode"]["workspaceStrategy"].is_object() {
+            run["workspacePreparation"] = input["dispatchMode"]["workspaceStrategy"].clone();
+        }
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
              VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6, ?7)",
@@ -772,6 +783,9 @@ impl Database {
             params![thread_id,now],
         ).map_err(|error| error.to_string())?;
         let seq = Self::append_thread_event(conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
+        let seq = if status == "preparing" {
+            crate::orchestration_prepare::item(conn,&run,"running",None,now,command_id)?
+        } else { seq };
         Ok((seq, run_id))
     }
 
@@ -884,21 +898,35 @@ impl Database {
         .map(|s| s.trim_start_matches("rs3-native:").to_string())
     }
 
-    pub fn set_native_thread_id(&self, thread_id: &str, run: &str, native: &str) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
+    pub fn provider_history(&self, thread:&str, instance:&str, cwd:&str) -> Option<(String,u64)> {
+        let conn=self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT json_extract(payload_json,'$.rs3NativeThreadId'),ordinal
+             FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND provider_instance_id=?2
+                AND status IN ('completed','interrupted') AND json_extract(payload_json,'$.rs3NativeCwd')=?3
+                AND json_type(payload_json,'$.rs3NativeThreadId')='text'
+                AND json_extract(payload_json,'$.rs3NativeRetired') IS NOT 1
+             ORDER BY ordinal DESC LIMIT 1",
+            params![thread,instance,cwd],|row|Ok((row.get(0)?,row.get(1)?)),
+        ).optional().ok().flatten()
+    }
+
+    pub fn set_native_thread_id(&self, thread_id: &str, run: &str, native: &str, cwd:&str) {
+        let mut conn = self.conn.lock().unwrap();
+        let Ok(tx)=conn.transaction() else { return; };
+        if tx.execute(
             "UPDATE orchestration_v2_projection_runs
-             SET payload_json=json_set(payload_json,'$.rs3NativeThreadId',?3)
+             SET payload_json=json_set(payload_json,'$.rs3NativeThreadId',?3,'$.rs3NativeCwd',?4)
              WHERE thread_id=?1 AND run_id=?2 AND status IN ('starting','running','waiting')",
-            params![thread_id,run,native],
-        );
-        let _ = conn.execute(
+            params![thread_id,run,native,cwd],
+        ).is_err() { return; }
+        if tx.execute(
             "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?3
              WHERE thread_id=?1 AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
                 WHERE r.run_id=?2 AND r.thread_id=?1 AND r.status IN ('starting','running','waiting')
                   AND r.provider_instance_id=orchestration_v2_projection_threads.provider_instance_id)",
             params![thread_id,run,format!("rs3-native:{native}")],
-        );
+        ).is_ok() { let _=tx.commit(); }
     }
 
     /// Project roots and thread worktrees, used to bound which files asset URLs may serve.

@@ -173,7 +173,30 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
 }
 
 /// Handles orchestration.dispatchCommand.
-pub fn dispatch_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String> {
+pub fn dispatch_command(state: &Arc<AppState>, incoming: &Value) -> Result<Value, String> {
+    let mut normalized = incoming.clone();
+    crate::orchestration_guest::attribute(state, &mut normalized)?;
+    if normalized["type"] == "message.dispatch" {
+        normalized.as_object_mut().unwrap().remove("createdBy");
+        if !normalized["delegatedCompletion"].is_null() {
+            return Err("Delegated result delivery is managed by the server".into());
+        }
+    }
+    let claims = crate::orchestration_attachments::command(state, &mut normalized)?;
+    let result = dispatch_claimed(state, &normalized);
+    if result.is_ok() {
+        claims.keep();
+        if matches!(
+            normalized["type"].as_str(),
+            Some("thread.guest-message.dismiss" | "thread.guest-share.close" | "queued-run.edit")
+        ) {
+            let _ = crate::orchestration_attachments::drain_cleanup(state);
+        }
+    }
+    result
+}
+
+fn dispatch_claimed(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String> {
     let kind = cmd.get("type").and_then(Value::as_str).unwrap_or("");
     let now = now();
     if let Some(sequence) = crate::orchestration_runs::command(state, cmd)? {
@@ -263,6 +286,7 @@ pub(crate) struct ProviderTurn {
     pub(crate) disabled_skills: Vec<String>,
     pub(crate) runtime_mode: String,
     pub(crate) native: Option<String>,
+    pub(crate) last_seen_run: Option<u64>,
     pub(crate) text: String,
     pub(crate) message: Value,
 }
@@ -305,6 +329,23 @@ impl ProviderTurn {
                 }
             }
         }
+        let cwd = thread_cwd(state, thread);
+        let history = if run["freshContext"] == true {
+            None
+        } else {
+            state.db.provider_history(id, instance, &cwd)
+        };
+        let legacy = || {
+            if run["freshContext"] != true && thread["providerInstanceId"] == instance {
+                state.db.native_thread_id(id)
+            } else {
+                None
+            }
+        };
+        let (native, last_seen_run) = match history {
+            Some((native, ordinal)) => (Some(native), Some(ordinal)),
+            None => (legacy(), None),
+        };
         Self {
             driver: crate::orchestration::provider_driver(state, instance).unwrap_or("unsupported"),
             instance: instance.to_owned(),
@@ -313,7 +354,7 @@ impl ProviderTurn {
                 .unwrap_or("default")
                 .to_owned(),
             run: run["id"].as_str().unwrap_or_default().to_owned(),
-            cwd: thread_cwd(state, thread),
+            cwd,
             model: selection["model"].as_str().map(str::to_owned),
             effort: effort.map(str::to_owned),
             disabled_skills: disabled_skills.into_iter().collect(),
@@ -321,11 +362,8 @@ impl ProviderTurn {
                 .as_str()
                 .unwrap_or("full-access")
                 .to_owned(),
-            native: if run["freshContext"] == true || thread["providerInstanceId"] != instance {
-                None
-            } else {
-                state.db.native_thread_id(id)
-            },
+            native,
+            last_seen_run,
             message: crate::orchestration_attachments::resolve(state, id, message),
             text: {
                 let message = message["text"].as_str().unwrap_or_default();

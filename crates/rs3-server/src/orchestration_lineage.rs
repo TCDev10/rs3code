@@ -60,7 +60,28 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
         .thread_projection(source)
         .ok_or("Source thread not found")?;
     let source_thread = &source_projection["thread"];
+    let side_chat = cmd["sideChat"] == true;
+    if fork
+        && side_chat
+        && (source_thread["lineage"]["sideChat"] == true
+            || source_thread["lineage"]["relationshipToParent"] == "subagent"
+            || !source_thread["delegatedFrom"].is_null())
+    {
+        return Err("This thread cannot start a side chat".into());
+    }
+    if fork
+        && side_chat
+        && list(&source_projection, "runs").iter().any(|run| {
+            run["status"] == "preparing" && run["rs3WorkspaceStrategy"]["type"] == "worktree"
+        })
+    {
+        return Err("The thread is still preparing its worktree".into());
+    }
     let source_run = stable_source(&source_projection, &cmd["sourcePoint"])?;
+    if fork && source_run.is_none() && !(side_chat && cmd["sourcePoint"]["type"] == "latest_stable")
+    {
+        return Err("No stable source run was found for this fork".into());
+    }
     let source_ordinal = source_run
         .and_then(|run| run["ordinal"].as_u64())
         .unwrap_or_default();
@@ -151,7 +172,12 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
         &target_thread["providerInstanceId"]
     };
 
-    let copied_native = if fork && source_thread["providerInstanceId"] == "codex" {
+    let copied_native = if fork
+        && source_thread["providerInstanceId"]
+            .as_str()
+            .and_then(|instance| crate::orchestration::provider_driver(state, instance))
+            == Some("codex")
+    {
         source_run
             .and_then(|run| {
                 run["rs3NativeTurnId"]
@@ -186,16 +212,17 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
     if let Some(sequence) = lookup_receipt(&tx, command, kind, target)? {
         return Ok(sequence);
     }
+    let mut group_event = None;
     if fork {
         let title = cmd["title"].as_str().map(str::to_owned).unwrap_or_else(|| {
             format!(
-                "Fork of {}",
-                source_thread["title"].as_str().unwrap_or("thread")
+                "{} fork",
+                source_thread["title"].as_str().unwrap_or("Thread")
             )
         });
         let forked_from =
             source_run.map(|run| json!({"type":"run", "threadId":source, "runId":run["id"]}));
-        let thread = json!({
+        let mut thread = json!({
             "id":target, "createdBy":"user", "creationSource":cmd["creationSource"].as_str().unwrap_or("web"),
             "projectId":source_thread["projectId"], "title":title,"providerInstanceId":target_provider,
             "modelSelection":source_thread["modelSelection"],"runtimeMode":source_thread["runtimeMode"],
@@ -207,6 +234,52 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
             "forkedFrom":forked_from, "createdAt":time,"updatedAt":time,
             "archivedAt":null,"deletedAt":null,"settledAt":null,"settledOverride":null,"lastVisitedAt":null,
         });
+        for field in [
+            "tags",
+            "issues",
+            "branchPullRequest",
+            "linkedPullRequest",
+            "toolOverrides",
+            "linkOrigin",
+        ] {
+            if let Some(value) = source_thread.get(field) {
+                thread[field] = value.clone();
+            }
+        }
+        let links = list(source_thread, "pullRequests")
+            .iter()
+            .map(|link| {
+                let mut link = link.clone();
+                if let Some(link) = link.as_object_mut() {
+                    link.remove("watch");
+                }
+                link
+            })
+            .collect::<Vec<_>>();
+        thread["pullRequests"] = json!(links);
+        if !side_chat && state.settings.current()["threadGroupsEnabled"] == true {
+            let mut group = source_thread["group"].clone();
+            if group.is_null() {
+                group = json!({"id":format!("thread-group:{}",uuid::Uuid::new_v4()),
+                    "name":source_thread["title"].as_str().unwrap_or("Thread")});
+                let mut snapshot = source_thread.clone();
+                snapshot["group"] = group.clone();
+                tx.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.group',json(?2))
+                    WHERE thread_id=?1 AND deleted_at IS NULL",params![source,group.to_string()]).map_err(err)?;
+                group_event = Some(
+                    crate::db::Database::append_thread_event(
+                        &tx,
+                        source,
+                        "thread.tags-updated",
+                        command,
+                        &time,
+                        &snapshot,
+                    )
+                    .map_err(err)?,
+                );
+            }
+            thread["group"] = group;
+        }
         crate::db::Database::insert_thread(&tx, &thread, target, &time)?;
         if let Some(native) = &copied_native {
             tx.execute("UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?2 WHERE thread_id=?1",
@@ -248,6 +321,10 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
     ).map_err(err)?;
     receipt(&tx, command, kind, target, &time, seq)?;
     tx.commit().map_err(err)?;
+    if let Some(source_sequence) = group_event {
+        crate::threads::publish_shell(state, source, source_sequence);
+        crate::threads::publish_thread(state, source);
+    }
     crate::threads::publish_shell(state, target, seq);
     crate::threads::publish_thread(state, target);
     Ok(seq)

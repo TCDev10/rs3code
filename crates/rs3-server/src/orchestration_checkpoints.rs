@@ -1023,10 +1023,29 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
                 .iter()
                 .any(|run| run["rs3NativeThreadId"] == native.as_str())
     });
+    for run in runs.iter().filter(|run| {
+        run["ordinal"].as_u64().is_some_and(|count| count > ordinal)
+            && run["status"] != "rolled_back"
+            && !run["startedAt"].is_null()
+    }) {
+        if run["rs3NativeThreadId"].is_null() && run["providerThreadId"].is_null() {
+            continue;
+        }
+        if native
+            .as_deref()
+            .is_none_or(|id| run["rs3NativeThreadId"] != id)
+            || run["rs3NativeTurnId"].is_null()
+        {
+            return Err(
+                "The provider conversation cannot be rolled back to this checkpoint".into(),
+            );
+        }
+    }
     let known_removed: Vec<_> = runs
         .iter()
         .filter(|run| {
             run["ordinal"].as_u64().is_some_and(|count| count > ordinal)
+                && run["status"] != "rolled_back"
                 && native
                     .as_deref()
                     .is_some_and(|id| run["rs3NativeThreadId"] == id)

@@ -77,18 +77,55 @@ fn pr_key(value: &Value) -> (String, String, Option<u64>) {
             let uri = value["url"].as_str()?.parse::<axum::http::Uri>().ok()?;
             Some(uri.host()?.to_owned())
         })
-        .unwrap_or_default();
-    (
-        host.trim().to_ascii_lowercase(),
-        value["repository"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .trim_matches('/')
-            .trim_end_matches(".git")
-            .to_ascii_lowercase(),
-        value["number"].as_u64(),
-    )
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let repository = value["repository"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let organization = host
+        .strip_suffix(".visualstudio.com")
+        .filter(|prefix| !prefix.contains('.'));
+    let parts: Vec<_> = repository.split('/').collect();
+    let azure = match (host.as_str(), parts.as_slice()) {
+        ("dev.azure.com", [org, "_git", repo] | [org, "defaultcollection", "_git", repo]) => {
+            Some(format!("{org}/{repo}/_git/{repo}"))
+        }
+        ("ssh.dev.azure.com" | "vs-ssh.visualstudio.com", ["v3", org, project, repo])
+        | ("dev.azure.com", [org, project, "_git", repo]) => {
+            Some(format!("{org}/{project}/_git/{repo}"))
+        }
+        (_, parts) if organization.is_some() => {
+            let org = organization.unwrap();
+            match parts.strip_prefix(&["defaultcollection"]).unwrap_or(parts) {
+                [project, "_git", repo] => Some(format!("{org}/{project}/_git/{repo}")),
+                ["_git", repo] => Some(format!("{org}/{repo}/_git/{repo}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let number = value["number"].as_u64();
+    if let Some(repo) = azure {
+        return ("dev.azure.com".into(), repo, number);
+    }
+    let repo = repository.trim_end_matches(".git");
+    let (host, repo) = match host.as_str() {
+        "source.tanstack.com" => (
+            host.as_str(),
+            repo.strip_prefix('@')
+                .or_else(|| repo.strip_prefix("%40"))
+                .unwrap_or(repo)
+                .trim_end_matches(".private"),
+        ),
+        "altssh.gitlab.com" => ("gitlab.com", repo),
+        "ssh.bitbucket.org" | "altssh.bitbucket.org" if parts.len() == 2 => ("bitbucket.org", repo),
+        _ => (host.as_str(), repo),
+    };
+    (host.to_owned(), repo.to_owned(), number)
 }
 
 fn canonical_pr_url(value: &str) -> String {
@@ -1024,6 +1061,28 @@ impl Database {
         if let Some(until) = group_wake {
             snooze(&mut thread, &until, &json!(now));
         }
+        if matches!(
+            kind,
+            "thread.guest-message.dismiss" | "thread.guest-share.close"
+        ) {
+            crate::orchestration_attachments::cleanup_guest(
+                &tx,
+                id,
+                &original["guestShare"],
+                &thread["guestShare"],
+            )?;
+        }
+        if thread["modelSelection"] != original["modelSelection"]
+            && thread["modelSelection"].is_object()
+        {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_runs SET provider_instance_id=?2,
+                   payload_json=json_set(payload_json,'$.modelSelection',json(?3),'$.providerInstanceId',?2)
+                 WHERE thread_id=?1 AND status='queued'
+                    AND json_extract(payload_json,'$.rs3FollowsThreadSelection')=1",
+                params![id,thread["providerInstanceId"].as_str(),thread["modelSelection"].to_string()],
+            ).map_err(sql)?;
+        }
         let sequence = if thread != original {
             tx.execute(
                 "UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, archived_at = ?4,
@@ -1032,7 +1091,7 @@ impl Database {
                     payload_json = ?10 WHERE thread_id = ?1",
                 params![id, thread["title"].as_str(), thread["updatedAt"].as_str(), thread["archivedAt"].as_str(),
                     thread["deletedAt"].as_str(), thread["runtimeMode"].as_str(), thread["interactionMode"].as_str(),
-                    thread["providerInstanceId"].as_str(), event == "thread.provider-switched", thread.to_string()],
+                    thread["providerInstanceId"].as_str(), event == "thread.provider-switched" || original["worktreePath"] != thread["worktreePath"], thread.to_string()],
             ).map_err(sql)?;
             let payload = match event {
                 "thread.visit-recorded" => {
@@ -1091,6 +1150,28 @@ mod tests {
         assert_eq!(thread["pinOrderKey"], "key");
         assert_eq!(thread["lastSnoozeWakeAt"], "now");
         assert!(thread["settledAt"].is_null() && thread["snoozedUntil"].is_null());
+    }
+
+    #[test]
+    fn pull_request_keys_unify_forge_aliases() {
+        let key =
+            |host, repository| pr_key(&json!({"host":host,"repository":repository,"number":5}));
+        assert_eq!(
+            key("source.tanstack.com", "@Org/Repo.private"),
+            key("source.tanstack.com", "org/repo")
+        );
+        assert_eq!(
+            key("altssh.gitlab.com", "org/subgroup/repo.git"),
+            key("gitlab.com", "org/subgroup/repo")
+        );
+        assert_eq!(
+            key("altssh.bitbucket.org", "org/repo.git"),
+            key("bitbucket.org", "org/repo")
+        );
+        assert_eq!(
+            key("ssh.dev.azure.com", "v3/org/project/repo.git"),
+            key("org.visualstudio.com", "project/_git/repo.git")
+        );
     }
 
     #[test]

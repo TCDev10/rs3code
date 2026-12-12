@@ -118,7 +118,7 @@ fn active_root(conn: &Connection, thread: &str, run: &str) -> Result<String, Str
     .ok_or_else(|| "The provider turn is no longer active".to_owned())
 }
 
-fn add_item(conn: &Connection, item: &Value) -> Result<(), String> {
+pub(crate) fn add_item(conn: &Connection, item: &Value) -> Result<(), String> {
     let thread = required(item, "threadId")?;
     let id = required(item, "id")?;
     conn.execute(
@@ -413,7 +413,9 @@ pub(crate) fn expire(state: &AppState, thread: &str, run: &str) {
             return;
         }
     }
-    let _ = tx.commit();
+    if expire_steers(&tx, thread, run, &time).is_ok() {
+        let _ = tx.commit();
+    }
 }
 
 pub(crate) fn record_steer(
@@ -428,7 +430,7 @@ pub(crate) fn record_steer(
     let id = required(cmd, "messageId")?;
     let text = cmd["text"].as_str().ok_or("Message text is required")?;
     let item_id = format!("turn-item:message:{id}");
-    let message = json!({
+    let mut message = json!({
         "id":id,"threadId":thread,"runId":run,"nodeId":root,"role":"user","text":text,
         "attachments":list(cmd,"attachments"),"streaming":false,"createdAt":time,"updatedAt":time,
         "createdBy":"user","creationSource":"web",
@@ -441,6 +443,15 @@ pub(crate) fn record_steer(
         "inputIntent":if queued.is_some() {"promoted_queued_to_steer"} else {"steer"},
     });
     if let Some(queued) = queued {
+        let original: String = conn.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1 AND run_id=?2",
+            params![id,queued["id"].as_str()],|row|row.get(0),
+        ).map_err(sql)?;
+        message = serde_json::from_str(&original).map_err(|error| error.to_string())?;
+        message["runId"] = json!(run);
+        message["nodeId"] = json!(root);
+        message["updatedAt"] = json!(time);
+        item["rs3PromotedRun"] = json!({"id":queued["id"],"nodeId":queued["rootNodeId"],"queuePosition":queued["queuePosition"]});
         let position: i64 = conn.query_row(
             "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND turn_item_id=?2",
             params![thread,item_id], |row| row.get(0),
@@ -467,6 +478,17 @@ pub(crate) fn record_steer(
             params![queued["rootNodeId"].as_str(),time],
         ).map_err(sql)?;
     } else {
+        if let Some(context) = cmd.get("context") {
+            message["context"] = context.clone();
+        }
+        crate::orchestration_guest::transition(
+            conn,
+            thread,
+            &message["context"]["guest"],
+            true,
+            time,
+            required(cmd, "commandId")?,
+        )?;
         conn.execute(
             "INSERT INTO orchestration_v2_projection_messages
                (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
@@ -484,33 +506,118 @@ pub(crate) fn record_steer(
     Ok((seq, message, item_id))
 }
 
-pub(crate) fn finish_steer(state: &AppState, thread: &str, item: &str, accepted: bool) {
-    let time = now();
-    let Ok(Some(mut item)) = state.db.turn_item(thread, item) else {
-        return;
-    };
-    if item["status"] != "pending" {
-        return;
+fn settle_steer(
+    conn: &Connection,
+    thread: &str,
+    item: &mut Value,
+    accepted: bool,
+    time: &str,
+) -> Result<i64, String> {
+    let was_pending = matches!(item["status"].as_str(), Some("pending" | "interrupted"));
+    if !was_pending {
+        return crate::orchestration_commands::sequence(conn).map_err(sql);
     }
+    let promoted = item
+        .as_object_mut()
+        .and_then(|item| item.remove("rs3PromotedRun"));
     let status = if accepted { "completed" } else { "failed" };
     item["status"] = json!(status);
     item["updatedAt"] = json!(time);
     item["completedAt"] = json!(time);
-    let mut connection = state.db.conn.lock().unwrap();
-    let Ok(tx) = connection.transaction() else {
-        return;
+    if let Some(queued) = promoted.filter(|_| !accepted) {
+        let id = required(&queued, "id")?;
+        let root = required(&queued, "nodeId")?;
+        let message = required(item, "messageId")?;
+        let restored = conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status='queued',completed_at=NULL,
+               payload_json=json_set(payload_json,'$.status','queued','$.queuePosition',?3,'$.completedAt',NULL)
+              WHERE run_id=?1 AND thread_id=?2 AND status='cancelled'",
+            params![id,thread,queued["queuePosition"].as_i64()],
+        ).map_err(sql)?;
+        if restored == 1 {
+            conn.execute(
+                "UPDATE orchestration_v2_projection_nodes SET status='pending',completed_at=NULL,
+                   payload_json=json_set(payload_json,'$.status','pending','$.completedAt',NULL) WHERE node_id=?1",
+                [root],
+            ).map_err(sql)?;
+            conn.execute(
+                "UPDATE orchestration_v2_projection_messages SET run_id=?2,node_id=?3,updated_at=?4,
+                   payload_json=json_set(payload_json,'$.runId',?2,'$.nodeId',?3,'$.updatedAt',?4)
+                 WHERE message_id=?1 AND thread_id=?5",
+                params![message,id,root,time,thread],
+            ).map_err(sql)?;
+            item["status"] = json!("completed");
+            item["inputIntent"] = json!("turn_start");
+            item["runId"] = json!(id);
+            item["nodeId"] = json!(root);
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            Database::append_thread_event(
+                conn,
+                thread,
+                "run.updated",
+                "",
+                time,
+                &serde_json::from_str(&raw).map_err(|err| err.to_string())?,
+            )
+            .map_err(sql)?;
+        }
+    }
+    conn.execute(
+        "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,payload_json=?4,run_id=?5,node_id=?6
+            WHERE turn_item_id=?1 AND status IN ('pending','interrupted')",
+        params![item["id"].as_str(),item["status"].as_str(),time,item.to_string(),item["runId"].as_str(),item["nodeId"].as_str()],
+    ).map_err(sql)?;
+    Database::append_thread_event(conn, thread, "turn-item.updated", "", time, item).map_err(sql)
+}
+
+pub(crate) fn expire_steers(
+    conn: &Connection,
+    thread: &str,
+    run: &str,
+    time: &str,
+) -> Result<(), String> {
+    let rows = {
+        let mut query=conn.prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+              WHERE thread_id=?1 AND run_id=?2 AND status IN ('pending','interrupted')
+                AND json_extract(payload_json,'$.inputIntent') IN ('steer','promoted_queued_to_steer')").map_err(sql)?;
+        let rows = query
+            .query_map(params![thread, run], |row| row.get::<_, String>(0))
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        rows
     };
-    if tx.execute(
-        "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,payload_json=?4 WHERE turn_item_id=?1 AND status='pending'",
-        params![item["id"].as_str(),status,time,item.to_string()],
-    ).ok() != Some(1) { return; }
-    let Ok(sequence) =
-        Database::append_thread_event(&tx, thread, "turn-item.updated", "", &time, &item)
-    else {
-        return;
+    for row in rows {
+        let mut item = serde_json::from_str(&row).map_err(|error| error.to_string())?;
+        settle_steer(conn, thread, &mut item, false, time)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_steer(state: &AppState, thread: &str, id: &str, accepted: bool) {
+    let result = || -> Result<Option<i64>, String> {
+        let mut connection = state.db.conn.lock().unwrap();
+        let tx = connection.transaction().map_err(sql)?;
+        let raw:Option<String>=tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND turn_item_id=?2",
+            params![thread,id],|row|row.get(0),
+        ).optional().map_err(sql)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut item = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        let seq = settle_steer(&tx, thread, &mut item, accepted, &now())?;
+        tx.commit().map_err(sql)?;
+        Ok(Some(seq))
     };
-    if tx.commit().is_ok() {
-        drop(connection);
+    if let Ok(Some(sequence)) = result() {
         publish_shell(state, thread, sequence);
         publish_thread(state, thread);
     }

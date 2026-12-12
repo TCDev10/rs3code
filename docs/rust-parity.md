@@ -17,7 +17,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 18   | 13      | 15         | 228     |
 | HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 26   | 39      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 28   | 37      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
 | Feature areas                                          | 24    | 0    | 3       | 7          | 14      |
@@ -408,22 +408,22 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Command                                        | Rust status | Notes                                                                                                                       |
 | ---------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
 | checkpoint.rollback | partial | Restores scoped Git worktrees with guards and rewinds Codex history when native IDs are available. Other native rollback and legacy checkpoint recovery remain. |
-| defer_start | partial | Creates a preparing run and can provision a requested workspace. Project setup scripts and restart recovery remain. |
-| delegated_task.completion-delivery.acknowledge | partial     | Records acknowledgement and an observing parent run for local tasks; delivery cohort races and held result handling remain  |
-| delegated_task.completion-delivery.dispose     | partial     | Disposes a completed local task delivery; lacks delivery cohort coordination                                                |
+| defer_start | partial | Persists the workspace strategy and preparation card. Setup scripts run in the workspace; terminal integration and asynchronous setup parity remain. |
+| delegated_task.completion-delivery.acknowledge | partial | Records observations idempotently and updates or cancels an outstanding notification for the cohort. Cross-environment delivery remains. |
+| delegated_task.completion-delivery.dispose | partial | Disposes the task result and removes it from the queued cohort notification. Cross-environment delivery remains. |
 | delegated_task.request | partial | Atomically creates child thread, task and first queued turn for Codex or Claude. Provider-wide delivery cohort coordination remains. |
-| delegated_task.wake-policy                     | partial     | Updates local task wake policy and can offer a pending result; lacks delivery cohort reconciliation                         |
+| delegated_task.wake-policy | partial | Reconciles pending results and combines them with the current queued cohort notification. Cross-environment delivery remains. |
 | message.dispatch | partial | Starts, queues, steers and restarts local Codex and Claude turns with stored attachments. Other provider runtimes and upload-ticket claim semantics remain. |
-| notification.delivery.accept                   | partial     | Accepts a pending local delegated notification; lacks cohort and late unread delivery reconciliation                        |
-| prepared-run.fail | partial | Persists workspace preparation failure and ends the run. Repairs following setup or server failure remain. |
-| prepared-run.progress | partial | Stores the current phase of a preparing run. Project setup timeline items remain. |
-| prepared-run.release | partial | Prepares the requested workspace and releases the run to its runnable queue. Project setup scripts remain. |
-| prepared-run.retry | partial | Reattempts local workspace preparation for a failed run. Recovery state across server restarts remains. |
+| notification.delivery.accept | partial | Correlates acceptance by cohort generation and ignores obsolete delivery hosts. Full notification turn-item parity remains. |
+| prepared-run.fail | partial | Persists failure and completes the preparation card. The separate TypeScript failure card and repair hooks remain. |
+| prepared-run.progress | done | Persists worktree and setup phases and updates the preparation card. |
+| prepared-run.release | partial | Releases a prepared run after its workspace and setup complete, respecting the held queue. Asynchronous setup remains. |
+| prepared-run.retry | partial | Retries a failed or stopped preparation on the same run with a new attempt guard. Setup terminal and worktree repair integration remain. |
 | provider-session.detach | partial | Removes the binding, clears its owned resume ID and interrupts the matching local turn. Shared-session last-binding retirement remains. |
-| provider.switch | partial | Updates provider selection without attaching a late session from the old provider and carries bounded transcript context to a fresh session. Per-provider resume history and full delta handoffs remain. |
-| queue.resume | partial | Releases a held queue and starts the next supported turn. Recovery of interrupted queue delivery across a server restart remains. |
+| provider.switch | partial | Resumes provider-specific history and supplies transcript changes since that provider last ran. Provider account isolation and shared session retirement remain. |
+| queue.resume | partial | Persists queue release and recovers eligible queued runs after restart. Provider-account limits and cross-provider delivery remain. |
 | queue_after_active | partial | Orders local queued messages after an active turn. Provider-specific queue delivery and recovery reconciliation remain. |
-| queued-message.promote-to-steer | partial | Delivers through the active provider and moves the message into that run on local adapters. Durable reconciliation after provider rejection or interruption remains. |
+| queued-message.promote-to-steer | partial | Restores the original queue entry on native rejection or loss of the active turn. Provider-specific steering fallback remains. |
 | queued-run.cancel                              | partial     | Cancels the queued run and root node; attachment cleanup and delivery reconciliation remain                                 |
 | queued-run.edit                                | partial     | Edits queued text, attachments and model in SQLite; attachment claims and provider context rules remain                     |
 | queued-run.reorder                             | done        | Moves a queued run before another or to the tail and persists the resulting order                                           |
@@ -443,8 +443,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.delete                                  | done        | applied to the projection                                                                                                   |
 | thread.fork | partial | Creates a fork with lineage, inherited items and portable context or native Codex lineage when available. Fork-from-checkpoint worktree restoration remains. |
 | thread.group.set | done | Honors feature gating and the expected group, and inherits a sleeping group's latest wake time when the joining thread can sleep. |
-| thread.guest-message.dismiss                   | partial     | Dismisses a pending guest message and removes attachment references; physical attachment cleanup remains                    |
-| thread.guest-share.close                       | partial     | Clears the stored guest share; tunnel and pending attachment cleanup remain                                                 |
+| thread.guest-message.dismiss | done | Dismisses pending submissions and durably schedules deletion of their unreferenced attachments. |
+| thread.guest-share.close | partial | Closes the persisted share and removes unreferenced pending attachments. Live tunnel teardown remains. |
 | thread.interaction-mode.set                    | done        | Updates the thread projection and indexed interaction mode                                                                  |
 | thread.issue.link                              | done        | Adds a normalized issue linkage without duplicate links                                                                     |
 | thread.issue.unlink                            | done        | Removes the issue matching the normalized tracker key                                                                       |
@@ -454,10 +454,10 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.model-selection.set | partial | Checks provider availability and changes selection with compatible native resume or portable context. Live reuse and recovery across provider/model changes remain. |
 | thread.pin                                     | done        | applied to the projection                                                                                                   |
 | thread.pin.reorder                             | done        | Persists the requested pin order key and avoids bumping unchanged keys                                                      |
-| thread.pull-request-link.sync | partial | Persists the host snapshot and stack, normalizes GitCafe URLs and folds duplicate stored keys. Additional forge aliases remain. |
-| thread.pull-request.link | partial | Creates or restores a link and preserves a legacy branch pull request when appropriate. Forge-specific key aliases remain. |
+| thread.pull-request-link.sync | partial | Stores snapshots and stacks, normalizes known forge aliases and folds duplicate records. Custom forge authority resolution remains. |
+| thread.pull-request.link | partial | Preserves legacy branch links and matches GitCafe, TanStack Source, GitLab, Bitbucket and Azure DevOps aliases. Custom forge authority resolution remains. |
 | thread.pull-request.sync | done | Guards workspace, branch, legacy links and thread sequence before applying discovery and replacing the matching legacy link. |
-| thread.pull-request.unlink | partial | Removes duplicate stored keys and preserves a tombstone for branch or stack entries. Forge-specific key aliases remain. |
+| thread.pull-request.unlink | partial | Folds known forge aliases and preserves branch and stack tombstones. Custom forge authority resolution remains. |
 | thread.pull-request.watch                      | partial     | Stores pull request watch state and its resume watermark; host monitoring and wake delivery remain                          |
 | thread.runtime-mode.set                        | done        | Updates the thread projection and indexed runtime mode                                                                      |
 | thread.settle                                  | done        | applied to the projection                                                                                                   |

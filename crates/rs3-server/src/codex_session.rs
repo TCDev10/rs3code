@@ -171,7 +171,7 @@ async fn execute(
     };
     let result = if let Some(result) = prepared {
         let (native, turn_id) = result?;
-        state.db.set_native_thread_id(thread, &turn.run, &native);
+        state.db.set_native_thread_id(thread, &turn.run, &native, &turn.cwd);
         crate::orchestration_runtime::session_started(state, thread, &turn)?;
         drive(
             &mut channel,
@@ -601,6 +601,7 @@ mod tests {
                 disabled_skills: Vec::new(),
                 runtime_mode: "read-only".into(),
                 native: Some("native".into()),
+                last_seen_run: None,
                 text: "hello".into(),
                 message: json!({}),
             };

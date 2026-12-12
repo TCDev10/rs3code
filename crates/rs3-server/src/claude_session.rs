@@ -285,7 +285,7 @@ async fn execute(
                             match frame["subtype"].as_str() {
                                 Some("init") => {
                                     if let Some(native) = frame["session_id"].as_str() {
-                                        state.db.set_native_thread_id(thread,&turn.run,native);
+                                        state.db.set_native_thread_id(thread,&turn.run,native,&turn.cwd);
                                         session = Some(native.to_owned());
                                     }
                                 }

@@ -1,6 +1,8 @@
 use crate::orchestration::list;
 use crate::state::AppState;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -78,7 +80,7 @@ fn owned_path(root: &Path, thread: &str, file: &Value) -> Option<PathBuf> {
     let metadata = candidate.symlink_metadata().ok()?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
-        || metadata.len() > 1024 * 1024 * 1024
+        || metadata.len() > 2 * 1024 * 1024 * 1024
     {
         return None;
     }
@@ -90,7 +92,7 @@ pub(crate) fn resolve(state: &AppState, thread: &str, message: &Value) -> Value 
     let root = state.t3_home.join("userdata").join("attachments");
     let mut message = message.clone();
     if let Some(files) = message["attachments"].as_array_mut() {
-        for file in files.iter_mut().take(20) {
+        for file in files.iter_mut().take(100) {
             let path = owned_path(&root, thread, file);
             if let Some(object) = file.as_object_mut() {
                 object.remove("rs3LocalPath");
@@ -100,7 +102,7 @@ pub(crate) fn resolve(state: &AppState, thread: &str, message: &Value) -> Value 
                 file["rs3LocalPath"] = json!(path);
             }
         }
-        files.truncate(20);
+        files.truncate(100);
     }
     message
 }
@@ -136,6 +138,286 @@ pub(crate) fn claude_images(message: &Value) -> Vec<Value> {
         if bytes.len() > CAP { return None; }
         Some(json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":STANDARD.encode(bytes)}}))
     }).collect()
+}
+
+#[derive(Default)]
+pub(crate) struct Claims(Vec<PathBuf>);
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Claims {
+    pub(crate) fn keep(mut self) {
+        self.0.clear();
+    }
+
+    fn copy(&mut self, from: &Path, to: PathBuf, max: u64) -> Result<u64, String> {
+        let mut source = std::fs::File::open(from)
+            .map_err(|_| "Attachment could not be opened")?
+            .take(max + 1);
+        let mut dest = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&to)
+            .map_err(|_| "Attachment could not be claimed")?;
+        self.0.push(to);
+        std::io::copy(&mut source, &mut dest).map_err(|_| "Attachment could not be copied".into())
+    }
+
+    pub(crate) fn files(
+        &mut self,
+        home: &Path,
+        thread: &str,
+        files: &mut Value,
+    ) -> Result<(), String> {
+        let files = files.as_array_mut().ok_or("Invalid attachments")?;
+        let root = home.join("userdata").join("attachments");
+        let target = segment(thread);
+        let mut ids = HashSet::new();
+        let mut images = 0u64;
+        if files.len() > 100 {
+            return Err("Too many attachments".into());
+        }
+        for file in files.iter_mut() {
+            let id = crate::orchestration::required(file, "id")?.to_owned();
+            if !ids.insert(id.clone()) {
+                return Err("Duplicate attachment IDs".into());
+            }
+            let size = file["sizeBytes"]
+                .as_u64()
+                .ok_or("Attachment size is required")?;
+            if file["type"] == "image" {
+                images = images.saturating_add(size);
+                if size > 10 * 1024 * 1024 || images > 80 * 1024 * 1024 {
+                    return Err("Image attachments exceed their size limit".into());
+                }
+            } else if size > 2 * 1024 * 1024 * 1024 {
+                return Err("Attachment exceeds its size limit".into());
+            }
+            if let Some(mime) = file["mimeType"].as_str() {
+                file["mimeType"] = json!(mime.to_ascii_lowercase());
+            }
+            let source = owned_path(&root, thread, file).ok_or("Attachment not found")?;
+            if source.metadata().map_err(|_| "Attachment not found")?.len() != size {
+                return Err("Stored attachment size does not match".into());
+            }
+            if let Some(pending) = id.strip_prefix("pending-") {
+                if target.is_empty() {
+                    return Err("Invalid attachment thread".into());
+                }
+                let suffix = pending.get(36..).ok_or("Invalid attachment ID")?;
+                file["id"] = json!(format!("{target}-{}{suffix}", uuid::Uuid::new_v4()));
+                let dest = source
+                    .parent()
+                    .ok_or("Attachment directory is unavailable")?
+                    .join(filename(thread, file).ok_or("Invalid attachment type")?);
+                if self.copy(&source, dest.clone(), size)? != size {
+                    return Err("Stored attachment changed while copying".into());
+                }
+                let mut sidecar = source.as_os_str().to_os_string();
+                sidecar.push(".txt");
+                let sidecar = PathBuf::from(sidecar);
+                if sidecar
+                    .symlink_metadata()
+                    .is_ok_and(|info| info.is_file() && info.len() <= 1024 * 1024)
+                    && sidecar
+                        .canonicalize()
+                        .ok()
+                        .and_then(|path| path.parent().map(Path::to_owned))
+                        == source.parent().map(Path::to_owned)
+                {
+                    let mut dest_sidecar = dest.into_os_string();
+                    dest_sidecar.push(".txt");
+                    self.copy(&sidecar, PathBuf::from(dest_sidecar), 1024 * 1024)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn command(state: &AppState, input: &mut Value) -> Result<Claims, String> {
+    let command_type = input["type"].as_str().unwrap_or_default().to_owned();
+    let kind = command_type.as_str();
+    let mut claims = Claims::default();
+    if !matches!(
+        kind,
+        "message.dispatch"
+            | "queued-run.edit"
+            | "runtime-request.respond"
+            | "thread.metadata.update"
+    ) {
+        return Ok(claims);
+    }
+    let thread = crate::orchestration::required(input, "threadId")?.to_owned();
+    let id = crate::orchestration::required(input, "commandId")?;
+    if crate::orchestration_commands::lookup_receipt(
+        &state.db.conn.lock().unwrap(),
+        id,
+        kind,
+        &thread,
+    )?
+    .is_some()
+    {
+        return Ok(claims);
+    }
+    if kind == "message.dispatch" {
+        if let Some(guest_id) = input["guestMessageId"].as_str() {
+            let snapshot = state.db.thread_payload(&thread).ok_or("Thread not found")?;
+            let guest = list(&snapshot["guestShare"], "messages")
+                .iter()
+                .find(|message| message["id"] == guest_id && message["status"] == "pending")
+                .ok_or("Guest message is no longer pending")?;
+            input["attachments"] = json!(list(guest, "attachments"));
+        }
+    }
+    if matches!(kind, "message.dispatch" | "queued-run.edit") && input.get("attachments").is_some()
+    {
+        claims.files(&state.t3_home, &thread, &mut input["attachments"])?;
+    }
+    if kind == "runtime-request.respond" {
+        if let Some(map) = input["attachmentsByQuestionId"].as_object_mut() {
+            if map
+                .values()
+                .map(|files| files.as_array().map_or(0, Vec::len))
+                .sum::<usize>()
+                > 100
+            {
+                return Err("Too many question attachments".into());
+            }
+            for files in map.values_mut() {
+                claims.files(&state.t3_home, &thread, files)?;
+            }
+        }
+    }
+    if kind == "thread.metadata.update" && input["continuation"].get("attachments").is_some() {
+        claims.files(
+            &state.t3_home,
+            &thread,
+            &mut input["continuation"]["attachments"],
+        )?;
+    }
+    Ok(claims)
+}
+
+pub(crate) fn cleanup(
+    conn: &Connection,
+    thread: &str,
+    before: &[Value],
+    after: &[Value],
+) -> Result<(), String> {
+    let mut dropped = before
+        .iter()
+        .filter(|file| !after.iter().any(|kept| kept["id"] == file["id"]))
+        .peekable();
+    if dropped.peek().is_none() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rs3_attachment_cleanup (
+        file_name TEXT PRIMARY KEY, attachment_id TEXT NOT NULL, thread_id TEXT NOT NULL
+    )",
+    )
+    .map_err(|error| error.to_string())?;
+    for file in dropped {
+        if let Some(name) = filename(thread, file) {
+            conn.execute(
+                "INSERT OR IGNORE INTO rs3_attachment_cleanup VALUES (?1,?2,?3)",
+                params![name, file["id"].as_str(), thread],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_guest(
+    conn: &Connection,
+    thread: &str,
+    before: &Value,
+    after: &Value,
+) -> Result<(), String> {
+    let before: Vec<_> = list(before, "messages")
+        .iter()
+        .filter(|message| message["status"] == "pending")
+        .flat_map(|message| list(message, "attachments"))
+        .cloned()
+        .collect();
+    let after: Vec<_> = list(after, "messages")
+        .iter()
+        .filter(|message| message["status"] != "dismissed")
+        .flat_map(|message| list(message, "attachments"))
+        .cloned()
+        .collect();
+    cleanup(conn, thread, &before, &after)
+}
+
+pub(crate) fn drain_cleanup(state: &AppState) -> Result<(), rusqlite::Error> {
+    let conn = state.db.conn.lock().unwrap();
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rs3_attachment_cleanup')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let mut query = conn.prepare(
+        "SELECT file_name,attachment_id,thread_id FROM rs3_attachment_cleanup LIMIT 200",
+    )?;
+    let entries = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let root = state.t3_home.join("userdata").join("attachments");
+    for (name, id, thread) in entries {
+        if name.split_once('.').is_none_or(|(prefix, suffix)| {
+            prefix != id
+                || suffix.is_empty()
+                || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            continue;
+        }
+        let referenced:bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages m,json_each(m.payload_json,'$.attachments') a
+                        WHERE m.thread_id=?1 AND json_extract(a.value,'$.id')=?2)
+             OR EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items item,
+                       json_tree(item.payload_json,'$.questionAnswer.attachmentsByQuestionId') a
+                        WHERE item.thread_id=?1 AND a.key='id' AND a.value=?2)
+             OR EXISTS(SELECT 1 FROM orchestration_v2_projection_threads t,
+                       json_each(t.payload_json,'$.guestShare.messages') m,json_each(m.value,'$.attachments') a
+                        WHERE t.thread_id=?1 AND json_extract(a.value,'$.id')=?2)",
+            params![thread,id],|row|row.get(0))?;
+        if !referenced {
+            let mut failed = false;
+            for path in [root.join(&name), root.join(format!("{name}.txt"))] {
+                if let Err(error) = std::fs::remove_file(path) {
+                    failed |= error.kind() != std::io::ErrorKind::NotFound;
+                }
+            }
+            if failed {
+                continue;
+            }
+        }
+        conn.execute(
+            "DELETE FROM rs3_attachment_cleanup WHERE file_name=?1",
+            [name],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
