@@ -153,30 +153,81 @@ impl Database {
         out
     }
 
-    /// V2 thread shells are stored as JSON payloads by the TypeScript server.
-    /// Rows whose payload is not a shell object are skipped.
+    /// Builds V2 thread shells from the stored app-thread payloads plus the runs and
+    /// item counts, approximating the TypeScript shell projection.
     pub fn threads(&self, archived: bool) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
         let sql = if archived {
-            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NOT NULL ORDER BY updated_at DESC"
+            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NOT NULL ORDER BY updated_at DESC"
         } else {
-            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC"
+            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(sql) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for row in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<Value>(&row) {
-                    // payload_json is the app thread, not the shell. Until the shell
-                    // fields are derived, only emit rows that already carry them, so a
-                    // thread written by the TypeScript server cannot break the snapshot.
-                    if v.get("id").is_some() && v.get("status").is_some() && v.get("itemCount").is_some() {
-                        out.push(v);
-                    }
-                }
+        let rows: Vec<(String, String)> = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => return out,
+        };
+        drop(stmt);
+        for (thread_id, payload) in rows {
+            let Ok(mut v) = serde_json::from_str::<Value>(&payload) else { continue };
+            if v.get("id").is_none() {
+                continue;
             }
+            if v.get("status").is_some() && v.get("itemCount").is_some() {
+                out.push(v);
+                continue;
+            }
+            let latest: Option<(String, String, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT run_id, status, completed_at, requested_at FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                    params![thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let item_count: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(item_count), 0) FROM orchestration_v2_projection_turn_item_counts WHERE thread_id = ?1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let obj = v.as_object_mut().unwrap();
+            let (latest_run_id, status, active_run_id) = match &latest {
+                Some((run_id, status, _, _)) => {
+                    let active = matches!(status.as_str(), "preparing" | "queued" | "starting" | "running" | "waiting");
+                    (
+                        json!(run_id),
+                        json!(status),
+                        if active { json!(run_id) } else { Value::Null },
+                    )
+                }
+                None => (Value::Null, json!("idle"), Value::Null),
+            };
+            obj.insert("latestRunId".into(), latest_run_id);
+            obj.insert("status".into(), status);
+            obj.insert("activeRunId".into(), active_run_id);
+            if let Some((_, _, completed, requested)) = &latest {
+                obj.entry("latestRunRequestedAt".to_string()).or_insert(json!(requested));
+                obj.entry("latestRunCompletedAt".to_string()).or_insert(json!(completed));
+            }
+            obj.entry("pendingRuntimeRequest".to_string()).or_insert(Value::Null);
+            obj.insert("latestVisibleMessage".into(), Value::Null);
+            obj.entry("latestUserMessageAt".to_string()).or_insert(Value::Null);
+            obj.entry("hasActionableProposedPlan".to_string()).or_insert(json!(false));
+            obj.insert("itemCount".into(), json!(item_count.max(0)));
+            obj.insert("visibleItemCount".into(), json!(item_count.max(0)));
+            for key in ["branch", "worktreePath", "forkedFrom", "activeProviderThreadId", "archivedAt", "settledOverride", "settledAt", "deletedAt"] {
+                obj.entry(key.to_string()).or_insert(Value::Null);
+            }
+            if !obj.contains_key("lineage") {
+                obj.insert("lineage".into(), json!({ "parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id }));
+            }
+            out.push(v);
         }
         out
     }
