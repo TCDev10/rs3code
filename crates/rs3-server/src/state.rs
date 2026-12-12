@@ -115,6 +115,15 @@ impl AppState {
             json!(Self::path_string(&self.t3_home.join("scratch-workspaces")));
         cfg["newProjectsRoot"] = json!(format!("{home}{}rs3code-projects", std::path::MAIN_SEPARATOR));
         cfg["serverTime"] = json!(crate::auth::iso(crate::auth::now_ms()));
+        // The template omits per-provider check timestamps (required by the schema).
+        let now = crate::auth::iso(crate::auth::now_ms());
+        if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
+            for provider in providers {
+                if let Some(obj) = provider.as_object_mut() {
+                    obj.entry("checkedAt".to_string()).or_insert_with(|| json!(now));
+                }
+            }
+        }
         if let Some(obs) = cfg.get_mut("observability").and_then(Value::as_object_mut) {
             let logs = self
                 .t3_home

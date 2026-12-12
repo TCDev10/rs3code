@@ -141,7 +141,11 @@ fn handle_request(
             let _ = tx.send(success(&id, Value::Null));
         }
         "orchestration.subscribeShell" => {
-            let _ = tx.send(chunk(&id, vec![state.shell_snapshot()]));
+            let mut values = vec![state.shell_snapshot()];
+            if payload.get("requestCompletionMarker").and_then(Value::as_bool) == Some(true) {
+                values.push(json!({ "kind": "synchronized", "throughSequence": state.db.max_sequence() }));
+            }
+            let _ = tx.send(chunk(&id, values));
             // Keep the stream open; shell updates are not pushed yet.
             let handle = tokio::spawn(async {});
             streams.insert(id, handle);
