@@ -124,6 +124,50 @@ impl AppState {
                 }
             }
         }
+        // Seed provider status from the TS server's status cache (<t3Home>/caches/<instanceId>.json),
+        // the same way the TS registry hydrates boot snapshots. Live provider checks are not
+        // implemented in the Rust server yet.
+        if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
+            let cache_dir = self.t3_home.join("caches");
+            for provider in providers {
+                let Some(obj) = provider.as_object_mut() else { continue };
+                let Some(instance_id) = obj.get("instanceId").and_then(Value::as_str).map(str::to_owned) else { continue };
+                if instance_id.contains(['/', '\\']) || instance_id.starts_with('.') {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(cache_dir.join(format!("{instance_id}.json"))) else { continue };
+                let Ok(cached) = serde_json::from_str::<Value>(&text) else { continue };
+                let same = cached.get("instanceId").and_then(Value::as_str).map_or(true, |v| v == instance_id)
+                    && cached.get("driver") == obj.get("driver");
+                if !same || obj.get("enabled") == Some(&Value::Bool(false)) || cached.get("enabled") == Some(&Value::Bool(false)) {
+                    continue;
+                }
+                obj.remove("message");
+                for key in ["installed", "version", "status", "auth", "checkedAt", "slashCommands", "skills", "message"] {
+                    if let Some(v) = cached.get(key) {
+                        if !v.is_null() {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+                // Append cached non-custom models the template does not list.
+                if let (Some(models), Some(cached_models)) = (
+                    obj.get_mut("models").and_then(Value::as_array_mut),
+                    cached.get("models").and_then(Value::as_array),
+                ) {
+                    let known: Vec<String> = models
+                        .iter()
+                        .filter_map(|m| m.get("slug").and_then(Value::as_str).map(str::to_owned))
+                        .collect();
+                    for m in cached_models {
+                        let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
+                        if m.get("isCustom") != Some(&Value::Bool(true)) && !known.iter().any(|k| k == slug) {
+                            models.push(m.clone());
+                        }
+                    }
+                }
+            }
+        }
         if let Some(obs) = cfg.get_mut("observability").and_then(Value::as_object_mut) {
             let logs = self
                 .t3_home

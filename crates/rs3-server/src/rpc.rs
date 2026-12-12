@@ -189,6 +189,29 @@ fn handle_request(
             });
             streams.insert(id, handle);
         }
+        "server.refreshProviders" => {
+            // Providers are served from the cached statuses; no live checks yet.
+            let providers = if payload.get("modelCatalogOnly").and_then(Value::as_bool) == Some(true)
+                || payload.get("limitsOnly").and_then(Value::as_bool) == Some(true)
+                || payload.get("omitProviders").and_then(Value::as_bool) == Some(true)
+            {
+                json!([])
+            } else {
+                state
+                    .server_config()
+                    .get("providers")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            };
+            let _ = tx.send(success(&id, json!({ "providers": providers })));
+        }
+        "preview.reportProfiles" => {
+            let _ = tx.send(success(&id, Value::Null));
+        }
+        "subscribePreviewEvents" | "subscribeProjectClones" | "subscribeAuthAccess" => {
+            // Stay open without emitting: these streams only carry later changes.
+            streams.insert(id, tokio::spawn(async {}));
+        }
         "orchestration.getArchivedShellSnapshot" => {
             let _ = tx.send(success(
                 &id,
