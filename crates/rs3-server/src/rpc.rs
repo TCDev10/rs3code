@@ -309,6 +309,53 @@ fn handle_request(
         "server.getProviderRuntimeModeLimits" => {
             let _ = tx.send(success(&id, json!({ "limits": [] })));
         }
+        "scheduledTasks.subscribe" => {
+            let tz = std::env::var("TZ").unwrap_or_default();
+            let mut v = json!({ "tasks": [] });
+            if !tz.is_empty() {
+                v["timeZone"] = json!(tz);
+            }
+            let _ = tx.send(chunk(&id, vec![v]));
+            streams.insert(id, tokio::spawn(async {}));
+        }
+        "orchestration.subscribePromptSuggestion" => {
+            let _ = tx.send(chunk(&id, vec![Value::Null]));
+            streams.insert(id, tokio::spawn(async {}));
+        }
+        "subscribeWorktreeSetup" => {
+            let _ = tx.send(chunk(&id, vec![Value::Null]));
+            streams.insert(id, tokio::spawn(async {}));
+        }
+        "worktreeSetup.cancel" => {
+            let _ = tx.send(success(&id, json!({ "cancelled": false })));
+        }
+        "workspace.taskFolder" => {
+            let _ = tx.send(success(&id, json!({ "taskFolder": null })));
+        }
+        "subscribeDeviceState" => {
+            let _ = tx.send(chunk(
+                &id,
+                vec![json!({
+                    "hostStatus": "disabled",
+                    "hostStatuses": {},
+                    "hosts": [],
+                    "devices": [],
+                    "sessions": [],
+                    "onboardingCompleted": false,
+                    "agentAccessEnabled": false,
+                    "hubBasePath": "",
+                    "revision": 0,
+                })],
+            ));
+            streams.insert(id, tokio::spawn(async {}));
+        }
+        "subscribeDiscoveredLocalServers" => {
+            let _ = tx.send(chunk(
+                &id,
+                vec![json!({ "servers": [], "scannedAt": crate::auth::iso(crate::auth::now_ms()) })],
+            ));
+            streams.insert(id, tokio::spawn(async {}));
+        }
         "subscribeHtmlPreviewTheme" => {
             // Stay open without emitting until this area is implemented.
             streams.insert(id, tokio::spawn(async {}));
@@ -387,6 +434,7 @@ fn handle_request(
             let _ = tx.send(success(&id, Value::Null));
         }
         "terminal.resize" => {
+            crate::terminal::resize(&state.terminals, &payload);
             let _ = tx.send(success(&id, Value::Null));
         }
         "terminal.clear" => {
