@@ -101,13 +101,30 @@ impl Drop for SidecarState {
 }
 
 pub fn start_sidecar(app: &AppHandle, app_data_dir: &Path) -> Result<SidecarState, String> {
-    let node_bin = find_node_binary().ok_or_else(|| {
-        "Node.js runtime not found. Install Node.js (>=22) and ensure `node` is on PATH, or set RS3CODE_NODE_PATH.".to_string()
-    })?;
+    let use_rust = env::var("RS3_SERVER")
+        .map(|v| v.trim().eq_ignore_ascii_case("rust"))
+        .unwrap_or(false);
 
-    let server_entry = find_server_entry(app).ok_or_else(|| {
-        "Built server sidecar (server/dist/bin.mjs) not found. Run `pnpm run build:desktop:sidecar` or set RS3CODE_SERVER_ENTRY.".to_string()
-    })?;
+    let server_entry = find_server_entry(app);
+    let node_bin = if use_rust {
+        None
+    } else {
+        Some(find_node_binary().ok_or_else(|| {
+            "Node.js runtime not found. Install Node.js (>=22) and ensure `node` is on PATH, or set RS3CODE_NODE_PATH.".to_string()
+        })?)
+    };
+    if !use_rust && server_entry.is_none() {
+        return Err(
+            "Built server sidecar (server/dist/bin.mjs) not found. Run `pnpm run build:desktop:sidecar` or set RS3CODE_SERVER_ENTRY.".to_string(),
+        );
+    }
+    let rust_bin = if use_rust {
+        Some(find_rust_server_binary(app).ok_or_else(|| {
+            "Rust server binary (rs3-server) not found. Build crates/rs3-server or set RS3CODE_RUST_SERVER_PATH.".to_string()
+        })?)
+    } else {
+        None
+    };
 
     let port = pick_free_port()?;
     let bootstrap_token = generate_bootstrap_token();
@@ -148,17 +165,38 @@ pub fn start_sidecar(app: &AppHandle, app_data_dir: &Path) -> Result<SidecarStat
         .map_err(|err| format!("Failed to serialize server bootstrap envelope: {err}"))?;
     bootstrap_line.push('\n');
 
-    let mut cmd = Command::new(&node_bin);
-    cmd.arg(&server_entry)
-        .arg("--bootstrap-fd")
-        .arg("0")
-        .stdin(Stdio::piped())
+    let mut cmd = match (&rust_bin, &node_bin, &server_entry) {
+        (Some(rust), _, _) => {
+            let mut cmd = Command::new(rust);
+            cmd.arg("--bootstrap-fd").arg("0");
+            // The UI assets are staged with the TypeScript sidecar.
+            if let Some(client) = server_entry
+                .as_ref()
+                .and_then(|e| e.parent())
+                .map(|d| d.join("client"))
+                .filter(|d| d.join("index.html").is_file())
+            {
+                cmd.env("RS3_STATIC_DIR", client);
+            }
+            cmd
+        }
+        (None, Some(node), Some(entry)) => {
+            let mut cmd = Command::new(node);
+            cmd.arg(entry).arg("--bootstrap-fd").arg("0");
+            if let Some(entry_parent) = entry.parent().and_then(|p| p.parent()) {
+                cmd.current_dir(entry_parent);
+            }
+            cmd
+        }
+        _ => return Err("No server backend selected.".to_string()),
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-
-    if let Some(entry_parent) = server_entry.parent().and_then(|p| p.parent()) {
-        cmd.current_dir(entry_parent);
-    }
+    let program_label = rust_bin
+        .clone()
+        .or_else(|| node_bin.clone())
+        .unwrap_or_default();
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -168,9 +206,8 @@ pub fn start_sidecar(app: &AppHandle, app_data_dir: &Path) -> Result<SidecarStat
 
     let mut child = cmd.spawn().map_err(|err| {
         format!(
-            "Failed to spawn server sidecar ({} {}): {err}",
-            node_bin.display(),
-            server_entry.display()
+            "Failed to spawn server sidecar ({}): {err}",
+            program_label.display()
         )
     })?;
 
@@ -238,6 +275,46 @@ fn find_node_binary() -> Option<PathBuf> {
     }
 
     None
+}
+
+fn find_rust_server_binary(app: &AppHandle) -> Option<PathBuf> {
+    let binary_name = if cfg!(windows) {
+        "rs3-server.exe"
+    } else {
+        "rs3-server"
+    };
+    if let Ok(explicit) = env::var("RS3CODE_RUST_SERVER_PATH") {
+        let path = PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(binary_name));
+        }
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("resources").join("rust-server").join(binary_name));
+        candidates.push(resource_dir.join("rust-server").join(binary_name));
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for profile in ["release", "debug"] {
+        candidates.push(
+            manifest_dir
+                .join("..")
+                .join("..")
+                .join("..")
+                .join("crates")
+                .join("rs3-server")
+                .join("target")
+                .join(profile)
+                .join(binary_name),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn find_server_entry(app: &AppHandle) -> Option<PathBuf> {

@@ -2,7 +2,7 @@ name: rs3code Tauri Desktop
 
 on:
   push:
-    branches: [main, phase-0-tauri]
+    branches: [main, "phase-*"]
   pull_request:
 
 concurrency:
@@ -60,6 +60,19 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
+
+      - name: Rust server cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/rs3-server -> target
+
+      - name: Check, test and build Rust server
+        working-directory: crates/rs3-server
+        shell: bash
+        run: |
+          cargo check --all-targets
+          cargo test
+          cargo build --release
 
       - name: Build Tauri app (Linux deb/rpm)
         if: matrix.os == 'ubuntu-24.04'

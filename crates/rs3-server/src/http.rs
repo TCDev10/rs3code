@@ -1,0 +1,387 @@
+use crate::auth::{iso, now_ms, Session, PERMISSIONS, SCOPES, SESSION_TTL_MS};
+use crate::rpc;
+use crate::state::AppState;
+use axum::body::Body;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/.well-known/t3/environment", get(environment))
+        .route("/api/auth/session", get(auth_session))
+        .route("/api/auth/browser-session", post(browser_session))
+        .route("/oauth/token", post(oauth_token))
+        .route("/api/auth/websocket-ticket", post(websocket_ticket))
+        .route("/ws", get(ws_upgrade))
+        .route("/api/projects", get(projects_snapshot))
+        .route("/api/projects/mutate", post(projects_mutate))
+        .fallback(static_or_not_found)
+        .with_state(state)
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    let mut res = (status, body.to_string()).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    res
+}
+
+async fn environment(State(state): State<Arc<AppState>>) -> Response {
+    json_response(StatusCode::OK, state.environment())
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix(&format!("{name}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Session> {
+    if let Some(authz) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(token) = authz.strip_prefix("Bearer ").or_else(|| authz.strip_prefix("DPoP ")) {
+            if let Some(s) = state.auth.session_from_token(token.trim(), &state.db) {
+                return Some(s);
+            }
+        }
+    }
+    let cookie = cookie_value(headers, &state.cookie_name())?;
+    state.auth.session_from_token(&cookie, &state.db)
+}
+
+async fn auth_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match authenticate(&state, &headers) {
+        Some(session) => json_response(
+            StatusCode::OK,
+            json!({
+                "authenticated": true,
+                "auth": state.auth_descriptor(),
+                "scopes": SCOPES,
+                "permissions": PERMISSIONS,
+                "sessionMethod": session.method,
+                "sessionId": session.session_id,
+                "expiresAt": iso(session.expires_at_ms),
+            }),
+        ),
+        None => json_response(
+            StatusCode::OK,
+            json!({ "authenticated": false, "auth": state.auth_descriptor() }),
+        ),
+    }
+}
+
+fn record_session(state: &AppState, session: &Session) {
+    let issued = iso(now_ms());
+    if let Err(err) = state.db.insert_session(
+        &session.session_id,
+        &session.method,
+        &issued,
+        &iso(session.expires_at_ms),
+    ) {
+        eprintln!("[rs3-server] failed to store session: {err}");
+    }
+}
+
+async fn browser_session(State(state): State<Arc<AppState>>, body: String) -> Response {
+    let credential = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("credential").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    if !state.auth.check_bootstrap(&credential) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "invalid_credential" }),
+        );
+    }
+    let (session, token) = state.auth.new_session("browser-session-cookie");
+    record_session(&state, &session);
+    let mut res = json_response(
+        StatusCode::OK,
+        json!({
+            "authenticated": true,
+            "scopes": SCOPES,
+            "permissions": PERMISSIONS,
+            "sessionMethod": "browser-session-cookie",
+            "expiresAt": iso(session.expires_at_ms),
+        }),
+    );
+    let expires = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(session.expires_at_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let cookie = format!(
+        "{}={}; Path=/; Expires={}; HttpOnly; SameSite=Lax",
+        state.cookie_name(),
+        token,
+        expires
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    let _ = SESSION_TTL_MS;
+    res
+}
+
+fn form_decode(input: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in input.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(&k.replace('+', " ")), percent_decode(&v.replace('+', " ")));
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn oauth_token(State(state): State<Arc<AppState>>, body: String) -> Response {
+    let form = if body.trim_start().starts_with('{') {
+        serde_json::from_str::<HashMap<String, String>>(&body).unwrap_or_default()
+    } else {
+        form_decode(&body)
+    };
+    let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
+    if grant != "urn:ietf:params:oauth:grant-type:token-exchange" {
+        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "unsupported_grant_type" }));
+    }
+    let subject = form.get("subject_token").map(String::as_str).unwrap_or("");
+    if !state.auth.check_bootstrap(subject) {
+        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+    }
+    let (session, token) = state.auth.new_session("bearer-access-token");
+    record_session(&state, &session);
+    json_response(
+        StatusCode::OK,
+        json!({
+            "access_token": token,
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "token_type": "Bearer",
+            "expires_in": SESSION_TTL_MS / 1000 - 1,
+            "scope": PERMISSIONS.join(" "),
+        }),
+    )
+}
+
+async fn websocket_ticket(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match authenticate(&state, &headers) {
+        Some(session) => {
+            let (ticket, exp) = state.auth.issue_ticket(&session.session_id);
+            json_response(StatusCode::OK, json!({ "ticket": ticket, "expiresAt": iso(exp) }))
+        }
+        None => json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })),
+    }
+}
+
+async fn ws_upgrade(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let ticket_ok = query
+        .get("wsTicket")
+        .map(|t| state.auth.check_ticket(t))
+        .unwrap_or(false);
+    if !ticket_ok && authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let protocol_ok = query.get("orchestrationProtocol").map(String::as_str) == Some("2");
+    let (mut parts, body) = req.into_parts();
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(ws) => ws,
+        Err(rej) => return rej.into_response(),
+    };
+    let _ = body;
+    if !protocol_ok {
+        return ws.on_upgrade(|mut socket: WebSocket| async move {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1008,
+                    reason: "orchestrationProtocol=2 required".into(),
+                })))
+                .await;
+        });
+    }
+    ws.on_upgrade(move |socket| rpc::handle_socket(state, socket))
+}
+
+pub fn find_static_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = std::env::var("RS3_STATIC_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("client"));
+            candidates.push(dir.join("..").join("client"));
+            candidates.push(dir.join("resources").join("server").join("dist").join("client"));
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(
+        manifest
+            .join("..")
+            .join("..")
+            .join("apps")
+            .join("desktop")
+            .join("src-tauri")
+            .join("resources")
+            .join("server")
+            .join("dist")
+            .join("client"),
+    );
+    candidates.push(
+        manifest
+            .join("..")
+            .join("..")
+            .join("apps")
+            .join("server")
+            .join("dist")
+            .join("client"),
+    );
+    candidates
+        .into_iter()
+        .find(|c| c.join("index.html").is_file())
+        .map(|c| c.canonicalize().unwrap_or(c))
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "webmanifest" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn projects_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let projects: Vec<Value> = state
+        .db
+        .projects()
+        .iter()
+        .filter_map(|p| p.get("id").and_then(Value::as_str).and_then(|id| state.db.project_http(id)))
+        .collect();
+    json_response(
+        StatusCode::OK,
+        json!({ "projects": projects, "updatedAt": iso(now_ms()) }),
+    )
+}
+
+async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let mutation: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" })),
+    };
+    let project_id = mutation.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
+    let before = state.db.project_http(&project_id);
+    match state.db.mutate_project(&mutation, &iso(now_ms())) {
+        Ok((sequence, removed)) => {
+            if removed {
+                let _ = state.shell_changes.send(json!({
+                    "kind": "project.removed", "sequence": sequence, "projectId": project_id,
+                }));
+                let mut p = before.unwrap_or_else(|| json!({ "id": project_id }));
+                p["deletedAt"] = json!(iso(now_ms()));
+                json_response(StatusCode::OK, p)
+            } else {
+                if let Some(project) = state.db.project(&project_id) {
+                    let _ = state.shell_changes.send(json!({
+                        "kind": "project.updated", "sequence": sequence, "project": project,
+                    }));
+                }
+                json_response(
+                    StatusCode::OK,
+                    state.db.project_http(&project_id).unwrap_or(Value::Null),
+                )
+            }
+        }
+        Err(message) => json_response(StatusCode::BAD_REQUEST, json!({ "error": message })),
+    }
+}
+
+async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let path = percent_decode(uri.path());
+    if path.starts_with("/api/") || path.starts_with("/oauth/") {
+        return json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" }));
+    }
+    let Some(root) = state.static_dir.as_ref() else {
+        return (StatusCode::NOT_FOUND, "UI assets not found").into_response();
+    };
+    let rel = path.trim_start_matches('/');
+    if rel.split('/').any(|seg| seg == "..") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut file = if rel.is_empty() {
+        root.join("index.html")
+    } else {
+        root.join(rel)
+    };
+    if !file.is_file() {
+        // SPA fallback for client-side routes.
+        if Path::new(rel).extension().is_some() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        file = root.join("index.html");
+    }
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let mut res = Response::new(Body::from(bytes));
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type(&file)),
+            );
+            res
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}

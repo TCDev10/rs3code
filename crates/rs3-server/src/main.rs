@@ -1,0 +1,97 @@
+//! rs3code Rust server.
+//!
+//! Speaks the same desktop bootstrap, HTTP auth and Effect RPC WebSocket
+//! protocol as the TypeScript server, so the existing web client and the
+//! Tauri shell can talk to it unchanged.
+
+mod auth;
+mod bootstrap;
+mod db;
+mod http;
+mod rpc;
+mod settings;
+mod state;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn parse_bootstrap_fd() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--bootstrap-fd" {
+            return args.next().and_then(|v| v.parse().ok());
+        }
+        if let Some(v) = arg.strip_prefix("--bootstrap-fd=") {
+            return v.parse().ok();
+        }
+    }
+    None
+}
+
+fn main() {
+    let bootstrap = match parse_bootstrap_fd() {
+        Some(fd) => match bootstrap::read_bootstrap(fd) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("[rs3-server] failed to read bootstrap envelope: {err}");
+                std::process::exit(2);
+            }
+        },
+        None => bootstrap::Bootstrap::from_env(),
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    if let Err(err) = runtime.block_on(run(bootstrap)) {
+        eprintln!("[rs3-server] fatal: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(bootstrap: bootstrap::Bootstrap) -> Result<(), String> {
+    let t3_home = PathBuf::from(&bootstrap.t3_home);
+    std::fs::create_dir_all(&t3_home)
+        .map_err(|e| format!("cannot create t3Home {}: {e}", t3_home.display()))?;
+
+    let db = db::Database::open(&t3_home)?;
+    let auth = auth::Auth::load(&t3_home, bootstrap.desktop_bootstrap_token.clone())?;
+    let settings = settings::SettingsStore::load(&t3_home)?;
+
+    let static_dir = http::find_static_dir();
+    eprintln!(
+        "[rs3-server] starting on {}:{} (t3Home={}, static={})",
+        bootstrap.host,
+        bootstrap.port,
+        t3_home.display(),
+        static_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".into())
+    );
+
+    let app_state = Arc::new(state::AppState::new(
+        bootstrap.clone(),
+        t3_home,
+        db,
+        auth,
+        settings,
+        static_dir,
+    ));
+
+    let addr = format!("{}:{}", bootstrap.host, bootstrap.port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    eprintln!("[rs3-server] listening on http://{addr}");
+
+    let router = http::router(app_state);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| format!("server error: {e}"))
+}
