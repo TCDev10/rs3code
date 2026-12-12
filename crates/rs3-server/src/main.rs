@@ -12,6 +12,7 @@ mod http;
 mod rpc;
 mod settings;
 mod state;
+mod terminal;
 mod threads;
 mod vcs;
 

@@ -309,12 +309,93 @@ fn handle_request(
         "server.getProviderRuntimeModeLimits" => {
             let _ = tx.send(success(&id, json!({ "limits": [] })));
         }
-        "subscribeTerminalMetadata" | "subscribeHtmlPreviewTheme" => {
-            // Stay open without emitting until these areas are implemented.
-            if method == "subscribeTerminalMetadata" {
-                let _ = tx.send(chunk(&id, vec![json!({ "type": "snapshot", "terminals": [] })]));
-            }
+        "subscribeHtmlPreviewTheme" => {
+            // Stay open without emitting until this area is implemented.
             streams.insert(id, tokio::spawn(async {}));
+        }
+        "subscribeTerminalMetadata" => {
+            let _ = tx.send(chunk(&id, vec![crate::terminal::metadata_snapshot(&state.terminals)]));
+            let mut meta = state.terminals.metadata.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match meta.recv().await {
+                        Ok(item) => {
+                            if tx2.send(chunk(&id2, vec![item])).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+            streams.insert(id, handle);
+        }
+        "terminal.open" => match crate::terminal::open(&state.terminals, &payload) {
+            Ok(snap) => {
+                let _ = tx.send(success(&id, snap));
+            }
+            Err(e) => {
+                let _ = tx.send(defect(&id, e));
+            }
+        },
+        "terminal.attach" | "terminal.observe" => {
+            let terminals = state.terminals.clone();
+            let mut events = terminals.events.subscribe();
+            let opened = if method == "terminal.attach" || crate::terminal::get(&terminals, &payload).is_none() {
+                crate::terminal::open(&terminals, &payload)
+            } else {
+                crate::terminal::get(&terminals, &payload)
+                    .map(|s| crate::terminal::snapshot(&s.lock().unwrap()))
+                    .ok_or_else(|| "terminal not found".to_string())
+            };
+            match opened {
+                Ok(snap) => {
+                    let _ = tx.send(chunk(&id, vec![json!({ "type": "snapshot", "snapshot": snap })]));
+                    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+                    let terminal_id = payload.get("terminalId").and_then(Value::as_str).unwrap_or("default").to_string();
+                    let tx2 = tx.clone();
+                    let id2 = id.clone();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            match events.recv().await {
+                                Ok(item) => {
+                                    let same = item.get("threadId").and_then(Value::as_str) == Some(thread_id.as_str())
+                                        && item.get("terminalId").and_then(Value::as_str) == Some(terminal_id.as_str());
+                                    if same && item.get("type").and_then(Value::as_str) != Some("started")
+                                        && tx2.send(chunk(&id2, vec![item])).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                    streams.insert(id, handle);
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        "terminal.write" => {
+            let _ = crate::terminal::write(&state.terminals, &payload);
+            let _ = tx.send(success(&id, Value::Null));
+        }
+        "terminal.resize" => {
+            let _ = tx.send(success(&id, Value::Null));
+        }
+        "terminal.clear" => {
+            crate::terminal::clear(&state.terminals, &payload);
+            let _ = tx.send(success(&id, Value::Null));
+        }
+        "terminal.close" => {
+            crate::terminal::close(&state.terminals, &payload);
+            let _ = tx.send(success(&id, Value::Null));
         }
         "subscribeVcsStatus" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
