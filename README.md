@@ -167,6 +167,8 @@ The following Electron-era features are stubbed or deferred in Phase 0:
 - SSH remote environments and WSL backend management
 - SnapShot screen capture, macOS Apple Speech dictation, and Clerk desktop auth
 - Native context menu item selection (currently returns `null`)
+- Requires a host `node` (>= 22) installation at runtime (Node is not bundled inside the Tauri installer yet)
+- Legacy Electron release/preview workflows (`release-desktop.yml`, `desktop-macos-preview*.yml`) are disabled in Phase 0; Tauri CI builds run in `.github/workflows/rs3code-tauri.yml` without an automated desktop GUI smoke test yet
 
 Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
 
