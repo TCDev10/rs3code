@@ -11,6 +11,7 @@ mod http;
 mod rpc;
 mod settings;
 mod state;
+mod threads;
 
 use std::path::PathBuf;
 use std::sync::Arc;

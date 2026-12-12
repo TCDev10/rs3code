@@ -313,6 +313,75 @@ fn handle_request(
             // Stay open without emitting until these areas are implemented.
             streams.insert(id, tokio::spawn(async {}));
         }
+        "orchestration.launchThread" => {
+            match crate::threads::launch_thread(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(message) => {
+                    let _ = tx.send(defect(&id, message));
+                }
+            }
+        }
+        "orchestration.dispatchCommand" => {
+            match crate::threads::dispatch_command(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(message) => {
+                    let _ = tx.send(defect(&id, message));
+                }
+            }
+        }
+        "orchestration.getThreadProjection" => {
+            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+            match state.db.thread_projection(thread_id) {
+                Some(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                None => {
+                    let _ = tx.send(defect(&id, format!("thread {thread_id} not found")));
+                }
+            }
+        }
+        "orchestration.subscribeThread" => {
+            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            match state.db.thread_projection(&thread_id) {
+                Some(projection) => {
+                    let _ = tx.send(chunk(
+                        &id,
+                        vec![json!({
+                            "kind": "snapshot",
+                            "snapshotSequence": state.db.max_sequence(),
+                            "projection": projection,
+                        })],
+                    ));
+                    if payload.get("requestCompletionMarker").and_then(Value::as_bool) == Some(true) {
+                        let _ = tx.send(chunk(&id, vec![json!({ "kind": "synchronized" })]));
+                    }
+                    let mut changes = state.thread_changes.subscribe();
+                    let tx2 = tx.clone();
+                    let id2 = id.clone();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            match changes.recv().await {
+                                Ok((tid, item)) => {
+                                    if tid == thread_id && tx2.send(chunk(&id2, vec![item])).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                    streams.insert(id, handle);
+                }
+                None => {
+                    let _ = tx.send(defect(&id, format!("thread {thread_id} not found")));
+                }
+            }
+        }
         "orchestration.getArchivedShellSnapshot" => {
             let _ = tx.send(success(
                 &id,
