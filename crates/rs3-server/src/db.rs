@@ -6,7 +6,7 @@ use std::sync::Mutex;
 const SCHEMA: &str = include_str!("../assets/schema.sql");
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl Database {
@@ -215,7 +215,7 @@ impl Database {
                 obj.entry("latestRunRequestedAt".to_string()).or_insert(json!(requested));
                 obj.entry("latestRunCompletedAt".to_string()).or_insert(json!(completed));
             }
-            obj.entry("pendingRuntimeRequest".to_string()).or_insert(Value::Null);
+            crate::codex_store::enrich_shell(&conn, &thread_id, obj);
             obj.insert("latestVisibleMessage".into(), Value::Null);
             obj.entry("latestUserMessageAt".to_string()).or_insert(Value::Null);
             obj.entry("hasActionableProposedPlan".to_string()).or_insert(json!(false));
@@ -529,7 +529,7 @@ impl Database {
         None
     }
 
-    fn next_turn_ordinal(conn: &Connection, thread_id: &str) -> i64 {
+    pub(crate) fn next_turn_ordinal(conn: &Connection, thread_id: &str) -> i64 {
         conn.query_row(
             "SELECT COALESCE(MAX(ordinal), 1000000) + 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1",
             params![thread_id],
@@ -538,7 +538,7 @@ impl Database {
         .unwrap_or(1_000_001)
     }
 
-    fn append_thread_event(
+    pub(crate) fn append_thread_event(
         conn: &Connection,
         thread_id: &str,
         event_type: &str,
@@ -583,190 +583,6 @@ impl Database {
         Self::append_thread_event(&conn, id, "thread.created", command_id, now, thread).map_err(|e| e.to_string())
     }
 
-    /// Stores a user message plus its turn item and a queued run. Returns (sequence, run ordinal).
-    pub fn add_user_message(
-        &self,
-        thread_id: &str,
-        message_id: &str,
-        text: &str,
-        command_id: &str,
-        now: &str,
-    ) -> Result<(i64, i64, String), String> {
-        let thread = self.thread_payload(thread_id).unwrap_or(Value::Null);
-        let model_selection = thread
-            .get("modelSelection")
-            .cloned()
-            .unwrap_or_else(|| json!({ "instanceId": "codex", "model": "gpt-6-luna" }));
-        let provider_instance = thread
-            .get("providerInstanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("codex")
-            .to_string();
-        let conn = self.conn.lock().unwrap();
-        let ordinal: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        let run_id = format!("run:thread:{thread_id}:ordinal:{ordinal}");
-        let root_node = format!("node:run:run%3Athread%3A{thread_id}%3Aordinal%3A{ordinal}:root");
-        let message = json!({
-            "createdBy": "user", "creationSource": "web", "id": message_id, "threadId": thread_id,
-            "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": [],
-            "streaming": false, "createdAt": now, "updatedAt": now,
-        });
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'user', 0, ?5, ?5, ?6)",
-            params![message_id, thread_id, run_id, root_node, now, message.to_string()],
-        ).map_err(|e| e.to_string())?;
-        let item_ordinal = Self::next_turn_ordinal(&conn, thread_id);
-        let item = json!({
-            "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
-            "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
-            "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
-            "createdBy": "user", "creationSource": "web", "type": "user_message", "messageId": message_id,
-            "inputIntent": "turn_start", "text": text, "attachments": [],
-        });
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
-            params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
-        ).map_err(|e| e.to_string())?;
-        let run = json!({
-            "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
-            "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
-            "userMessageId": message_id, "rootNodeId": root_node, "status": "running", "queuePosition": null,
-            "requestedAt": now, "startedAt": now, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
-        });
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, 'codex', 'running', ?4, ?5, 'codex')",
-            params![run_id, thread_id, ordinal, now, run.to_string()],
-        ).map_err(|e| e.to_string())?;
-        let node = json!({
-            "id": root_node, "threadId": thread_id, "runId": run_id, "parentNodeId": null, "rootNodeId": root_node,
-            "kind": "root_turn", "status": "running", "countsForRun": true, "providerThreadId": null, "providerTurnId": null,
-            "nativeItemRef": null, "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": now, "completedAt": null,
-        });
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, started_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?1, 'root_turn', 'running', ?4, ?5)",
-            params![root_node, thread_id, run_id, now, node.to_string()],
-        );
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
-            params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
-        );
-        let seq = Self::append_thread_event(&conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
-        Ok((seq, ordinal, run_id))
-    }
-
-    /// Stores the assistant reply, completes the run and bumps item counts.
-    pub fn add_assistant_message(
-        &self,
-        thread_id: &str,
-        run_id: &str,
-        text: &str,
-        status: &str,
-        now: &str,
-    ) -> Result<i64, String> {
-        let conn = self.conn.lock().unwrap();
-        let message_id = format!("message:rs3:{}", uuid::Uuid::new_v4());
-        let root_node: Option<String> = conn
-            .query_row(
-                "SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs WHERE run_id = ?1",
-                params![run_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .flatten();
-        let message = json!({
-            "createdBy": "agent", "creationSource": "provider", "id": message_id, "threadId": thread_id,
-            "runId": run_id, "nodeId": root_node, "role": "assistant", "text": text, "attachments": [],
-            "streaming": false, "createdAt": now, "updatedAt": now,
-        });
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'assistant', 0, ?5, ?5, ?6)",
-            params![message_id, thread_id, run_id, root_node, now, message.to_string()],
-        ).map_err(|e| e.to_string())?;
-        let item_ordinal = Self::next_turn_ordinal(&conn, thread_id);
-        let item = json!({
-            "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
-            "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
-            "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
-            "type": "assistant_message", "phase": "final_answer", "messageId": message_id, "text": text, "streaming": false,
-        });
-        conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7)",
-            params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
-        ).map_err(|e| e.to_string())?;
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
-            params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
-        );
-        if let Some(node_id) = root_node.as_deref() {
-            let _ = conn.execute(
-                "UPDATE orchestration_v2_projection_nodes SET status = ?2, completed_at = ?3, payload_json = json_set(payload_json, '$.status', ?2, '$.completedAt', ?3) WHERE node_id = ?1",
-                params![node_id, status, now],
-            );
-        }
-        if let Ok(payload) = conn.query_row(
-            "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get::<_, String>(0),
-        ) {
-            if let Ok(mut run) = serde_json::from_str::<Value>(&payload) {
-                run["status"] = json!(status);
-                run["completedAt"] = json!(now);
-                let _ = conn.execute(
-                    "UPDATE orchestration_v2_projection_runs SET status = ?2, completed_at = ?3, payload_json = ?4 WHERE run_id = ?1",
-                    params![run_id, status, now, run.to_string()],
-                );
-            }
-        }
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_item_counts (thread_id, run_key, item_count) VALUES (?1, ?2, ?3)",
-            params![thread_id, run_id, count],
-        );
-        let _ = conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET updated_at = ?2, payload_json = json_set(payload_json, '$.updatedAt', ?2) WHERE thread_id = ?1",
-            params![thread_id, now],
-        );
-        Self::append_thread_event(&conn, thread_id, "message.updated", "", now, &message).map_err(|e| e.to_string())
-    }
-
-    /// Provider thread id (native codex thread) remembered for a thread, if any.
-    pub fn native_thread_id(&self, thread_id: &str) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
-            params![thread_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .flatten()
-        .filter(|s| s.starts_with("rs3-native:"))
-        .map(|s| s.trim_start_matches("rs3-native:").to_string())
-    }
-
-    pub fn set_native_thread_id(&self, thread_id: &str, native: &str) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id = ?2 WHERE thread_id = ?1",
-            params![thread_id, format!("rs3-native:{native}")],
-        );
-    }
-
     /// Simple thread metadata commands: archive, unarchive, delete, rename, visit, settle, unsettle, pin, unpin.
     pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
         let kind = cmd.get("type").and_then(Value::as_str).unwrap_or("");
@@ -803,9 +619,6 @@ impl Database {
             }
             "thread.unpin" => {
                 let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pinnedAt', NULL) WHERE thread_id = ?1", params![thread_id]);
-            }
-            "thread.stop" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE thread_id = ?1 AND status IN ('preparing','queued','starting','running','waiting')", params![thread_id]);
             }
             _ => {}
         }

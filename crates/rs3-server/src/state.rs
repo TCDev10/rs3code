@@ -24,6 +24,7 @@ pub struct AppState {
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub terminals: Arc<crate::terminal::Terminals>,
+    pub codex: crate::codex_app_server::Sessions,
     config_template: Value,
     environment_template: Value,
 }
@@ -65,6 +66,7 @@ impl AppState {
         settings: SettingsStore,
         static_dir: Option<PathBuf>,
     ) -> Self {
+        crate::codex_store::recover(&db);
         let environment_id = db.environment_id(&t3_home);
         Self {
             bootstrap,
@@ -78,6 +80,7 @@ impl AppState {
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             terminals: Arc::new(crate::terminal::Terminals::new()),
+            codex: Default::default(),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
@@ -180,6 +183,7 @@ impl AppState {
                 }
             }
         }
+        crate::codex_catalog::apply(self, &mut cfg);
         if let Some(obs) = cfg.get_mut("observability").and_then(Value::as_object_mut) {
             let logs = self
                 .t3_home

@@ -68,7 +68,6 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
                     handle_request(&state, &tx, &mut streams, id, &method, payload);
                 }
                 _ => {}
@@ -120,6 +119,13 @@ fn defect(id: &ReqId, message: String) -> Out {
         })
         .to_string(),
     )
+}
+
+fn failure(id: &ReqId, error: Value) -> Out {
+    Out::Text(json!({
+        "_tag": "Exit", "requestId": id.json(),
+        "exit": { "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] }
+    }).to_string())
 }
 
 fn handle_request(
@@ -179,11 +185,10 @@ fn handle_request(
                 vec![json!({ "version": 1, "type": "snapshot", "config": state.server_config() })],
             ));
             let mut changes = state.settings.changes.subscribe();
-            let tx2 = tx.clone();
-            let id2 = id.clone();
+            let mut catalog = state.codex.catalog.changes.subscribe();
+            let (state, tx2, id2) = (state.clone(), tx.clone(), id.clone());
             let handle = tokio::spawn(async move {
-                while let Ok(settings) = changes.recv().await {
-                    let event = json!({ "version": 1, "type": "settingsUpdated", "payload": { "settings": settings } });
+                while let Some(event) = crate::codex_catalog::config_change(&state, &mut changes, &mut catalog).await {
                     if tx2.send(chunk(&id2, vec![event])).is_err() {
                         break;
                     }
@@ -192,20 +197,11 @@ fn handle_request(
             streams.insert(id, handle);
         }
         "server.refreshProviders" => {
-            // Providers are served from the cached statuses; no live checks yet.
-            let providers = if payload.get("modelCatalogOnly").and_then(Value::as_bool) == Some(true)
-                || payload.get("limitsOnly").and_then(Value::as_bool) == Some(true)
-                || payload.get("omitProviders").and_then(Value::as_bool) == Some(true)
-            {
-                json!([])
-            } else {
-                state
-                    .server_config()
-                    .get("providers")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]))
-            };
-            let _ = tx.send(success(&id, json!({ "providers": providers })));
+            let (state, tx) = (state.clone(), tx.clone());
+            tokio::spawn(async move {
+                let result = crate::codex_catalog::refresh(&state, &payload).await;
+                let _ = tx.send(success(&id, result));
+            });
         }
         "preview.reportProfiles" => {
             let _ = tx.send(success(&id, Value::Null));
@@ -544,24 +540,33 @@ fn handle_request(
             }
         }
         "orchestration.launchThread" => {
-            match crate::threads::launch_thread(state, &payload) {
-                Ok(v) => {
-                    let _ = tx.send(success(&id, v));
-                }
-                Err(message) => {
-                    let _ = tx.send(defect(&id, message));
-                }
-            }
+            let (state, tx) = (state.clone(), tx.clone());
+            tokio::spawn(async move {
+                let result = crate::threads::launch_thread(&state, &payload).await;
+                let _ = tx.send(match result {
+                    Ok(value) => success(&id, value),
+                    Err(message) => failure(&id, json!({"_tag":"OrchestrationV2ThreadLaunchError","commandId":payload["commandId"],"projectId":payload["projectId"],"message":message})),
+                });
+            });
         }
         "orchestration.dispatchCommand" => {
-            match crate::threads::dispatch_command(state, &payload) {
-                Ok(v) => {
-                    let _ = tx.send(success(&id, v));
-                }
-                Err(message) => {
-                    let _ = tx.send(defect(&id, message));
-                }
-            }
+            let (state, tx) = (state.clone(), tx.clone());
+            tokio::spawn(async move {
+                let result = crate::threads::dispatch_command(&state, &payload).await;
+                let _ = tx.send(match result {
+                    Ok(value) => success(&id, value),
+                    Err(message) => failure(&id, json!({"_tag":"OrchestrationV2DispatchCommandError","commandId":payload["commandId"],"commandType":payload["type"],"message":message})),
+                });
+            });
+        }
+        "orchestration.forceStopThread" => {
+            let (state, tx) = (state.clone(), tx.clone());
+            tokio::spawn(async move {
+                let _ = tx.send(match crate::codex_app_server::force_stop(&state, &payload).await {
+                    Ok(value) => success(&id, value),
+                    Err(message) => failure(&id, json!({"_tag":"OrchestrationV2ForceStopThreadError","threadId":payload["threadId"],"cause":message})),
+                });
+            });
         }
         "orchestration.getThreadProjection" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -576,6 +581,7 @@ fn handle_request(
         }
         "orchestration.subscribeThread" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let mut changes = state.thread_changes.subscribe();
             match state.db.thread_projection(&thread_id) {
                 Some(projection) => {
                     let _ = tx.send(chunk(
@@ -589,7 +595,6 @@ fn handle_request(
                     if payload.get("requestCompletionMarker").and_then(Value::as_bool) == Some(true) {
                         let _ = tx.send(chunk(&id, vec![json!({ "kind": "synchronized" })]));
                     }
-                    let mut changes = state.thread_changes.subscribe();
                     let tx2 = tx.clone();
                     let id2 = id.clone();
                     let handle = tokio::spawn(async move {
