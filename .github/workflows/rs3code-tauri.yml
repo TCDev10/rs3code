@@ -68,9 +68,10 @@ jobs:
 
       - name: Check, test and build Rust server
         working-directory: crates/rs3-server
+        shell: bash
         run: |
           cargo check --all-targets
-          cargo test || exit 1
+          cargo test
           cargo build --release
 
       - name: Build Tauri app (Linux deb/rpm)
