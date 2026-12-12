@@ -632,7 +632,7 @@ export function usePendingThreadRequests(input: {
         },
       };
     });
-    if (question.supportsNote) return;
+    if (question.supportsNote) return true;
     promptRef.current = "";
     composerRef.current?.resetCursorState({ cursor: 0 });
     return true;

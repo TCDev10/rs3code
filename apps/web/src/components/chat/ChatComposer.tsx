@@ -148,7 +148,8 @@ import {
 } from "./composerContextUndo";
 import { ComposerBanner } from "./ComposerBanner";
 import { ReadAloudBar } from "./ReadAloudBar";
-import { composerMainSurfaceClassName } from "./ComposerSurface";
+import { ComposerContextStrip } from "../BranchToolbar";
+import { composerMainSurfaceClassName, composerTrayClassName } from "./ComposerSurface";
 import { CollapsedComposerPromptPreview } from "./CollapsedComposerPromptPreview";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
 import {
@@ -537,8 +538,8 @@ export interface ChatComposerProps {
   pullRequestRepository: string | null;
   threadPullRequests: ReadonlyArray<ThreadPullRequestLink> | undefined;
   onComposerOverlayHeightChange: (height: number) => void;
-  /** The new-thread strip names the permissions, so the controls row hides its chip. */
-  permissionsShownInStrip: boolean;
+  branchToolbar: React.ReactElement | null;
+  draftPermissions: React.ReactElement | null;
 
   promptRef: React.RefObject<string>;
   composerImagesRef: React.RefObject<ComposerImageAttachment[]>;
@@ -3096,7 +3097,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const showInlineRestingControls = isComposerCollapsedMobile;
   const composerControlsHidden = showInlineRestingControls && !restingControlsVisible;
   // Popovers and menus stack above app modals, so one left open would cover Settings or Usage.
-  const composerMenusClosed = composerControlsHidden || hiddenThread;
+  const hideFooterForAnswer = showMobilePendingAnswerActions && speechInput.state.phase === "idle";
+  const composerMenusClosed = composerControlsHidden || hideFooterForAnswer || hiddenThread;
   if (composerMenusClosed && isComposerModelPickerOpen) {
     setIsComposerModelPickerOpen(false);
   }
@@ -3114,7 +3116,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ) : null;
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
-  const composerMainSurfaceRef = useComposerRestingTransition(
+  const composerTrayRef = useComposerRestingTransition(
     composerControlsCollapsed,
     restingComposerControlsRef,
     onComposerOverlayHeightChange,
@@ -3151,7 +3153,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         handleRuntimeModeChange={handleRuntimeModeChange}
         composerControlsCollapsed={composerControlsCollapsed}
         effortDisplay={settings.effortDisplay}
-        permissionsShownInStrip={props.permissionsShownInStrip}
+        permissionsShownInStrip={props.draftPermissions !== null}
         composerControlsHidden={composerMenusClosed}
         restingHiddenBlockCount={restingHiddenBlockCount}
         iconOnlyBlockCount={iconOnlyBlockCount}
@@ -4407,6 +4409,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
     },
   );
+  const showExpandedControls = !isComposerCollapsedMobile && !hideFooterForAnswer;
   const composerForm = (
     <form
       ref={composerFormRef}
@@ -4532,13 +4535,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onPickFiles={addComposerAttachmentsAndFocus}
         />
       ) : null}
-      <div className="relative">
-        <div
-          data-chat-composer-main-surface="true"
-          className={composerMainSurfaceClassName()}
-          ref={composerMainSurfaceRef}
-          data-inline-resting-controls="true"
-        >
+      <div
+        className={composerTrayClassName}
+        ref={composerTrayRef}
+        data-inline-resting-controls="true"
+      >
+        <div data-chat-composer-main-surface="true" className={composerMainSurfaceClassName()}>
           <div
             ref={composerSurfaceRef}
             data-chat-composer-surface="true"
@@ -4735,7 +4737,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 ) : null}
                 {/* The draft keeps its place and height under the level row; only its text hides.
                     Opacity, not visibility: a hidden editor hands a thread switch's focus to Attach. */}
-                <div className={cn(dictationCoversDraft && "opacity-0")}>
+                <div
+                  data-chat-composer-transition-prompt="true"
+                  className={cn(dictationCoversDraft && "opacity-0")}
+                >
                   <ComposerContextActionsContext value={composerContextActions}>
                     <ComposerPromptEditor
                       draftKey={composerDraftTargetKey}
@@ -4875,9 +4880,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 className={cn(
                   "flex min-w-0 flex-nowrap items-center overflow-visible px-2 pb-2",
                   pendingUserInputs.length > 0 && "pt-2",
-                  showMobilePendingAnswerActions &&
-                    speechInput.state.phase === "idle" &&
-                    "hidden sm:flex",
+                  hideFooterForAnswer && "hidden sm:flex",
                 )}
               >
                 {composerAttachButton ? <div className="me-2">{composerAttachButton}</div> : null}
@@ -4889,14 +4892,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   }
                   className="relative flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2"
                 >
-                  <div
-                    ref={attachExpandedComposerControls}
-                    data-chat-composer-controls="footer"
-                    data-chat-composer-footer-controls="true"
-                    className={cn("relative flex min-w-0 flex-1 items-center justify-end gap-0.5")}
-                  >
-                    {composerControls}
-                  </div>
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
@@ -4971,6 +4966,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             ) : null}
           </div>
         </div>
+        {props.branchToolbar || showExpandedControls ? (
+          <ComposerContextStrip
+            branchToolbar={props.branchToolbar}
+            draftPermissions={props.draftPermissions}
+          >
+            {showExpandedControls ? (
+              <div
+                ref={attachExpandedComposerControls}
+                data-chat-composer-controls="footer"
+                data-chat-composer-footer-controls="true"
+                className="relative flex min-w-22 flex-1 items-center justify-end gap-0.5"
+              >
+                {composerControls}
+              </div>
+            ) : null}
+          </ComposerContextStrip>
+        ) : null}
       </div>
     </form>
   );
