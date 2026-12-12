@@ -49,6 +49,12 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
             Message::Close(_) => break,
             _ => continue,
         };
+        if let Ok(dir) = std::env::var("T3CODE_HOME") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("rs3-ws-debug.log")) {
+                let _ = writeln!(f, "RECV {text}");
+            }
+        }
         let parsed: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => continue,
