@@ -169,13 +169,24 @@ fn start_turn(
         .and_then(Value::as_str)
         .unwrap_or("full-access")
         .to_string();
+    let effort = thread
+        .get("modelSelection")
+        .and_then(|m| m.get("options"))
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            opts.iter()
+                .find(|o| matches!(o.get("id").and_then(Value::as_str), Some("reasoningEffort") | Some("thinking")))
+        })
+        .and_then(|o| o.get("value"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let native = state.db.native_thread_id(thread_id);
     let state2 = state.clone();
     let thread_id2 = thread_id.to_string();
     let run_id = result.2.clone();
     let text = text.to_string();
     tokio::spawn(async move {
-        let outcome = run_codex(&state2, &thread_id2, &cwd, model.as_deref(), &runtime_mode, native.as_deref(), &text).await;
+        let outcome = run_codex(&state2, &thread_id2, &cwd, model.as_deref(), effort.as_deref(), &runtime_mode, native.as_deref(), &text).await;
         let (reply, status) = match outcome {
             Ok(reply) => (reply, "completed"),
             Err(err) => (format!("Codex failed: {err}"), "failed"),
@@ -196,6 +207,7 @@ async fn run_codex(
     thread_id: &str,
     cwd: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     runtime_mode: &str,
     native: Option<&str>,
     text: &str,
@@ -215,6 +227,11 @@ async fn run_codex(
     cmd.arg("--json").arg("--skip-git-repo-check");
     if let Some(model) = model {
         cmd.arg("-m").arg(model);
+    }
+    if let Some(effort) = effort {
+        if effort.chars().all(|c| c.is_ascii_alphanumeric()) {
+            cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\""));
+        }
     }
     let sandbox = match runtime_mode {
         "full-access" => "danger-full-access",
