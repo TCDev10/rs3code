@@ -364,6 +364,10 @@ fn handle_request(
                     let snapshot = crate::discovered::scan(&state2.terminals, &configured).await;
                     let servers = snapshot.get("servers").cloned();
                     if last != servers {
+                        eprintln!(
+                            "[rs3-server] discovered local servers: {}",
+                            servers.as_ref().map(|v| v.to_string()).unwrap_or_default()
+                        );
                         last = servers;
                         if tx2.send(chunk(&id2, vec![snapshot])).is_err() {
                             break;
