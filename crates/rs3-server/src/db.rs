@@ -698,7 +698,7 @@ impl Database {
             "type": "assistant_message", "phase": "final_answer", "messageId": message_id, "text": text, "streaming": false,
         });
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?4, 'assistant_message', 'completed', ?5, ?6)",
+            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7)",
             params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
         let _ = conn.execute(
