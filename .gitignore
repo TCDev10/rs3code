@@ -29,6 +29,8 @@ squashfs-root/
 .plans/
 /audits/
 dist-electron/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/resources/server/
 .electron-runtime/
 .showcase/
 apps/mobile/.showcase/

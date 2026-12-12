@@ -269,7 +269,6 @@ patchedDependencies:
   "@pierre/diffs@1.7.0-beta.4": patches/@pierre__diffs@1.7.0-beta.4.patch
   "@react-native-menu/menu@2.0.0": patches/@react-native-menu__menu@2.0.0.patch
   "@react-navigation/native-stack@7.21.0": patches/@react-navigation%2Fnative-stack@7.21.0.patch
-  dbus-next@0.10.2: patches/dbus-next@0.10.2.patch
   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
   react-native-gesture-handler@3.5.0: patches/react-native-gesture-handler@3.5.0.patch
   # Screens v5 stack, split and tab screens leave at once, like legacy screens. Exiting animations
@@ -286,13 +285,9 @@ patchedDependencies:
   expo-modules-core@58.1.0: patches/expo-modules-core@58.1.0.patch
   # Observe the owned host exit independently of descendants retaining its stdio.
   "@muse-code/sdk@1.4.6": patches/@muse-code__sdk@1.4.6.patch
-  app-builder-lib@26.16.1: patches/app-builder-lib@26.16.1.patch
   # The spawner takes an injected spawn function (and uses it for taskkill) so Windows launches
   # can run on worker threads: apps/server/src/process/SpawnWorker.ts.
   "@effect/platform-node-shared@4.2.0": patches/@effect__platform-node-shared@4.2.0.patch
-  # Electron net requests never emit "socket", so upstream's idle timeout never fires and a
-  # stalled update download hangs forever.
-  electron-updater@6.8.9: patches/electron-updater@6.8.9.patch
   # Preserve resume for runs saved before 1.5.4. Report startup phases and keep background
   # shells alive for the host. Refresh model lists on a miss and clone marketplace caches sparsely.
   "@cursor/sdk@1.5.5": patches/@cursor__sdk@1.5.5.patch
