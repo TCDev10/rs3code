@@ -1079,11 +1079,18 @@ function ChatsContent() {
     ],
   );
   const [shelfAnchor, setShelfAnchor] = useState<keyof typeof SHELF_KIND | null>(null);
-  const toggleShelf = useCallback((type: keyof typeof SHELF_KIND) => {
+  const [listKey, setListKey] = useState(0);
+  const pendingShelfToggle = useRef(false);
+  const toggleShelf = useCallback((type: keyof typeof SHELF_KIND, index?: number | null) => {
     const kind = SHELF_KIND[type];
     const key = SHELF_PREFERENCE[kind];
     const expanding = !readPreferences()[key];
-    setShelfAnchor(expanding ? type : null);
+    pendingShelfToggle.current = true;
+    // Nitro clamps anchors at zero, but iOS puts the start of the list at a negative offset
+    // below the navigation bar. Reopen at the native start for headers in the first two rows.
+    const fromTop = expanding && Platform.OS === "ios" && (index ?? 0) < 2;
+    if (fromTop) setListKey((key) => key + 1);
+    setShelfAnchor(expanding && !fromTop ? type : null);
     void savePreferences({ [key]: expanding });
   }, []);
   const toggleProjectFolder = useCallback((folderKey: string) => {
@@ -1160,8 +1167,17 @@ function ChatsContent() {
   const chatsList = useMemo(
     () => (
       <List
+        key={listKey}
         dataSource={rows}
-        {...(shelfAnchor ? { anchorItem: { type: "shelf" as const, key: shelfAnchor } } : {})}
+        {...(shelfAnchor
+          ? {
+              anchorItem: {
+                type: "shelf" as const,
+                key: shelfAnchor,
+                alignment: Platform.OS === "ios" ? 0.25 : 0,
+              },
+            }
+          : {})}
         renderers={renderers}
         estimatedItemSize={72}
         contentPadding={{
@@ -1173,7 +1189,7 @@ function ChatsContent() {
         layout={{ flex: 1 }}
       />
     ),
-    [rows, insets.left, insets.right, listBottomPadding, shelfAnchor],
+    [rows, insets.left, insets.right, listBottomPadding, shelfAnchor, listKey],
   );
 
   const hasAnyThreads =
@@ -1313,6 +1329,9 @@ function ChatsContent() {
       });
     }
     const next = [...chips, ...listRows];
+    // Move the header between the list and footer in the same commit, even during deceleration.
+    const toggledShelf = pendingShelfToggle.current;
+    pendingShelfToggle.current = false;
     // Retained row versions still incur a native snapshot apply when the source publishes.
     const changed =
       rows.itemCount !== next.length ||
@@ -1321,7 +1340,7 @@ function ChatsContent() {
       if (includesThread) markFirstThreadRowsSubmitted();
       return;
     }
-    if (rows.itemCount > 0 && isListScrolling()) {
+    if (!toggledShelf && rows.itemCount > 0 && isListScrolling()) {
       let cancelled = false;
       void waitForScrollIdle().then(() => {
         if (cancelled) return;
@@ -1566,7 +1585,9 @@ function ChatsContent() {
                   kind={SHELF_KIND[item.type]}
                   count={item.count}
                   expanded={false}
-                  onToggle={() => toggleShelf(item.type)}
+                  onToggle={() =>
+                    toggleShelf(item.type, layout[`${SHELF_KIND[item.type]}ShelfHeaderIndex`])
+                  }
                   sidebarPane={inSidebar}
                 />
               ))}
