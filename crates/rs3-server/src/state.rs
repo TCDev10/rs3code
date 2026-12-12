@@ -16,6 +16,8 @@ pub struct AppState {
     pub settings: SettingsStore,
     pub static_dir: Option<PathBuf>,
     pub environment_id: String,
+    /// Shell stream deltas (project.updated / project.removed), broadcast to subscribers.
+    pub shell_changes: tokio::sync::broadcast::Sender<Value>,
     config_template: Value,
     environment_template: Value,
 }
@@ -66,6 +68,7 @@ impl AppState {
             settings,
             static_dir,
             environment_id,
+            shell_changes: tokio::sync::broadcast::channel(256).0,
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }

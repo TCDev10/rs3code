@@ -167,8 +167,23 @@ fn handle_request(
                 values.push(json!({ "kind": "synchronized", "throughSequence": state.db.max_sequence() }));
             }
             let _ = tx.send(chunk(&id, values));
-            // Keep the stream open; shell updates are not pushed yet.
-            let handle = tokio::spawn(async {});
+            // Forward later shell changes (project updates) until the client interrupts.
+            let mut changes = state.shell_changes.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match changes.recv().await {
+                        Ok(item) => {
+                            if tx2.send(chunk(&id2, vec![item])).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
             streams.insert(id, handle);
         }
         "subscribeServerConfig" => {

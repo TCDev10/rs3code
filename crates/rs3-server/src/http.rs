@@ -22,6 +22,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/oauth/token", post(oauth_token))
         .route("/api/auth/websocket-ticket", post(websocket_ticket))
         .route("/ws", get(ws_upgrade))
+        .route("/api/projects", get(projects_snapshot))
+        .route("/api/projects/mutate", post(projects_mutate))
         .fallback(static_or_not_found)
         .with_state(state)
 }
@@ -293,6 +295,57 @@ fn content_type(path: &Path) -> &'static str {
         "map" => "application/json",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+async fn projects_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let projects: Vec<Value> = state
+        .db
+        .projects()
+        .iter()
+        .filter_map(|p| p.get("id").and_then(Value::as_str).and_then(|id| state.db.project_http(id)))
+        .collect();
+    json_response(
+        StatusCode::OK,
+        json!({ "projects": projects, "updatedAt": iso(now_ms()) }),
+    )
+}
+
+async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let mutation: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" })),
+    };
+    let project_id = mutation.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
+    let before = state.db.project_http(&project_id);
+    match state.db.mutate_project(&mutation, &iso(now_ms())) {
+        Ok((sequence, removed)) => {
+            if removed {
+                let _ = state.shell_changes.send(json!({
+                    "kind": "project.removed", "sequence": sequence, "projectId": project_id,
+                }));
+                let mut p = before.unwrap_or_else(|| json!({ "id": project_id }));
+                p["deletedAt"] = json!(iso(now_ms()));
+                json_response(StatusCode::OK, p)
+            } else {
+                if let Some(project) = state.db.project(&project_id) {
+                    let _ = state.shell_changes.send(json!({
+                        "kind": "project.updated", "sequence": sequence, "project": project,
+                    }));
+                }
+                json_response(
+                    StatusCode::OK,
+                    state.db.project_http(&project_id).unwrap_or(Value::Null),
+                )
+            }
+        }
+        Err(message) => json_response(StatusCode::BAD_REQUEST, json!({ "error": message })),
     }
 }
 
