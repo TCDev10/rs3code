@@ -150,12 +150,33 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
     } else {
         &target_thread["providerInstanceId"]
     };
+
+    let copied_native = if fork && source_thread["providerInstanceId"] == "codex" {
+        source_run
+            .and_then(|run| {
+                run["rs3NativeTurnId"]
+                    .as_str()
+                    .zip(run["rs3NativeThreadId"].as_str())
+            })
+            .and_then(|(turn, native)| {
+                let cwd = crate::threads::thread_cwd(state, source_thread);
+                tokio::runtime::Handle::try_current()
+                    .ok()?
+                    .block_on(crate::codex_session::fork(&cwd, native, Some(turn)))
+                    .ok()
+            })
+    } else {
+        None
+    };
     let transfer_kind = if fork { "fork" } else { "merge_back" };
     let mut transfer = json!({
         "id":format!("context-transfer:rs3:{command}"), "type":transfer_kind,
         "sourceThreadId":source,"targetThreadId":target,"sourcePoint":source_point,"basePoint":base,
         "sourceProviderInstanceId":source_thread["providerInstanceId"], "targetProviderInstanceId":target_provider,
-        "targetRunId":null,"status":"pending","resolution":null,"createdBy":"user","error":null,
+        "targetRunId":null,"status":if copied_native.is_some() {"resolved_native"} else {"pending"},
+        "resolution":copied_native.as_ref().map(|native|json!({"strategy":"native_fork",
+            "providerThreadRef":{"driver":"codex","nativeId":native,"strength":"strong"}})),
+        "createdBy":"user","error":null,
         "createdAt":time,"updatedAt":time,"consumedAt":null,
     });
     let mut conn = state.db.conn.lock().unwrap();
@@ -179,7 +200,7 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
             "projectId":source_thread["projectId"], "title":title,"providerInstanceId":target_provider,
             "modelSelection":source_thread["modelSelection"],"runtimeMode":source_thread["runtimeMode"],
             "interactionMode":source_thread["interactionMode"],"branch":source_thread["branch"],
-            "worktreePath":source_thread["worktreePath"],"activeProviderThreadId":null,
+            "worktreePath":source_thread["worktreePath"],"rs3TrackedWorktrees":source_thread["rs3TrackedWorktrees"],"activeProviderThreadId":null,
             "lineage":{"parentThreadId":source,"relationshipToParent":"fork",
                 "rootThreadId":source_thread["lineage"]["rootThreadId"].as_str().unwrap_or(source),
                 "sideChat":cmd["sideChat"] == true},
@@ -187,6 +208,10 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
             "archivedAt":null,"deletedAt":null,"settledAt":null,"settledOverride":null,"lastVisitedAt":null,
         });
         crate::db::Database::insert_thread(&tx, &thread, target, &time)?;
+        if let Some(native) = &copied_native {
+            tx.execute("UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?2 WHERE thread_id=?1",
+                params![target,format!("rs3-native:{native}")]).map_err(err)?;
+        }
         crate::db::Database::append_thread_event(
             &tx,
             target,
@@ -217,9 +242,9 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
     tx.execute(
         "INSERT INTO orchestration_v2_projection_context_transfers
             (context_transfer_id,source_thread_id,target_thread_id,type,status,updated_at,payload_json,source_provider_instance_id,target_provider_instance_id)
-         VALUES (?1,?2,?3,?4,'pending',?5,?6,?7,?8)",
+         VALUES (?1,?2,?3,?4,?9,?5,?6,?7,?8)",
         params![transfer["id"].as_str(),source,target,transfer_kind,time,transfer.to_string(),
-            source_thread["providerInstanceId"].as_str(),target_provider.as_str()],
+            source_thread["providerInstanceId"].as_str(),target_provider.as_str(),transfer["status"].as_str()],
     ).map_err(err)?;
     receipt(&tx, command, kind, target, &time, seq)?;
     tx.commit().map_err(err)?;

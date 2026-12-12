@@ -69,15 +69,21 @@ fn update_issue(thread: &mut Value, cmd: &Value, now: &Value, link: bool) {
 }
 
 fn pr_key(value: &Value) -> (String, String, Option<u64>) {
+    let host = value["host"]
+        .as_str()
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let uri = value["url"].as_str()?.parse::<axum::http::Uri>().ok()?;
+            Some(uri.host()?.to_owned())
+        })
+        .unwrap_or_default();
     (
-        value["host"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase(),
+        host.trim().to_ascii_lowercase(),
         value["repository"]
             .as_str()
             .unwrap_or_default()
+            .trim()
             .trim_matches('/')
             .trim_end_matches(".git")
             .to_ascii_lowercase(),
@@ -85,42 +91,98 @@ fn pr_key(value: &Value) -> (String, String, Option<u64>) {
     )
 }
 
+fn canonical_pr_url(value: &str) -> String {
+    if let Ok(uri) = value.parse::<axum::http::Uri>() {
+        if let Some(host @ ("git.cafe" | "staging.git.cafe")) = uri.host() {
+            let mut path = uri.path().trim_start_matches('/').split('/');
+            if let (Some(owner), Some(repo), Some("pull" | "pulls"), Some(number)) =
+                (path.next(), path.next(), path.next(), path.next())
+            {
+                if let Ok(number) = number.parse::<u64>() {
+                    if number > 0 && !owner.is_empty() && !repo.is_empty() {
+                        return format!("https://{host}/{owner}/{repo}/pulls/{number}");
+                    }
+                }
+            }
+        }
+    }
+    value.to_owned()
+}
+
+fn pr_link(key: &(String, String, Option<u64>), url: &str, source: &str, now: &Value) -> Value {
+    json!({"host":key.0,"repository":key.1,"number":key.2,"source":source,
+        "url":canonical_pr_url(url),"linkedAt":now,"stack":null,"snapshot":null})
+}
+
 fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String> {
     let kind = required(cmd, "type")?;
-    if kind == "thread.pull-request.sync" {
-        if cmd["projectId"] != thread["projectId"]
-            || [
-                "branch",
-                "worktreePath",
-                "linkedPullRequest",
-                "branchPullRequest",
-            ]
-            .iter()
-            .any(|key| cmd["expected"][*key] != thread[*key])
-        {
-            return Ok(());
-        }
-        copy_field(thread, cmd, "branchPullRequest");
-        copy_field(thread, cmd, "linkedPullRequest");
-        return Ok(());
-    }
-
     let mut links = thread["pullRequests"]
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if kind == "thread.pull-request.sync" {
+        copy_field(thread, cmd, "branchPullRequest");
+        if let Some(replacement) = cmd.get("linkedPullRequest") {
+            let url = required(replacement, "url")?;
+            let old = pr_key(&thread["linkedPullRequest"]);
+            let new = pr_key(replacement);
+            let mut link = pr_link(&new, url, "manual", now);
+            if let Some(existing) = links.iter().find(|link| pr_key(link) == new) {
+                for key in ["watch", "endedWatch", "repositoryWebUrl"] {
+                    copy_field(&mut link, existing, key);
+                }
+            }
+            links.retain(|link| {
+                let key = pr_key(link);
+                key != old && key != new
+            });
+            links.push(link);
+            thread["pullRequests"] = json!(links);
+            thread["linkedPullRequest"] = replacement.clone();
+        }
+        return Ok(());
+    }
     let key = pr_key(cmd);
     if key.0.is_empty() || key.1.is_empty() || key.2.is_none_or(|number| number == 0) {
         return Err("Invalid pull request key".into());
     }
     let position = links.iter().position(|link| pr_key(link) == key);
+    if let Some(position) = position {
+        if matches!(
+            kind,
+            "thread.pull-request.unlink"
+                | "thread.pull-request-link.sync"
+                | "thread.pull-request.watch"
+        ) {
+            let mut kept = links
+                .iter()
+                .find(|link| pr_key(link) == key && link["source"] != "stack-dismissed")
+                .unwrap_or(&links[position])
+                .clone();
+            if kept["watch"].is_null() {
+                if let Some(other) = links
+                    .iter()
+                    .find(|link| pr_key(link) == key && link["watch"].is_object())
+                {
+                    copy_field(&mut kept, other, "watch");
+                }
+            }
+            links[position] = kept;
+            let mut index = 0;
+            links.retain(|link| {
+                let keep = index == position || pr_key(link) != key;
+                index += 1;
+                keep
+            });
+        }
+    }
     let new_link = |input: &Value| -> Result<Value, String> {
-        let url = required(input, "url")?;
-        let source = required(input, "source")?;
-        let mut link = json!({
-            "host":key.0,"repository":key.1,"number":key.2,"source":source,
-            "url":url,"linkedAt":now,"stack":null,"snapshot":null,
-        });
+        let mut link = pr_link(
+            &key,
+            required(input, "url")?,
+            required(input, "source")?,
+            now,
+        );
         copy_field(&mut link, input, "repositoryWebUrl");
         Ok(link)
     };
@@ -133,16 +195,30 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                     return Ok(());
                 }
                 copy_field(&mut links[position], cmd, "source");
-                copy_field(&mut links[position], cmd, "url");
+                links[position]["url"] = json!(canonical_pr_url(required(cmd, "url")?));
                 copy_field(&mut links[position], cmd, "repositoryWebUrl");
             } else {
+                let link = new_link(cmd)?;
                 if links
                     .iter()
-                    .any(|link| link["source"] != "stack-dismissed" && link["url"] == cmd["url"])
+                    .any(|old| old["source"] != "stack-dismissed" && old["url"] == link["url"])
                 {
                     return Ok(());
                 }
-                links.push(new_link(cmd)?);
+                let branch = &thread["branchPullRequest"];
+                let branch_key = pr_key(branch);
+                if (cmd["source"] == "manual"
+                    || (cmd["source"] == "created"
+                        && (branch_key.0 != key.0 || branch_key.1 != key.1)))
+                    && links.iter().all(|link| link["source"] == "stack-dismissed")
+                    && branch_key != key
+                    && !links.iter().any(|link| pr_key(link) == branch_key)
+                {
+                    if let Some(url) = branch["url"].as_str() {
+                        links.insert(0, pr_link(&branch_key, url, "manual", now));
+                    }
+                }
+                links.push(link);
             }
         }
         "thread.pull-request.unlink" => {
@@ -153,6 +229,14 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
             if pr_key(&thread["branchPullRequest"]) == key
                 || link["source"] == "stack"
                 || !link["stack"].is_null()
+                || links.iter().any(|other| {
+                    let other_key = pr_key(other);
+                    other_key.0 == key.0
+                        && other_key.1 == key.1
+                        && crate::orchestration::list(&other["stack"], "layers")
+                            .iter()
+                            .any(|layer| layer["number"].as_u64() == key.2)
+                })
             {
                 link["source"] = json!("stack-dismissed");
                 if let Some(link) = link.as_object_mut() {
@@ -168,7 +252,12 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
             let Some(position) = position else {
                 return Ok(());
             };
-            for field in ["url", "snapshot", "stack"] {
+            links[position]["host"] = json!(key.0);
+            links[position]["repository"] = json!(key.1);
+            if let Some(url) = cmd["url"].as_str() {
+                links[position]["url"] = json!(canonical_pr_url(url));
+            }
+            for field in ["snapshot", "stack"] {
                 copy_field(&mut links[position], cmd, field);
             }
         }
@@ -677,6 +766,106 @@ pub(crate) fn receipt(
     Ok(())
 }
 
+pub(crate) fn epoch(value: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|date| date.timestamp_millis())
+}
+
+pub(crate) fn pending_guest(thread: &Value) -> bool {
+    thread["pendingGuestMessageCount"]
+        .as_u64()
+        .unwrap_or_default()
+        > 0
+        || crate::orchestration::list(&thread["guestShare"], "messages")
+            .iter()
+            .any(|message| message["status"] == "pending")
+}
+
+fn group_wake_time(
+    conn: &Connection,
+    thread: &Value,
+    group: &Value,
+    now: &str,
+) -> Result<Option<Value>, String> {
+    let Some(now) = epoch(&json!(now)) else {
+        return Ok(None);
+    };
+    if group["id"].is_null()
+        || thread["group"]["id"] == group["id"]
+        || !thread["archivedAt"].is_null()
+        || !thread["pinnedAt"].is_null()
+        || thread["settledOverride"] == "settled"
+        || !thread["settledAt"].is_null()
+        || epoch(&thread["snoozedUntil"]).is_some_and(|until| until > now)
+        || pending_guest(thread)
+    {
+        return Ok(None);
+    }
+    let id = required(thread, "id")?;
+    let needs_attention: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+             WHERE thread_id=?1 AND status='pending')
+         OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='queued')
+         OR COALESCE((SELECT status='failed' FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 ORDER BY ordinal DESC LIMIT 1),0)",
+        [id],|row| row.get(0),
+    ).map_err(sql)?;
+    if needs_attention {
+        return Ok(None);
+    }
+    let mut statement = conn.prepare(
+        "SELECT t.payload_json,
+            (SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),
+            (SELECT completed_at FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),
+            EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests r
+                WHERE r.thread_id=t.thread_id AND r.status='pending' AND
+                 (r.kind!='user_input' OR COALESCE(julianday(json_extract(r.payload_json,'$.createdAt')) >
+                    julianday(json_extract(t.payload_json,'$.snoozedAt')),1)))
+         FROM orchestration_v2_projection_threads t
+         WHERE t.thread_id!=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL
+           AND json_extract(t.payload_json,'$.group.id')=?2
+           AND json_extract(t.payload_json,'$.settledOverride') IS NOT 'settled'
+           AND json_extract(t.payload_json,'$.settledAt') IS NULL",
+    ).map_err(sql)?;
+    let rows = statement
+        .query_map(params![id, group["id"].as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(sql)?;
+    let mut latest = None;
+    for row in rows {
+        let (raw, status, ended, request) = row.map_err(sql)?;
+        let member: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        let Some(until) = epoch(&member["snoozedUntil"]).filter(|until| *until > now) else {
+            return Ok(None);
+        };
+        let snoozed_at = epoch(&member["snoozedAt"]);
+        if request
+            || pending_guest(&member)
+            || (status.as_deref() == Some("failed")
+                && (snoozed_at.is_none() || epoch(&json!(ended)) > snoozed_at))
+            || crate::orchestration::list(&member, "pendingBackgroundTasks")
+                .iter()
+                .any(|task| {
+                    task["needsUserAction"] == true
+                        && (snoozed_at.is_none()
+                            || task["needsUserActionAt"].is_null()
+                            || epoch(&task["needsUserActionAt"]) > snoozed_at)
+                })
+        {
+            return Ok(None);
+        }
+        latest = Some(latest.map_or(until, |value: i64| value.max(until)));
+    }
+    Ok(latest.map(|time| json!(crate::auth::iso(time))))
+}
+
 impl Database {
     pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
         let kind = required(cmd, "type")?;
@@ -695,6 +884,50 @@ impl Database {
         ).optional().map_err(sql)?.ok_or("Thread not found")?;
         let original: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
         let mut thread = original.clone();
+        if kind == "thread.pull-request.sync" {
+            let root: Option<String> = tx.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",
+                [required(cmd,"projectId")?],|row| row.get(0),
+            ).optional().map_err(sql)?;
+            let sequence: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM orchestration_v2_events WHERE thread_id=?1",
+                [id],|row|row.get(0),
+            ).map_err(sql)?;
+            if root.as_deref() != cmd["expected"]["workspaceRoot"].as_str()
+                || root.is_none()
+                || !thread["archivedAt"].is_null()
+                || thread["projectId"] != cmd["projectId"]
+                || [
+                    "branch",
+                    "worktreePath",
+                    "linkedPullRequest",
+                    "branchPullRequest",
+                ]
+                .iter()
+                .any(|key| cmd["expected"][*key] != thread[*key])
+                || (cmd.get("linkedPullRequest").is_some()
+                    && cmd["snapshotSequence"]
+                        .as_i64()
+                        .is_none_or(|seen| seen < sequence))
+            {
+                return Err("Thread changed before pull request discovery".into());
+            }
+        }
+        if (kind == "thread.tool-overrides.set" && cmd["toolOverrides"] != thread["toolOverrides"])
+            || (matches!(kind, "thread.model-selection.set" | "provider.switch")
+                && cmd["modelSelection"] != thread["modelSelection"])
+        {
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND status IN ('preparing','starting','running','waiting'))
+                 OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                     WHERE thread_id=?1 AND status='pending')",
+                [id],|row| row.get(0),
+            ).map_err(sql)?;
+            if busy {
+                return Err("Selection can change once the thread's current work finishes".into());
+            }
+        }
         let mut ignored = false;
         if cmd["expectedEmpty"] == true || (kind == "thread.delete" && cmd["onlyIfUnused"] == true)
         {
@@ -751,11 +984,46 @@ impl Database {
         if kind == "thread.mark-unread" && unread_at.is_none() {
             return Err("Thread has no completed run to mark unread".into());
         }
+        if kind == "thread.auto-settle" {
+            let recent_queued_wake: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='queued')
+                 AND COALESCE((SELECT ABS((julianday(?2)-julianday(completed_at))*86400)<120
+                     FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND json_extract(payload_json,'$.startedAt') IS NOT NULL
+                     ORDER BY ordinal DESC LIMIT 1),0)",
+                params![id,now], |row| row.get(0),
+            ).map_err(sql)?;
+            if recent_queued_wake {
+                return Err("Thread has a queued run that may still start".into());
+            }
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND status IN ('preparing','starting','running','waiting'))
+                 OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                     WHERE thread_id=?1 AND status='pending')",
+                [id],|row| row.get(0),
+            ).map_err(sql)?;
+            if busy
+                || !thread["pinnedAt"].is_null()
+                || !thread["archivedAt"].is_null()
+                || !thread["autoSettleDisabledAt"].is_null()
+                || pending_guest(&thread)
+            {
+                return Err("Thread is no longer eligible for automatic settlement".into());
+            }
+        }
+        let group_wake = if kind == "thread.group.set" {
+            group_wake_time(&tx, &original, &cmd["group"], now)?
+        } else {
+            None
+        };
         let event = if ignored {
             "thread.deleted"
         } else {
             apply_metadata(&mut thread, cmd, now, unread_at)?
         };
+        if let Some(until) = group_wake {
+            snooze(&mut thread, &until, &json!(now));
+        }
         let sequence = if thread != original {
             tx.execute(
                 "UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, archived_at = ?4,
@@ -785,6 +1053,18 @@ impl Database {
         } else {
             sequence(&tx).map_err(sql)?
         };
+        let sequence = if kind == "thread.metadata.update" && cmd["continuation"].is_object() {
+            let input = &cmd["continuation"];
+            let message = required(input, "messageId")?;
+            let raw: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",[id],|row|row.get(0)).map_err(sql)?;
+            let current: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+            let (sequence, _) = Database::insert_user_turn(
+                &tx, &current, id, message, input, command, "queued", now,
+            )?;
+            sequence
+        } else {
+            sequence
+        };
         receipt(&tx, command, kind, id, now, sequence)?;
         tx.commit().map_err(sql)?;
         Ok(sequence)
@@ -811,6 +1091,71 @@ mod tests {
         assert_eq!(thread["pinOrderKey"], "key");
         assert_eq!(thread["lastSnoozeWakeAt"], "now");
         assert!(thread["settledAt"].is_null() && thread["snoozedUntil"].is_null());
+    }
+
+    #[test]
+    fn pull_request_sync_rejects_stale_workspace_and_preserves_a_legacy_branch_link() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00.000Z";
+        db.mutate_project(
+            &json!({"type":"project.create","commandId":"project","projectId":"p",
+            "workspaceRoot":".","title":"Project"}),
+            now,
+        )
+        .unwrap();
+        let branch = json!({"projectId":"p","repository":"team/repo","number":1,"url":"https://git.cafe/team/repo/pull/1"});
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","branch":"main",
+            "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+            "updatedAt":now,"branchPullRequest":branch}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let mut sync = json!({"type":"thread.pull-request.sync","threadId":"t","commandId":"sync","projectId":"p",
+            "snapshotSequence":db.max_sequence(),"expected":{"workspaceRoot":"other","branch":"main",
+            "worktreePath":null,"linkedPullRequest":null,"branchPullRequest":branch},"branchPullRequest":branch});
+        assert!(db.thread_command(&sync, now).is_err());
+        sync["expected"]["workspaceRoot"] = json!(".");
+        db.thread_command(&sync, now).unwrap();
+        db.thread_command(
+            &json!({"type":"thread.pull-request.link","threadId":"t","commandId":"link",
+            "host":"git.cafe","repository":"team/repo","number":2,
+            "url":"https://git.cafe/team/repo/pull/2","source":"manual"}),
+            now,
+        )
+        .unwrap();
+        let thread = db.thread_payload("t").unwrap();
+        assert_eq!(
+            thread["pullRequests"][0]["url"],
+            "https://git.cafe/team/repo/pulls/1"
+        );
+        assert_eq!(
+            thread["pullRequests"][1]["url"],
+            "https://git.cafe/team/repo/pulls/2"
+        );
+    }
+
+    #[test]
+    fn joining_a_sleeping_group_inherits_its_latest_wake() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00.000Z";
+        let latest = "2026-01-02T10:00:00.000Z";
+        let group = json!({"id":"group","title":"Test group"});
+        for (id, until) in [
+            ("first", Some("2026-01-01T11:00:00.000Z")),
+            ("second", Some(latest)),
+            ("joining", None),
+        ] {
+            db.create_thread(&json!({"id":id,"projectId":"project","title":"Test",
+                "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+                "updatedAt":now,"group":until.map(|_|group.clone()),"snoozedUntil":until}),id,now).unwrap();
+        }
+        db.thread_command(&json!({"type":"thread.group.set","commandId":"join","threadId":"joining","group":group}),now).unwrap();
+        assert_eq!(
+            db.thread_payload("joining").unwrap()["snoozedUntil"],
+            latest
+        );
     }
 
     #[test]

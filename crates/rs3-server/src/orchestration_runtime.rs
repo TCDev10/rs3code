@@ -1,0 +1,517 @@
+use crate::db::Database;
+use crate::orchestration::{list, required};
+use crate::orchestration_commands::{lookup_receipt, receipt};
+use crate::state::AppState;
+use crate::threads::{now, publish_shell, publish_thread};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
+
+fn sql(error: rusqlite::Error) -> String {
+    error.to_string()
+}
+
+fn session_id(run: &str) -> String {
+    format!("session:rs3:{run}")
+}
+
+pub(crate) fn session_started(
+    state: &AppState,
+    thread: &str,
+    turn: &crate::threads::ProviderTurn,
+) -> Result<(), String> {
+    let codex = turn.driver == "codex";
+    let time = now();
+    let id = session_id(&turn.run);
+    let capability = json!({
+        "sessions":{"supportsMultipleProviderThreadsPerSession":false,"supportsModelSwitchInSession":false,
+            "supportsProviderSwitchingViaHandoff":true,"supportsRuntimeModeSwitchInSession":false,"pendingRequestsSurviveRestart":false},
+        "threads":{"canCreateEmptyThread":codex,"canReadThreadSnapshot":codex,"canRollbackThread":codex,
+            "canForkThread":codex,"canForkFromTurn":codex,"canForkFromSubagentThread":false,"exposesNativeThreadId":true},
+        "turns":{"exposesNativeTurnId":codex,"emitsTurnStarted":true,"emitsTurnCompleted":true,"supportsInterrupt":true,
+            "supportsActiveSteering":true,"activeSteeringAcceptsAttachments":true,"supportsSteeringByInterruptRestart":true,
+            "supportsQueuedMessages":true,"terminalStatusQuality":"strong"},
+        "streaming":{"streamsAssistantText":false,"streamsReasoning":false,"streamsToolOutput":codex,
+            "streamsPlanText":false,"emitsMessageCompleted":true},
+        "tools":{"exposesToolItemIds":true,"emitsToolStarted":true,"emitsToolCompleted":true,"emitsToolOutput":true,
+            "supportsMcpTools":true,"supportsDynamicToolCallbacks":false},
+        "approvals":{"supportsCommandApproval":true,"supportsFileReadApproval":!codex,"supportsFileChangeApproval":true,
+            "supportsApplyPatchApproval":codex,"approvalsHaveNativeRequestIds":true,"approvalCallbacksAreLiveOnly":true,
+            "approvalsCanOriginateFromSubagents":true},
+        "planning":{"emitsPlanUpdated":false,"emitsTodoList":false,"emitsProposedPlan":false,"supportsStructuredQuestions":true,
+            "planDeltasHaveItemIds":false},
+        "subagents":{"supportsSubagents":!codex,"exposesSubagentThreadIds":false,"emitsSubagentLifecycle":!codex,
+            "canWaitForSubagents":!codex,"canCloseSubagents":!codex,"canForkSubagentThread":false},
+        "context":{"acceptsSystemContext":false,"acceptsDeveloperContext":false,"acceptsSyntheticUserContext":true,
+            "canGenerateSummaries":false,"canConsumeHandoffSummaries":true,"supportsDeltaHandoff":true,
+            "supportsFullThreadHandoff":true,"maxRecommendedHandoffChars":64000},
+        "checkpointing":{"appCanCheckpointFilesystem":true,"supportsNestedCheckpointScopes":true,"providerCanRollbackConversation":codex,
+            "providerRollbackReturnsSnapshot":false,"providerCanReadConversationSnapshot":codex},
+        "identity":{"nativeThreadIds":"strong","nativeTurnIds":if codex {"strong"} else {"none"},
+            "nativeItemIds":"strong","nativeRequestIds":"strong"},
+        "runtimePolicy":{"enforcement":"native"},
+    });
+    let row = json!({
+        "id":id,"driver":turn.driver,"providerInstanceId":turn.instance,"status":"running","cwd":turn.cwd,"model":turn.model,
+        "capabilities":capability,"createdAt":time,"updatedAt":time,"lastError":null,
+    });
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection.transaction().map_err(sql)?;
+    active_root(&tx, thread, &turn.run)?;
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_provider_sessions
+          (provider_session_id,thread_id,provider,status,model,updated_at,payload_json,driver,provider_instance_id)
+         VALUES (?1,?2,?3,'running',?4,?5,?6,?3,?7)
+         ON CONFLICT(provider_session_id) DO UPDATE SET status='running',updated_at=excluded.updated_at,payload_json=excluded.payload_json",
+        params![id,thread,turn.driver,turn.model,time,row.to_string(),turn.instance],
+    ).map_err(sql)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO orchestration_v2_projection_provider_session_bindings (provider_session_id,thread_id)
+          VALUES (?1,?2)",params![id,thread],
+    ).map_err(sql)?;
+    let seq =
+        Database::append_thread_event(&tx, thread, "provider-session.updated", "", &time, &row)
+            .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    publish_shell(state, thread, seq);
+    publish_thread(state, thread);
+    Ok(())
+}
+
+pub(crate) fn session_ended(state: &AppState, thread: &str, run: &str) {
+    expire(state, thread, run);
+    let id = session_id(run);
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let Ok(tx) = connection.transaction() else {
+        return;
+    };
+    let raw = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id=?1",
+        [&id],|row|row.get::<_,String>(0)).optional().ok().flatten();
+    let Some(mut row) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+        return;
+    };
+    row["status"] = json!("stopped");
+    row["updatedAt"] = json!(time);
+    if tx.execute(
+        "UPDATE orchestration_v2_projection_provider_sessions SET status='stopped',updated_at=?2,payload_json=?3 WHERE provider_session_id=?1",
+        params![id,time,row.to_string()],
+    ).is_err() { return; }
+    if Database::append_thread_event(&tx, thread, "provider-session.updated", "", &time, &row)
+        .is_err()
+    {
+        return;
+    }
+    let _ = tx.commit();
+}
+
+fn active_root(conn: &Connection, thread: &str, run: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT json_extract(payload_json,'$.rootNodeId') FROM orchestration_v2_projection_runs
+          WHERE thread_id=?1 AND run_id=?2 AND status IN ('starting','running','waiting')",
+        params![thread, run],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map_err(sql)?
+    .flatten()
+    .ok_or_else(|| "The provider turn is no longer active".to_owned())
+}
+
+fn add_item(conn: &Connection, item: &Value) -> Result<(), String> {
+    let thread = required(item, "threadId")?;
+    let id = required(item, "id")?;
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items
+           (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            id,
+            thread,
+            item["runId"].as_str(),
+            item["nodeId"].as_str(),
+            item["ordinal"].as_i64(),
+            item["type"].as_str(),
+            item["status"].as_str(),
+            item["updatedAt"].as_str(),
+            item.to_string()
+        ],
+    )
+    .map_err(sql)?;
+    conn.execute(
+        "INSERT INTO orchestration_v2_turn_item_positions (thread_id,turn_item_id,ordinal)
+          VALUES (?1,?2,?3)",
+        params![thread, id, item["ordinal"].as_i64()],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+pub(crate) fn begin(
+    state: &AppState,
+    thread: &str,
+    run: &str,
+    kind: &str,
+    data: &Value,
+    request_id: &Value,
+) -> Result<String, String> {
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let parent = active_root(&tx, thread, run)?;
+    let id = format!(
+        "request:rs3:{run}:{}",
+        request_id
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| request_id.to_string())
+    );
+    let node_id = format!("node:rs3:{id}");
+    let item_id = format!("turn-item:rs3:{id}");
+    let item_type = if kind == "user_input" {
+        "user_input_request"
+    } else {
+        "approval_request"
+    };
+    let node = json!({
+        "id":node_id,"threadId":thread,"runId":run,"parentNodeId":parent,"rootNodeId":parent,
+        "kind":item_type,"status":"waiting","countsForRun":true,"providerThreadId":null,"providerTurnId":null,
+        "nativeItemRef":null,"runtimeRequestId":id,"checkpointScopeId":null,"startedAt":time,"completedAt":null,
+    });
+    let request = json!({
+        "id":id,"nodeId":node_id,"providerTurnId":null,"nativeRequestRef":null,"kind":kind,
+        "status":"pending","responseCapability":{"type":"live","providerSessionId":session_id(run)},
+        "createdAt":time,"resolvedAt":null,
+    });
+    let mut item = json!({
+        "id":item_id,"threadId":thread,"runId":run,"nodeId":node_id,"providerThreadId":null,"providerTurnId":null,
+        "nativeItemRef":null,"parentItemId":null,"ordinal":Database::next_turn_ordinal(&tx,thread),"status":"waiting",
+        "title":null,"startedAt":time,"updatedAt":time,"completedAt":null,"type":item_type,"requestId":id,
+    });
+    if kind == "user_input" {
+        let questions: Vec<_> = list(data,"questions").iter().filter_map(|question| {
+            let id = question["id"].as_str()?;
+            let label = question["question"].as_str()?;
+            let header = question["header"].as_str().filter(|header| !header.is_empty()).unwrap_or("Question");
+            let options: Vec<_> = list(question,"options").iter().filter_map(|option| {
+                let label = option["label"].as_str()?;
+                let description = option["description"].as_str().filter(|text| !text.is_empty()).unwrap_or(label);
+                Some(json!({"label":label,"description":description}))
+            }).collect();
+            Some(json!({"id":id,"question":label,"header":header,"options":options,"allowCustomAnswer":question["isOther"] == true}))
+        }).collect();
+        if questions.is_empty() {
+            return Err("The provider request contains no questions".into());
+        }
+        item["questions"] = json!(questions);
+    } else {
+        item["requestKind"] = json!(kind);
+        if let Some(reason) = data["reason"].as_str() {
+            item["reason"] = json!(reason);
+        }
+        if let Some(prompt) = data["command"]
+            .as_str()
+            .or_else(|| data["message"].as_str())
+        {
+            item["prompt"] = json!(prompt);
+        }
+    }
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_nodes
+         (node_id,thread_id,run_id,parent_node_id,root_node_id,kind,status,runtime_request_id,started_at,payload_json)
+         VALUES (?1,?2,?3,?4,?4,?5,'waiting',?6,?7,?8)",
+        params![node_id,thread,run,parent,item_type,id,time,node.to_string()],
+    ).map_err(sql)?;
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_runtime_requests
+         (runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json)
+         VALUES (?1,?2,?3,?4,'pending',?5,?6)",
+        params![id, thread, node_id, kind, time, request.to_string()],
+    )
+    .map_err(sql)?;
+    add_item(&tx, &item)?;
+    Database::append_thread_event(&tx, thread, "node.updated", "", &time, &node).map_err(sql)?;
+    Database::append_thread_event(&tx, thread, "turn-item.updated", "", &time, &item)
+        .map_err(sql)?;
+    let sequence =
+        Database::append_thread_event(&tx, thread, "runtime-request.updated", "", &time, &request)
+            .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    publish_shell(state, thread, sequence);
+    publish_thread(state, thread);
+    Ok(id)
+}
+
+fn close_request(
+    conn: &Connection,
+    thread: &str,
+    request: &mut Value,
+    status: &str,
+    reply: &Value,
+    command: &str,
+    time: &str,
+) -> Result<i64, String> {
+    let id = required(request, "id")?.to_owned();
+    let node = required(request, "nodeId")?.to_owned();
+    request["status"] = json!(status);
+    request["resolvedAt"] = json!(time);
+    for field in ["decision", "answers", "feedback"] {
+        if let Some(value) = reply.get(field) {
+            request[field] = value.clone();
+        }
+    }
+    let item_status = if status == "resolved"
+        && !matches!(reply["decision"].as_str(), Some("cancel" | "decline"))
+    {
+        "completed"
+    } else {
+        "cancelled"
+    };
+    let changed = conn.execute(
+        "UPDATE orchestration_v2_projection_runtime_requests
+            SET status=?3,resolved_at=?4,payload_json=?5 WHERE runtime_request_id=?1 AND thread_id=?2 AND status='pending'",
+        params![id,thread,status,time,request.to_string()],
+    ).map_err(sql)?;
+    if changed != 1 {
+        return Err("The provider request is no longer pending".into());
+    }
+    conn.execute(
+        "UPDATE orchestration_v2_projection_nodes SET status=?2,completed_at=?3,
+            payload_json=json_set(payload_json,'$.status',?2,'$.completedAt',?3) WHERE node_id=?1",
+        params![node, item_status, time],
+    )
+    .map_err(sql)?;
+    let item: Option<String> = conn.query_row(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND node_id=?2 AND status='waiting' LIMIT 1",
+        params![thread,node], |row| row.get(0),
+    ).optional().map_err(sql)?;
+    if let Some(item) = item {
+        let mut item: Value = serde_json::from_str(&item).map_err(|error| error.to_string())?;
+        item["status"] = json!(item_status);
+        item["updatedAt"] = json!(time);
+        item["completedAt"] = json!(time);
+        if item["type"] == "user_input_request" && reply["answers"].is_object() {
+            item["questionAnswer"] = json!({"requestId":id,"answers":reply["answers"],
+                "attachmentsByQuestionId":reply.get("attachmentsByQuestionId").cloned().unwrap_or(json!({}))});
+        }
+        conn.execute(
+            "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,payload_json=?4 WHERE turn_item_id=?1",
+            params![item["id"].as_str(),item_status,time,item.to_string()],
+        ).map_err(sql)?;
+        Database::append_thread_event(conn, thread, "turn-item.updated", command, time, &item)
+            .map_err(sql)?;
+    }
+    Database::append_thread_event(
+        conn,
+        thread,
+        "runtime-request.updated",
+        command,
+        time,
+        request,
+    )
+    .map_err(sql)
+}
+
+pub(crate) fn respond(
+    state: &AppState,
+    thread: &str,
+    cmd: &Value,
+    request: &Value,
+    projection: &Value,
+    control: &tokio::sync::mpsc::Sender<crate::codex_session::Control>,
+) -> Result<i64, String> {
+    if cmd["type"] == "thread.user-input.dismiss" {
+        return Err("This question needs an answer. Answer it or stop the turn.".into());
+    }
+    let name = required(cmd, "type")?;
+    let command = required(cmd, "commandId")?;
+    let id = required(request, "id")?;
+    let decision = cmd["decision"].as_str();
+    if cmd.get("feedback").is_some() && request["responseCapability"]["supportsFeedback"] != true {
+        return Err("The provider does not accept feedback on this request".into());
+    }
+    if request["kind"] == "user_input" && !matches!(decision, Some("cancel" | "decline")) {
+        let item = list(projection, "turnItems")
+            .iter()
+            .find(|item| item["requestId"] == id)
+            .ok_or("The provider questions are unavailable")?;
+        for question in list(item, "questions") {
+            let key = required(question, "id")?;
+            if !matches!(&cmd["answers"][key], Value::String(value) if !value.trim().is_empty())
+                && !matches!(&cmd["answers"][key], Value::Array(values) if !values.is_empty() && values.iter().all(Value::is_string))
+            {
+                return Err("Answer each question before sending".into());
+            }
+        }
+    } else if request["kind"] != "user_input"
+        && !matches!(
+            decision,
+            Some("accept" | "acceptForSession" | "acceptAlways" | "decline" | "cancel")
+        )
+    {
+        return Err("Select an approval decision".into());
+    }
+    let permit = control
+        .try_reserve()
+        .map_err(|_| "The provider is unavailable to receive an answer")?;
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    if let Some(sequence) = lookup_receipt(&tx, command, name, thread)? {
+        return Ok(sequence);
+    }
+    let sequence = close_request(
+        &tx,
+        thread,
+        &mut request.clone(),
+        "resolved",
+        cmd,
+        command,
+        &time,
+    )?;
+    receipt(&tx, command, name, thread, &time, sequence)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    permit.send(crate::codex_session::Control::Reply {
+        request_id: id.to_owned(),
+        reply: cmd.clone(),
+    });
+    publish_shell(state, thread, sequence);
+    publish_thread(state, thread);
+    Ok(sequence)
+}
+
+pub(crate) fn expire(state: &AppState, thread: &str, run: &str) {
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let Ok(tx) = connection.transaction() else {
+        return;
+    };
+    let requests: Vec<String> = {
+        let Ok(mut statement) = tx.prepare(
+            "SELECT r.payload_json FROM orchestration_v2_projection_runtime_requests r
+             JOIN orchestration_v2_projection_nodes n ON n.node_id=r.node_id
+             WHERE r.thread_id=?1 AND n.run_id=?2 AND r.status='pending'",
+        ) else {
+            return;
+        };
+        let Ok(rows) = statement.query_map(params![thread, run], |row| row.get(0)) else {
+            return;
+        };
+        rows.flatten().collect()
+    };
+    for request in requests {
+        let Ok(mut request) = serde_json::from_str(&request) else {
+            continue;
+        };
+        if close_request(&tx, thread, &mut request, "expired", &json!({}), "", &time).is_err() {
+            return;
+        }
+    }
+    let _ = tx.commit();
+}
+
+pub(crate) fn record_steer(
+    conn: &Connection,
+    thread: &str,
+    run: &str,
+    cmd: &Value,
+    queued: Option<&Value>,
+    time: &str,
+) -> Result<(i64, Value, String), String> {
+    let root = active_root(conn, thread, run)?;
+    let id = required(cmd, "messageId")?;
+    let text = cmd["text"].as_str().ok_or("Message text is required")?;
+    let item_id = format!("turn-item:message:{id}");
+    let message = json!({
+        "id":id,"threadId":thread,"runId":run,"nodeId":root,"role":"user","text":text,
+        "attachments":list(cmd,"attachments"),"streaming":false,"createdAt":time,"updatedAt":time,
+        "createdBy":"user","creationSource":"web",
+    });
+    let mut item = json!({
+        "id":item_id,"threadId":thread,"runId":run,"nodeId":root,"providerThreadId":null,"providerTurnId":null,
+        "nativeItemRef":null,"parentItemId":null,"ordinal":Database::next_turn_ordinal(conn,thread),"status":"pending",
+        "title":null,"startedAt":time,"updatedAt":time,"completedAt":null,"type":"user_message","messageId":id,
+        "text":text,"attachments":list(cmd,"attachments"),"createdBy":"user","creationSource":"web",
+        "inputIntent":if queued.is_some() {"promoted_queued_to_steer"} else {"steer"},
+    });
+    if let Some(queued) = queued {
+        let position: i64 = conn.query_row(
+            "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND turn_item_id=?2",
+            params![thread,item_id], |row| row.get(0),
+        ).map_err(sql)?;
+        item["ordinal"] = json!(position);
+        conn.execute(
+            "UPDATE orchestration_v2_projection_turn_items SET run_id=?2,node_id=?3,status='pending',updated_at=?4,payload_json=?5
+                WHERE turn_item_id=?1",
+            params![item_id,run,root,time,item.to_string()],
+        ).map_err(sql)?;
+        conn.execute(
+            "UPDATE orchestration_v2_projection_messages SET run_id=?2,node_id=?3,updated_at=?4,payload_json=?5 WHERE message_id=?1",
+            params![id,run,root,time,message.to_string()],
+        ).map_err(sql)?;
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status='cancelled',completed_at=?2,
+                payload_json=json_set(payload_json,'$.status','cancelled','$.completedAt',?2,'$.queuePosition',NULL)
+                WHERE run_id=?1 AND status='queued'",
+            params![queued["id"].as_str(),time],
+        ).map_err(sql)?;
+        conn.execute(
+            "UPDATE orchestration_v2_projection_nodes SET status='cancelled',completed_at=?2,
+                payload_json=json_set(payload_json,'$.status','cancelled','$.completedAt',?2) WHERE node_id=?1",
+            params![queued["rootNodeId"].as_str(),time],
+        ).map_err(sql)?;
+    } else {
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+               (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+             VALUES (?1,?2,?3,?4,'user',0,?5,?5,?6)",
+            params![id,thread,run,root,time,message.to_string()],
+        ).map_err(sql)?;
+        add_item(conn, &item)?;
+    }
+    let command = required(cmd, "commandId")?;
+    Database::append_thread_event(conn, thread, "message.updated", command, time, &message)
+        .map_err(sql)?;
+    let seq =
+        Database::append_thread_event(conn, thread, "turn-item.updated", command, time, &item)
+            .map_err(sql)?;
+    Ok((seq, message, item_id))
+}
+
+pub(crate) fn finish_steer(state: &AppState, thread: &str, item: &str, accepted: bool) {
+    let time = now();
+    let Ok(Some(mut item)) = state.db.turn_item(thread, item) else {
+        return;
+    };
+    if item["status"] != "pending" {
+        return;
+    }
+    let status = if accepted { "completed" } else { "failed" };
+    item["status"] = json!(status);
+    item["updatedAt"] = json!(time);
+    item["completedAt"] = json!(time);
+    let mut connection = state.db.conn.lock().unwrap();
+    let Ok(tx) = connection.transaction() else {
+        return;
+    };
+    if tx.execute(
+        "UPDATE orchestration_v2_projection_turn_items SET status=?2,updated_at=?3,payload_json=?4 WHERE turn_item_id=?1 AND status='pending'",
+        params![item["id"].as_str(),status,time,item.to_string()],
+    ).ok() != Some(1) { return; }
+    let Ok(sequence) =
+        Database::append_thread_event(&tx, thread, "turn-item.updated", "", &time, &item)
+    else {
+        return;
+    };
+    if tx.commit().is_ok() {
+        drop(connection);
+        publish_shell(state, thread, sequence);
+        publish_thread(state, thread);
+    }
+}

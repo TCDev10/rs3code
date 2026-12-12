@@ -61,15 +61,29 @@ async fn shell(
     if crate::http::authenticate(&state, &headers).is_none() {
         return unauthorized(&headers);
     }
-    let snapshot_sequence = state.db.max_sequence();
+    let sequence = state.db.max_sequence();
     if query
         .get("resumeFrom")
         .and_then(|value| value.parse::<i64>().ok())
-        == Some(snapshot_sequence)
+        .is_some_and(|after| crate::orchestration_shell::resumable(&state, after, sequence))
     {
         return Json(json!({"resumable":true})).into_response();
     }
+    let snapshot = active_snapshot(&state, &query, sequence);
+    Json(crate::orchestration_wire::shell(
+        snapshot,
+        flag(&query, "compactShell"),
+        flag(&query, "compactIds"),
+        &["projects", "threads", "archivedThreads"],
+    ))
+    .into_response()
+}
 
+fn flag(query: &Options, key: &str) -> bool {
+    query.get(key).is_some_and(|value| value == "1")
+}
+
+pub(crate) fn active_snapshot(state: &AppState, query: &Options, snapshot_sequence: i64) -> Value {
     let mut threads = state.db.threads(false);
     let mut older = Value::Null;
     let is_hidden_child = |thread: &Value| {
@@ -154,12 +168,13 @@ async fn shell(
         older = json!({"before":before,"asOfSequence":snapshot_sequence,"counts":counts.into_iter()
             .map(|(id,count)| json!({"projectId":id,"count":count})).collect::<Vec<_>>()});
     }
+    let projects = crate::orchestration_shell::projects(state);
     let mut snapshot = json!({"schemaVersion":2,"snapshotSequence":snapshot_sequence,
-        "threads":threads,"archivedThreads":[],"projects":state.db.projects()});
+        "threads":threads,"archivedThreads":[],"projectIdentities":crate::orchestration_shell::identities(&projects),"projects":projects});
     if !older.is_null() {
         snapshot["olderSettled"] = older;
     }
-    Json(snapshot).into_response()
+    snapshot
 }
 
 fn live(row: &Value) -> bool {
@@ -214,7 +229,7 @@ async fn thread_view(
             }
             Json(body).into_response()
         }
-        "bounded" => bounded(projection, sequence, &headers),
+        "bounded" => bounded(projection, sequence, &headers, &query),
         "history" => match history(&projection, sequence, &query) {
             Ok(page) => Json(page).into_response(),
             Err(()) => error(
@@ -235,6 +250,188 @@ fn cursor(row: &Value, sequence: i64) -> String {
         })
         .to_string(),
     )
+}
+
+fn conversation(item: &Value) -> bool {
+    !matches!(
+        item["type"].as_str(),
+        Some("command_execution" | "reasoning" | "file_change" | "dynamic_tool")
+    )
+}
+
+fn work_item(item: &Value) -> bool {
+    item["status"] == "completed"
+        && item["persistentOutput"] != true
+        && matches!(
+            item["type"].as_str(),
+            Some(
+                "command_execution"
+                    | "reasoning"
+                    | "file_change"
+                    | "file_search"
+                    | "web_search"
+                    | "dynamic_tool"
+            )
+        )
+}
+
+fn deferred_cursor(row: &Value, whole_turn: bool, subagents: bool) -> String {
+    let mut result = json!({
+        "v":1,"seq":0,"st":row["sourceThreadId"],"si":row["sourceItemId"],
+        "p":row["item"].get("ordinal").unwrap_or(&row["position"]),"o":row["item"]["ordinal"],"inclusive":true,
+    });
+    if whole_turn {
+        result["dt"] = json!(true);
+        result["ds"] = json!(subagents);
+    }
+    URL_SAFE_NO_PAD.encode(result.to_string())
+}
+
+fn defer_rows(
+    rows: &[Value],
+    projection: &Value,
+    whole_turn: bool,
+    retain: Option<&str>,
+) -> Vec<Value> {
+    let mut groups = HashMap::<(String, String, usize, String), Vec<usize>>::new();
+    let mut segments = HashMap::<(&str, &str), usize>::new();
+    let mut terminal = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let run = row["item"]["runId"].as_str();
+        if let Some(run) = run.filter(|_| {
+            row["item"]["type"] == "assistant_message" && row["item"]["streaming"] != true
+        }) {
+            terminal.insert(
+                (row["sourceThreadId"].as_str().unwrap_or_default(), run),
+                index,
+            );
+        }
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let item = &row["item"];
+        let Some(run) = item["runId"].as_str() else {
+            continue;
+        };
+        let source = row["sourceThreadId"].as_str().unwrap_or_default();
+        let segment = segments.entry((source, run)).or_default();
+        if item["type"] == "user_message" {
+            *segment += 1;
+        }
+        let status = list(projection, "runs")
+            .iter()
+            .find(|row| row["id"] == run)
+            .map(|row| &row["status"])
+            .unwrap_or(&item["runStatus"]);
+        let safe_to_fold = status == "completed" || item["attemptStatus"] == "superseded";
+        if !safe_to_fold {
+            continue;
+        }
+        let completed_content = whole_turn
+            && terminal
+                .get(&(source, run))
+                .is_some_and(|last| index < *last)
+            && ((item["type"] == "assistant_message"
+                && item["status"] == "completed"
+                && item["streaming"] != true
+                && item["delivery"] != "async"
+                && list(item, "attachments").is_empty())
+                || (item["type"] == "subagent"
+                    && item["isWorkflowSubagent"] != true
+                    && matches!(
+                        item["status"].as_str(),
+                        Some("completed" | "interrupted" | "cancelled" | "failed")
+                    ))
+                || item["type"] == "checkpoint");
+        if work_item(item) || completed_content {
+            groups
+                .entry((
+                    source.into(),
+                    run.into(),
+                    *segment,
+                    item["attemptId"].as_str().unwrap_or_default().into(),
+                ))
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut omitted = std::collections::HashSet::new();
+    let mut anchors = HashMap::new();
+    for group in groups.into_values() {
+        let Some(start) = group
+            .iter()
+            .position(|index| work_item(&rows[*index]["item"]))
+        else {
+            continue;
+        };
+        let group = &group[start..];
+        if group.len() <= 150 {
+            continue;
+        }
+        let first = group[0];
+        let last = *group.last().unwrap();
+        let turns = whole_turn && group.iter().any(|index| !work_item(&rows[*index]["item"]));
+        let subagents = group
+            .iter()
+            .any(|index| rows[*index]["item"]["type"] == "subagent");
+        let mut folded = rows[first].clone();
+        let mut marker = json!({"cursor":deferred_cursor(&rows[last],turns,subagents),
+            "itemCount":group.len(),"lastOrdinal":rows[last]["item"]["ordinal"]});
+        if turns {
+            marker["deferredTurn"] = json!(true);
+        }
+        folded["item"]["deferredWork"] = marker;
+        anchors.insert(first, folded);
+        for index in &group[1..] {
+            if retain.is_some_and(|id| {
+                rows[*index]["sourceItemId"] == id || rows[*index]["item"]["messageId"] == id
+            }) {
+                continue;
+            }
+            omitted.insert(*index);
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|(index, _)| !omitted.contains(index))
+        .map(|(index, row)| anchors.remove(&index).unwrap_or_else(|| row.clone()))
+        .collect()
+}
+
+fn compact_bodies(result: &mut Value, query: &Options, projection: bool) {
+    let compact = flag(query, "compactItemBodies");
+    let dedupe = flag(query, "dedupeBodies");
+    if !compact && !dedupe {
+        return;
+    }
+    let container = if projection {
+        &mut result["projection"]
+    } else {
+        result
+    };
+    if compact {
+        if let Some(records) = container.get_mut("subagents").and_then(Value::as_array_mut) {
+            for row in records {
+                crate::orchestration_wire::subagent_body(row);
+            }
+        }
+    }
+    let sources = json!({"messages":container["messages"]});
+    for field in if projection {
+        ["visibleTurnItems", "turnItems"]
+    } else {
+        ["items", ""]
+    } {
+        if let Some(records) = container.get_mut(field).and_then(Value::as_array_mut) {
+            for row in records {
+                let item = if field == "turnItems" {
+                    row
+                } else {
+                    &mut row["item"]
+                };
+                crate::orchestration_wire::item_body(item, &sources, compact, dedupe);
+            }
+        }
+    }
 }
 
 fn row_window(
@@ -267,7 +464,7 @@ fn row_window(
     }
 }
 
-fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap) -> Response {
+fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap, query: &Options) -> Response {
     let items = list(&projection, "visibleTurnItems");
     let start = row_window(items, 75, 500, 10, 1_048_576);
     let next = if start > 0 {
@@ -280,18 +477,65 @@ fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap) -> Respons
         .rev()
         .find(|row| row["visibility"] == "local")
         .and_then(|row| row["item"]["ordinal"].as_u64());
-    let window = items[start..].to_vec();
+    let window = if flag(query, "deferWork") {
+        defer_rows(
+            &items[start..],
+            &projection,
+            flag(query, "deferTurns"),
+            None,
+        )
+    } else {
+        items[start..].to_vec()
+    };
+    let selected: std::collections::HashSet<_> = window
+        .iter()
+        .filter_map(|row| row["item"]["messageId"].as_str().map(str::to_owned))
+        .collect();
+    let keep_runs: std::collections::HashSet<_> = list(&projection, "runs")
+        .iter()
+        .rev()
+        .enumerate()
+        .filter(|(index, run)| {
+            *index == 0
+                || matches!(
+                    run["status"].as_str(),
+                    Some("preparing" | "queued" | "starting" | "running" | "waiting")
+                )
+        })
+        .filter_map(|(_, run)| run["id"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(messages) = projection["messages"].as_array_mut() {
+        messages.retain(|message| {
+            message["id"]
+                .as_str()
+                .is_some_and(|id| selected.contains(id))
+                || message["runId"]
+                    .as_str()
+                    .is_some_and(|run| keep_runs.contains(run))
+                || message["workflowScript"] == true
+                || message.get("delegatedCompletion").is_some()
+                || (flag(query, "pruneOffWindowMessages") && message["role"] == "user")
+        });
+    }
     projection["turnItems"] = json!(window
         .iter()
         .filter(|row| row["visibility"] == "local")
         .map(|row| &row["item"])
         .collect::<Vec<_>>());
     projection["visibleTurnItems"] = json!(window);
-    let body = json!({
+    let mut result = json!({
         "snapshotSequence":sequence, "projection":projection, "historyCursor":next,
         "hasMoreHistory":start > 0, "latestLocalTurnOrdinal":ordinal,
-    })
-    .to_string();
+    });
+    compact_bodies(&mut result, query, true);
+    if flag(query, "compactTurnItems") {
+        result["projection"]["turnItems"] = json!([]);
+        result["turnItemsOmitLocalVisible"] = json!(true);
+    }
+    if flag(query, "compactIds") {
+        result = crate::orchestration_wire::record_ids(result, true);
+    }
+    let body = result.to_string();
     let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
     let etag = format!("W/\"tbs-{}\"", &digest[..32]);
     let matched = headers
@@ -346,37 +590,65 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
         .unwrap_or_else(|| {
             rows.partition_point(|row| row["position"].as_u64().unwrap_or(0) < position)
         });
-    let through = query.get("throughEntryId");
-    let targeted = through.is_some_and(|id| {
-        rows[..end].iter().any(|row| {
-            row["sourceItemId"] == id.as_str() || row["item"]["messageId"] == id.as_str()
-        })
+
+    let through = query.get("throughEntryId").map(String::as_str);
+    let anchor = through.and_then(|id| {
+        rows[..end]
+            .iter()
+            .position(|row| row["sourceItemId"] == id || row["item"]["messageId"] == id)
     });
-    let start = if targeted {
+    let view = query.get("view").map(String::as_str);
+    let mut detached = false;
+    let mut end = end;
+    let start = if view == Some("work") {
+        anchor.ok_or(())?
+    } else if let Some(anchor) = anchor.filter(|_| flag(query, "detach")) {
+        let through_end = rows
+            .iter()
+            .skip(anchor + 1)
+            .position(|row| row["item"]["type"] == "user_message")
+            .map_or(end, |next| anchor + 1 + next)
+            .min(end);
+        detached = through_end < end;
+        end = through_end;
+        row_window(&rows[..end], 75, 500, 10, 1_048_576)
+    } else if anchor.is_some() {
         row_window(&rows[..end], 4000, 4000, usize::MAX, 8_388_608)
     } else {
         row_window(&rows[..end], 150, 1000, 40, 2_097_152)
     };
-    let next = if start > 0 {
+    let next = if start > 0 && view != Some("work") {
         rows.get(start).map(|row| cursor(row, sequence))
     } else {
         None
     };
-    let view = query.get("view").map(String::as_str);
-    let items: Vec<_> = rows[start..end]
+    let mut items: Vec<_> = rows[start..end]
         .iter()
-        .filter(|row| {
-            let work = matches!(
-                row["item"]["type"].as_str(),
-                Some("command_execution" | "reasoning" | "file_change" | "dynamic_tool")
-            );
-            match view {
-                Some("conversation") => !work,
-                Some("work") => work,
-                _ => true,
+        .filter(|row| match view {
+            Some("conversation") => conversation(&row["item"]),
+            Some("work") => {
+                let item = &row["item"];
+                let first = &rows[start];
+                let anchored = row["sourceThreadId"] == first["sourceThreadId"]
+                    && item["runId"] == first["item"]["runId"]
+                    && item["attemptId"] == first["item"]["attemptId"];
+                let additional = cursor_data["dt"] == true
+                    && ((item["type"] == "assistant_message"
+                        && item["status"] == "completed"
+                        && item["streaming"] != true)
+                        || (item["type"] == "subagent"
+                            && cursor_data["ds"] != false
+                            && item["isWorkflowSubagent"] != true)
+                        || item["type"] == "checkpoint");
+                anchored && (work_item(item) || additional)
             }
+            _ => true,
         })
+        .cloned()
         .collect();
+    if view.is_none() && flag(query, "deferWork") {
+        items = defer_rows(&items, projection, flag(query, "deferTurns"), through);
+    }
     let messages: Vec<_> = list(projection, "messages")
         .iter()
         .filter(|message| {
@@ -393,10 +665,31 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
                 .any(|row| row["item"]["subagentId"] == subagent["id"])
         })
         .collect();
-    Ok(json!({
-        "snapshotSequence":sequence, "items":items, "nextCursor":next, "hasMoreHistory":start > 0,
+    let mut result = json!({
+        "snapshotSequence":sequence, "items":items, "nextCursor":next, "hasMoreHistory":next.is_some(),
         "messages":messages, "subagents":subagents,
-    }))
+    });
+    if detached {
+        result["detached"] = json!(true);
+    }
+    if view == Some("work") && cursor_data["dt"] == true {
+        result["deferredTurn"] = json!(true);
+    }
+    if start > 0
+        && !items
+            .iter()
+            .any(|row| row["item"]["type"] == "user_message")
+        && rows[..start]
+            .iter()
+            .any(|row| row["item"]["type"] == "user_message")
+    {
+        result["hasEarlierUserMessage"] = json!(true);
+    }
+    compact_bodies(&mut result, query, false);
+    if flag(query, "compactIds") {
+        result = crate::orchestration_wire::record_ids(result, false);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

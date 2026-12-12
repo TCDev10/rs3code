@@ -16,10 +16,15 @@ pub(crate) fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 pub(crate) fn request(state: &AppState, method: &str, input: &Value) -> Result<Value, String> {
     let db = &state.db;
     match method {
-        "orchestration.getArchivedShellSnapshot" => Ok(json!({
-            "schemaVersion": 2, "snapshotSequence": db.max_sequence(),
-            "projects": db.projects(), "threads": db.threads(true),
-        })),
+        "orchestration.getArchivedShellSnapshot" => Ok(crate::orchestration_wire::shell(
+            json!({
+                "schemaVersion": 2, "snapshotSequence": db.max_sequence(),
+                "projects":crate::orchestration_shell::projects(state), "threads":db.threads(true),
+            }),
+            input["compactShell"] == true,
+            input["compactIds"] == true,
+            &["projects", "threads"],
+        )),
         "orchestration.getThreadTitles" | "orchestration.getThreadLinkMetadata" => {
             let ids = input["threadIds"]
                 .as_array()
@@ -51,7 +56,12 @@ pub(crate) fn request(state: &AppState, method: &str, input: &Value) -> Result<V
                 .into_iter()
                 .filter(|thread| thread["id"] == root || thread["lineage"]["rootThreadId"] == root)
                 .collect();
-            Ok(json!({"snapshotSequence":db.max_sequence(), "threads":threads}))
+            Ok(crate::orchestration_wire::shell(
+                json!({"snapshotSequence":db.max_sequence(), "threads":threads}),
+                input["compactShell"] == true,
+                input["compactIds"] == true,
+                &["threads"],
+            ))
         }
         "orchestration.getWorktreeThreadIds" => {
             let path = required(input, "worktreePath")?;
@@ -74,7 +84,12 @@ pub(crate) fn request(state: &AppState, method: &str, input: &Value) -> Result<V
         }
         "orchestration.getOlderSettledThreads" => {
             let rows = older_settled(db.threads(false), input)?;
-            Ok(json!({"snapshotSequence":db.max_sequence(), "threads":rows.0, "counts":rows.1}))
+            Ok(crate::orchestration_wire::shell(
+                json!({"snapshotSequence":db.max_sequence(), "threads":rows.0, "counts":rows.1}),
+                input["compactShell"] == true,
+                input["compactIds"] == true,
+                &["threads", "counts"],
+            ))
         }
         "orchestration.getTurnItem" => {
             let thread = required(input, "threadId")?;
@@ -82,8 +97,8 @@ pub(crate) fn request(state: &AppState, method: &str, input: &Value) -> Result<V
             Ok(json!({"item":db.turn_item(thread, item)?}))
         }
         "orchestration.getNativeChildWork" => crate::orchestration_native::query(state, input),
-        "orchestration.searchThread" => search_thread(state, input),
-        "orchestration.searchThreads" => search_threads(state, input),
+        "orchestration.searchThread" => crate::orchestration_search::search_thread(state, input),
+        "orchestration.searchThreads" => crate::orchestration_search::search_threads(state, input),
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
             crate::orchestration_checkpoints::diff(
                 state,
@@ -148,17 +163,25 @@ pub(crate) fn query_error(method: &str, input: &Value, message: String) -> Value
     }
 }
 
-pub(crate) fn assert_codex_enabled(
+pub(crate) fn provider_driver(state: &AppState, instance: &str) -> Option<&'static str> {
+    let settings = state.settings.current();
+    match settings["providerInstances"][instance]["driver"]
+        .as_str()
+        .unwrap_or(instance)
+    {
+        "codex" => Some("codex"),
+        "claudeAgent" => Some("claudeAgent"),
+        _ => None,
+    }
+}
+
+pub(crate) fn assert_provider_enabled(
     state: &AppState,
     project: &str,
     provider: &str,
 ) -> Result<(), String> {
     let settings = state.settings.current();
-    if provider != "codex"
-        || settings["providerInstances"][provider]["driver"]
-            .as_str()
-            .is_some_and(|driver| driver != "codex")
-    {
+    if provider_driver(state, provider).is_none() {
         return Err("Provider is not available in the Rust server".into());
     }
     let enabled = settings["projectSettingsOverrides"][project]["providerInstances"][provider]
@@ -262,158 +285,47 @@ fn older_settled(
     Ok((threads, Vec::new()))
 }
 
-fn searchable_text(item: &Value) -> &str {
-    match item["type"].as_str() {
-        Some("user_message" | "assistant_message") => item["text"].as_str().unwrap_or_default(),
-        Some("proposed_plan") => item["markdown"].as_str().unwrap_or_default(),
-        _ => "",
-    }
-}
-
-pub(crate) fn search_thread(state: &AppState, input: &Value) -> Result<Value, String> {
-    let query = required(input, "query")?.trim().to_lowercase();
-    if query.chars().count() > 200 {
-        return Err("Search query is too long".into());
-    }
-    let thread = required(input, "threadId")?;
-    let projection = state
-        .db
-        .thread_projection(thread)
-        .ok_or("Thread not found")?;
-    let mut navigation = Vec::new();
-    let mut total = 0_usize;
-    for row in list(&projection, "visibleTurnItems") {
-        let item = &row["item"];
-        let count = searchable_text(item).to_lowercase().matches(&query).count();
-        if count == 0 {
-            continue;
-        }
-        navigation.push(json!({
-            "entryId": item.get("messageId").unwrap_or(&row["sourceItemId"]),
-            "runId":item["runId"], "startIndex":total, "count":count,
-        }));
-        total += count;
-    }
-    let total_safe = total.max(1);
-    let active = if let Some(index) = input["index"].as_u64() {
-        (index as usize).min(total_safe - 1)
-    } else {
-        let start = navigation
-            .iter()
-            .find(|row| row["entryId"] == input["start"]["entryId"]);
-        let index = start
-            .map(|row| {
-                row["startIndex"].as_u64().unwrap()
-                    + input["start"]["occurrence"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .min(row["count"].as_u64().unwrap())
-            })
-            .unwrap_or(0) as usize
-            % total_safe;
-        let offset = input["offset"].as_i64().unwrap_or(0);
-        (index as i128 + i128::from(offset)).rem_euclid(total_safe as i128) as usize
-    };
-    let active_row = navigation
-        .iter()
-        .rposition(|row| row["startIndex"].as_u64().unwrap() as usize <= active);
-    let hit = active_row.map(|idx| {
-        let row = &navigation[idx];
-        json!({"entryId":row["entryId"], "runId":row["runId"], "occurrence":active - row["startIndex"].as_u64().unwrap() as usize})
-    });
-    let nearby = if navigation.len() <= 17 {
-        navigation.iter().collect::<Vec<_>>()
-    } else {
-        (0..17)
-            .map(|idx| {
-                &navigation
-                    [(active_row.unwrap_or(0) + navigation.len() + idx - 8) % navigation.len()]
-            })
-            .collect()
-    };
-    Ok(json!({
-        "complete":true, "snapshotSequence":state.db.max_sequence(), "totalMatches":total,
-        "activeIndex":active, "match":hit, "navigation":nearby,
-    }))
-}
-
-fn snippet(text: &str, words: &[&str]) -> Option<String> {
-    let lower = text.to_lowercase();
-    if !words.iter().all(|word| lower.contains(word)) {
-        return None;
-    }
-    let first = lower.find(words[0]).unwrap_or_default();
-    let before = lower[..first].chars().count().saturating_sub(55);
-    Some(text.chars().skip(before).take(120).collect())
-}
-
-fn search_threads(state: &AppState, input: &Value) -> Result<Value, String> {
-    let query = required(input, "query")?.trim().to_lowercase();
-    if !(2..=200).contains(&query.chars().count()) {
-        return Err("Invalid search query length".into());
-    }
-    let words: Vec<_> = query.split_whitespace().collect();
-    let limit = input["limit"].as_u64().unwrap_or(20);
-    if !(1..=50).contains(&limit) {
-        return Err("Invalid search limit".into());
-    }
-    let shells = state
-        .db
-        .threads(false)
-        .into_iter()
-        .chain(state.db.threads(true));
-    let before = input["olderSettledBefore"].as_str();
-    let mut matches = Vec::new();
-    let mut older = Vec::new();
-    for thread in shells.filter(|thread| project_matches(thread, input)) {
-        let Some(id) = thread["id"].as_str() else {
-            continue;
+pub(crate) fn command_rpc(
+    state: &std::sync::Arc<AppState>,
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::rpc::Out>,
+    id: crate::rpc::ReqId,
+    input: Value,
+    launch: bool,
+) {
+    use crate::rpc::{failure, success};
+    let state = std::sync::Arc::clone(state);
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let reply = if launch {
+            crate::threads::launch_thread(&state, &input)
+                .map_err(|message| launch_error(&input, message))
+        } else {
+            crate::threads::dispatch_command(&state, &input)
+                .map_err(|message| dispatch_error(&input, message))
         };
-        let Some(project) = thread["projectId"].as_str() else {
-            continue;
-        };
-        let title_match = snippet(thread["title"].as_str().unwrap_or_default(), &words).is_some();
-        let mut matching_message = None;
-        let mut hits = 0;
-        if input["titlesOnly"] != true {
-            for message in state.db.thread_messages(id).iter().rev().take(200) {
-                if !matches!(message["role"].as_str(), Some("assistant" | "user")) {
-                    continue;
-                }
-                let Some(body) = snippet(message["text"].as_str().unwrap_or_default(), &words)
-                else {
-                    continue;
-                };
-                hits += 1;
-                matching_message.get_or_insert_with(|| json!({
-                    "threadId":id, "projectId":project, "source":message["role"],
-                    "snippet":body, "messageCreatedAt":message["createdAt"], "messageId":message["id"],
-                }));
-            }
-        }
-        if let Some(mut found) = matching_message {
-            found["hits"] = json!(hits);
-            matches.push(found);
-        }
-        if title_match || hits > 0 {
-            if thread["archivedAt"].is_null()
-                && before.is_some_and(|date| settled_before(&thread, date, None))
-            {
-                older.push(thread);
-            }
-        }
-    }
-    matches.sort_by(|a, b| {
-        b["messageCreatedAt"]
-            .as_str()
-            .cmp(&a["messageCreatedAt"].as_str())
+        let _ = tx.send(match reply {
+            Ok(value) => success(&id, value),
+            Err(error) => failure(&id, error),
+        });
     });
-    matches.truncate(limit as usize);
-    if before.is_none() {
-        return Ok(json!({"matches":matches}));
-    }
-    older.truncate(limit as usize);
-    Ok(json!({"matches":matches, "snapshotSequence":state.db.max_sequence(), "threads":older}))
+}
+
+pub(crate) fn stop_workflow_rpc(
+    state: &std::sync::Arc<AppState>,
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::rpc::Out>,
+    id: crate::rpc::ReqId,
+    input: Value,
+) {
+    let state = std::sync::Arc::clone(state);
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(
+            match crate::orchestration_runs::stop_workflow(&state, &input).await {
+                Ok(value) => crate::rpc::success(&id, value),
+                Err(error) => crate::rpc::failure(&id, error),
+            },
+        );
+    });
 }
 
 #[cfg(test)]

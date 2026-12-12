@@ -102,16 +102,165 @@ fn children(raw: &[u8]) -> Option<Vec<Child<'_>>> {
         .collect()
 }
 
-fn managed_file(profile: &Path, parts: &[&str]) -> Option<PathBuf> {
+fn managed_path(profile: &Path, parts: &[&str], file: bool) -> Option<PathBuf> {
     let mut path = profile.canonicalize().ok()?;
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
         let kind = path.symlink_metadata().ok()?.file_type();
-        if kind.is_symlink() || (index + 1 == parts.len() && !kind.is_file()) {
+        let expects_file = file && index + 1 == parts.len();
+        if kind.is_symlink()
+            || (expects_file && !kind.is_file())
+            || (!expects_file && !kind.is_dir())
+        {
             return None;
         }
     }
     (path.canonicalize().ok().as_ref() == Some(&path)).then_some(path)
+}
+
+fn managed_file(profile: &Path, parts: &[&str]) -> Option<PathBuf> {
+    managed_path(profile, parts, true)
+}
+
+struct OwnedChild {
+    id: String,
+    role: String,
+    prompt: String,
+}
+
+fn bounded_json(path: &Path) -> Option<Value> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(RECORD_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > RECORD_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn detached(profile: &Path, session: &str, request: &str) -> Option<Vec<OwnedChild>> {
+    let prefix = [
+        "antigravity-acp",
+        "brain",
+        session,
+        ".system_generated",
+        "subagents",
+    ];
+    let folder = managed_path(profile, &prefix, false)?;
+    let names = std::fs::read_dir(&folder)
+        .ok()?
+        .take(1025)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if names.len() > 1024 {
+        return None;
+    }
+    let mut matching = Vec::new();
+    let mut swarm = true;
+    for name in names {
+        let name = name.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".json").filter(|id| native_id(id)) else {
+            continue;
+        };
+        let inbox_parts = [
+            "antigravity-acp",
+            "brain",
+            id,
+            ".system_generated",
+            "messages",
+        ];
+        let Some(inbox) = managed_path(profile, &inbox_parts, false) else {
+            continue;
+        };
+        let messages = std::fs::read_dir(inbox)
+            .ok()?
+            .take(8193)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        if messages.len() > 8192 {
+            return None;
+        }
+        let mut launch = None;
+        for message in messages {
+            let name = message.file_name();
+            let Some(name) = name
+                .to_str()
+                .filter(|name| name.ends_with(".json") && *name != "read.json")
+            else {
+                continue;
+            };
+            let mut parts = inbox_parts.to_vec();
+            parts.push(name);
+            let record = bounded_json(&managed_file(profile, &parts)?)?;
+            let metadata = &record["sourceMetadata"]["tool"];
+            let tool = &metadata["toolCall"];
+            if record["sender"] == session
+                && (metadata["conversationId"].is_null() || metadata["conversationId"] == session)
+                && tool["id"] == request
+                && matches!(tool["name"].as_str(), Some("invoke_subagent" | "swarm"))
+            {
+                launch = Some(record);
+                break;
+            }
+        }
+        let Some(launch) = launch else {
+            continue;
+        };
+        let mut parts = prefix.to_vec();
+        parts.push(name);
+        let child = bounded_json(&managed_file(profile, &parts)?)?;
+        if !child["conversationId"].is_null() && child["conversationId"] != id {
+            return None;
+        }
+        let tool = &launch["sourceMetadata"]["tool"]["toolCall"];
+        swarm &= tool["name"] == "swarm";
+        let arguments: Value = tool["argumentsJson"]
+            .as_str()
+            .and_then(|value| serde_json::from_str(value).ok())
+            .unwrap_or_default();
+        let nested = list(&arguments, "Subagents").first().unwrap_or(&arguments);
+        let role = child["subagentDescriptor"]["role"]
+            .as_str()
+            .or_else(|| nested["Role"].as_str())
+            .unwrap_or_default();
+        let prompt = if tool["name"] == "swarm" {
+            launch["content"]
+                .as_str()
+                .or_else(|| arguments["brief"].as_str())
+        } else {
+            nested["Prompt"]
+                .as_str()
+                .or_else(|| launch["content"].as_str())
+        };
+        matching.push(OwnedChild {
+            id: id.into(),
+            role: role.into(),
+            prompt: prompt.unwrap_or_default().into(),
+        });
+        if matching.len() > MAX_BATCH {
+            return None;
+        }
+    }
+    if matching.is_empty() || (matching.len() > 1 && !swarm) {
+        return None;
+    }
+    matching.sort_by(|a, b| a.role.cmp(&b.role));
+    Some(matching)
+}
+
+fn render(profile: &Path, children: &[Child<'_>]) -> Value {
+    let cap = (512 * 1024 / children.len().max(1) as u64).min(256 * 1024);
+    let response: Vec<_> = children.iter().map(|child| {
+        let (steps,truncated) = transcript(profile,child,cap).map_or((None,false),|(steps,cut)|(Some(steps),cut));
+        json!({"conversationId":child.id,"role":child.role,"prompt":child.prompt,"steps":steps,"truncated":truncated})
+    }).collect();
+    json!({"children":response})
 }
 
 fn planner_call_ids(conn: &Connection, index: i64) -> Result<Option<Vec<String>>, String> {
@@ -363,6 +512,20 @@ pub(crate) fn query(state: &AppState, input: &Value) -> Result<Value, String> {
         .t3_home
         .join("userdata/providers/antigravity")
         .join(format!("{:x}", Sha256::digest(instance.as_bytes())));
+    if let Some(children) = task["nativeTaskRef"]["nativeId"]
+        .as_str()
+        .and_then(|request| detached(&profile, session, request))
+    {
+        let entries: Vec<_> = children
+            .iter()
+            .map(|child| Child {
+                id: &child.id,
+                role: &child.role,
+                prompt: &child.prompt,
+            })
+            .collect();
+        return Ok(render(&profile, &entries));
+    }
     let db_file = format!("{session}.db");
     let Some(db) = managed_file(&profile, &["antigravity-acp", "conversations", &db_file]) else {
         return Ok(no_children());
@@ -385,12 +548,7 @@ pub(crate) fn query(state: &AppState, input: &Value) -> Result<Value, String> {
     let Some(children) = children(&record) else {
         return Ok(no_children());
     };
-    let cap = (512 * 1024 / children.len() as u64).min(256 * 1024);
-    let response: Vec<_> = children.iter().map(|child| {
-        let (steps, truncated) = transcript(&profile, child, cap).map_or((None, false), |(steps, cut)| (Some(steps),cut));
-        json!({"conversationId":child.id,"role":child.role,"prompt":child.prompt,"steps":steps,"truncated":truncated})
-    }).collect();
-    Ok(json!({"children":response}))
+    Ok(render(&profile, &children))
 }
 
 #[cfg(test)]

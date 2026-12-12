@@ -1,0 +1,786 @@
+use crate::orchestration::{list, required};
+use crate::state::AppState;
+use pulldown_cmark::{Event, Options, Parser, TagEnd};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_segmentation::UnicodeSegmentation;
+
+fn fold_character(character: char) -> char {
+    match character {
+        '\u{3c2}' => '\u{3c3}',
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        _ => character,
+    }
+}
+
+fn fold(text: &str, accents: bool) -> (String, Vec<usize>) {
+    let mut result = String::new();
+    let mut offsets = Vec::new();
+    let mut whitespace = false;
+    for (offset, point) in text.char_indices() {
+        let c = fold_character(point);
+        if c.is_whitespace() {
+            if !whitespace {
+                result.push(' ');
+                offsets.push(offset);
+            }
+            whitespace = true;
+        } else {
+            whitespace = false;
+            let lower = c.to_lowercase().collect::<String>();
+            let normalized = if accents {
+                lower
+                    .nfd()
+                    .filter(|point| !is_combining_mark(*point))
+                    .collect::<String>()
+            } else if c == '\u{130}' {
+                "i".into()
+            } else {
+                lower
+            };
+            result.push_str(&normalized);
+            offsets.extend(std::iter::repeat_n(offset, normalized.len()));
+        }
+    }
+    offsets.push(text.len());
+    (result, offsets)
+}
+
+fn markdown(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut block = String::new();
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    for event in Parser::new_ext(text, options) {
+        match event {
+            Event::Text(text)
+            | Event::Code(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text) => block.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => block.push(' '),
+            Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::TableCell
+                | TagEnd::CodeBlock,
+            ) if !block.trim().is_empty() => {
+                parts.push(std::mem::take(&mut block));
+            }
+            _ => {}
+        }
+    }
+    if !block.trim().is_empty() {
+        parts.push(block);
+    }
+    parts
+}
+
+fn skill_labels(text: &str, skills: &[Value]) -> String {
+    let mut rendered = String::new();
+    let mut offset = 0;
+    while let Some(dollar) = text[offset..].find('$') {
+        let start = offset + dollar;
+        rendered.push_str(&text[offset..start]);
+        let rest = &text[start + 1..];
+        let end = rest
+            .find(|point: char| !point.is_alphanumeric() && point != '-' && point != '_')
+            .unwrap_or(rest.len());
+        let slug = &rest[..end];
+        if let Some(label) = skills
+            .iter()
+            .find(|skill| skill["name"] == slug)
+            .and_then(|skill| {
+                skill["displayName"]
+                    .as_str()
+                    .or_else(|| skill["name"].as_str())
+            })
+        {
+            rendered.push_str(label);
+        } else {
+            rendered.push('$');
+            rendered.push_str(slug);
+        }
+        offset = start + 1 + end;
+    }
+    rendered.push_str(&text[offset..]);
+    rendered
+}
+
+struct Document {
+    entry: Value,
+    run: Value,
+    segments: Vec<String>,
+}
+
+fn fold_points(text: &str, backwards: bool) -> Vec<char> {
+    let mut points: Vec<_> = text
+        .chars()
+        .filter(|point| point.is_alphanumeric())
+        .map(|point| point.to_lowercase().next().unwrap_or(point))
+        .collect();
+    if backwards {
+        points.reverse();
+    }
+    points
+}
+
+fn shared_context(text: &str, nearby: &str, backwards: bool) -> usize {
+    fold_points(text, backwards)
+        .into_iter()
+        .zip(fold_points(nearby, backwards))
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+fn scan_document(
+    document: &Document,
+    query: &str,
+    near: Option<&Value>,
+    fallback: usize,
+) -> (usize, usize) {
+    let mut total = 0;
+    let mut best = (0, fallback);
+    for segment in &document.segments {
+        let (text, offsets) = fold(segment, false);
+        for (start, matched) in text.match_indices(query) {
+            if let Some(near) = near {
+                let left = offsets[start];
+                let end = start + matched.len();
+                let right = offsets[end];
+                let score = shared_context(
+                    &segment[..left],
+                    near["before"].as_str().unwrap_or_default(),
+                    true,
+                ) + shared_context(
+                    &segment[right..],
+                    near["after"].as_str().unwrap_or_default(),
+                    false,
+                );
+                if score > best.0 {
+                    best = (score, total);
+                }
+            }
+            total += 1;
+        }
+    }
+    (total, best.1.min(total))
+}
+
+fn documents(state: &AppState, request: &Value) -> Result<(i64, Vec<Document>, String), String> {
+    let thread = required(request, "threadId")?;
+    let query = required(request, "query")?.trim();
+    if query.encode_utf16().count() > 200 {
+        return Err("Search query is too long".into());
+    }
+    let projection = state
+        .db
+        .thread_projection(thread)
+        .ok_or("Thread not found")?;
+    let sequence = state.db.max_sequence();
+    let rows = list(&projection, "visibleTurnItems");
+    let embedded_runs: HashSet<_> = rows
+        .iter()
+        .filter(|row| {
+            row["item"]["type"] == "dynamic_tool"
+                && row["item"]["status"] == "completed"
+                && (row["item"].get("mcpApp").is_some() || row["item"].get("htmlRender").is_some())
+        })
+        .filter_map(|row| row["item"]["runId"].as_str())
+        .collect();
+    let folded_answers: HashSet<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let item = &row["item"];
+            let id = (item["type"] == "user_input_request")
+                .then(|| item["questionAnswer"]["requestId"].as_str())
+                .flatten()?;
+            Some((format!("async-answer:{id}"), item["runId"].as_str()))
+        })
+        .collect();
+    let docs = rows
+        .iter()
+        .filter_map(|row| {
+            let item = &row["item"];
+            let (text, skills) = match item["type"].as_str()? {
+                "user_message" => {
+                    let id = item["messageId"].as_str()?;
+                    if folded_answers.contains(&(id.to_owned(), item["runId"].as_str())) {
+                        return None;
+                    }
+                    (item["text"].as_str()?, list(request, "skills"))
+                }
+                "assistant_message" => {
+                    let text = item["text"].as_str()?;
+                    if text.trim().is_empty() && item["streaming"] != true {
+                        if item["runId"]
+                            .as_str()
+                            .is_some_and(|run| embedded_runs.contains(run))
+                        {
+                            return None;
+                        }
+                        ("(empty response)", list(request, "skills"))
+                    } else {
+                        (text, list(request, "skills"))
+                    }
+                }
+                "proposed_plan" => (item["markdown"].as_str()?, &[] as &[Value]),
+                _ => return None,
+            };
+            let mut segments = markdown(text);
+            if item["type"] == "proposed_plan" && !text.trim_start().starts_with('#') {
+                segments.insert(0, "Proposed plan".into());
+            }
+            if !skills.is_empty() {
+                for part in &mut segments {
+                    *part = skill_labels(part, skills);
+                }
+            }
+            Some(Document {
+                entry: item
+                    .get("messageId")
+                    .unwrap_or(&row["sourceItemId"])
+                    .clone(),
+                run: item["runId"].clone(),
+                segments,
+            })
+        })
+        .collect();
+    Ok((sequence, docs, fold(query, false).0))
+}
+
+fn final_result(request: &Value, seq: i64, docs: &[Document], query: &str) -> Value {
+    let mut entries = Vec::new();
+    let mut total = 0usize;
+    let mut start = 0usize;
+    for doc in docs {
+        let near = (doc.entry == request["start"]["entryId"])
+            .then(|| request["start"].get("near"))
+            .flatten();
+        let fallback = request["start"]["occurrence"].as_u64().unwrap_or(0) as usize;
+        let (count, occurrence) = scan_document(doc, query, near, fallback);
+        if doc.entry == request["start"]["entryId"] {
+            start = total + occurrence;
+        }
+        if count == 0 {
+            continue;
+        }
+        entries.push(json!({"entryId":doc.entry,"runId":doc.run,"startIndex":total,"count":count}));
+        total += count;
+    }
+    let active = if let Some(index) = request["index"].as_u64() {
+        (index as usize).min(total.saturating_sub(1))
+    } else {
+        (start as i128 + request["offset"].as_i64().unwrap_or(0) as i128)
+            .rem_euclid(total.max(1) as i128) as usize
+    };
+    let active_row = entries
+        .iter()
+        .rposition(|row| row["startIndex"].as_u64().unwrap() as usize <= active);
+    let found = active_row.map(|index| {
+        let row = &entries[index];
+        json!({"entryId":row["entryId"],"runId":row["runId"],"occurrence":active - row["startIndex"].as_u64().unwrap() as usize})
+    });
+    let nearby = if entries.len() <= 17 {
+        entries.iter().collect::<Vec<_>>()
+    } else {
+        (0..17)
+            .map(|pos| {
+                &entries[(active_row.unwrap_or(0) + entries.len() + pos - 8) % entries.len()]
+            })
+            .collect()
+    };
+    json!({"complete":true,"snapshotSequence":seq,"totalMatches":total,"activeIndex":active,"match":found,"navigation":nearby})
+}
+
+pub(crate) fn search_thread(state: &AppState, input: &Value) -> Result<Value, String> {
+    let (sequence, docs, query) = documents(state, input)?;
+    Ok(final_result(input, sequence, &docs, &query))
+}
+
+pub(crate) fn stream(
+    state: &AppState,
+    input: &Value,
+    mut emit: impl FnMut(Value) -> bool,
+) -> Result<(), String> {
+    let (seq, docs, query) = documents(state, input)?;
+    if input["index"].is_null() && input["offset"].as_i64().unwrap_or_default() == 0 {
+        let anchor = docs
+            .iter()
+            .position(|doc| doc.entry == input["start"]["entryId"])
+            .unwrap_or(0);
+        for offset in 0..docs.len() {
+            let doc = &docs[(anchor + offset) % docs.len()];
+            let start =
+                (offset == 0 && doc.entry == input["start"]["entryId"]).then(|| &input["start"]);
+            let (total, occurrence) = scan_document(
+                doc,
+                &query,
+                start.and_then(|start| start.get("near")),
+                start
+                    .and_then(|start| start["occurrence"].as_u64())
+                    .unwrap_or_default() as usize,
+            );
+            if total > occurrence {
+                if !emit(
+                    json!({"complete":false,"snapshotSequence":seq,"totalMatches":1,"activeIndex":0,
+                    "match":{"entryId":doc.entry,"runId":doc.run,"occurrence":occurrence}}),
+                ) {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+    }
+    emit(final_result(input, seq, &docs, &query));
+    Ok(())
+}
+
+fn quality(text: &str, words: &[&str], exact: bool) -> Option<(f64, usize)> {
+    let (text, offsets) = fold(text, true);
+    let phrase = words.join(" ");
+    let mut score = 0.0;
+    let mut first = usize::MAX;
+    let mut end = 0;
+    for word in words {
+        let mut best = None::<(f64, usize)>;
+        for (index, _) in text.match_indices(word) {
+            let before = text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let after = text[index + word.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+            let weight = if before {
+                0.3
+            } else if after {
+                0.8
+            } else {
+                1.0
+            };
+            if best.is_none_or(|(weight_before, _)| weight > weight_before) {
+                best = Some((weight, index));
+            }
+            if weight == 1.0 {
+                break;
+            }
+        }
+        let (weight, index) = best?;
+        score += weight;
+        first = first.min(index);
+        end = end.max(index + word.len());
+    }
+    if first == usize::MAX {
+        return None;
+    }
+    score /= words.len() as f64;
+    if words.len() > 1 {
+        if let Some(start) = text.find(&phrase) {
+            score += 0.25;
+            first = start;
+        } else if exact {
+            return None;
+        } else if end.saturating_sub(first) <= phrase.len() + 40 {
+            score += 0.1;
+        }
+    } else if exact && score < 1.0 {
+        return None;
+    }
+    Some((score, offsets[first]))
+}
+
+fn safe_search_text(text: &str) -> String {
+    let mut rendered = markdown(text).join(" ");
+    for prefix in [
+        "https://hooks.slack.com/services/",
+        "https://discord.com/api/webhooks/",
+        "https://discordapp.com/api/webhooks/",
+    ] {
+        let mut from = 0;
+        while let Some(offset) = rendered[from..].find(prefix) {
+            let start = from + offset + prefix.len();
+            let end = rendered[start..]
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | '>' | ']'))
+                .map_or(rendered.len(), |i| start + i);
+            rendered.replace_range(start..end, "[redacted]");
+            from = start + "[redacted]".len();
+        }
+    }
+    rendered
+}
+
+fn snippet(text: &str, offset: usize) -> String {
+    let mut left = text[..offset]
+        .grapheme_indices(true)
+        .rev()
+        .nth(23)
+        .map_or(0, |(index, _)| index);
+    if left > 0 {
+        if let Some((index, _)) = text[left..offset]
+            .char_indices()
+            .find(|(_, point)| point.is_whitespace())
+        {
+            left += index + 1;
+        }
+    }
+    let collapsed = text[left..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut size = 0;
+    let short: String = collapsed
+        .graphemes(true)
+        .take_while(|part| {
+            size += part.encode_utf16().count();
+            size <= 238
+        })
+        .collect();
+    format!(
+        "{}{}{}",
+        if left > 0 { "\u{2026}" } else { "" },
+        short,
+        if short.len() < collapsed.len() {
+            "\u{2026}"
+        } else {
+            ""
+        }
+    )
+}
+
+fn search_rows(
+    db: &crate::db::Database,
+    projects: &Value,
+    terms: &[&str],
+) -> Result<Vec<Value>, String> {
+    use rusqlite::params;
+    let connection = db.conn.lock().unwrap();
+    let check = |error: rusqlite::Error| error.to_string();
+    let index: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')",
+        [],|row| row.get(0),
+    ).map_err(check)?;
+    let search = terms
+        .iter()
+        .filter(|word| word.chars().count() >= 3)
+        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let indexed = index && !search.is_empty();
+    let (source, condition) = if indexed {
+        ("orchestration_v2_message_search f JOIN orchestration_v2_projection_messages m ON m.rowid=f.rowid",
+            "f.text MATCH ?2")
+    } else {
+        ("orchestration_v2_projection_messages m",
+            "?2 IS NOT NULL AND m.rowid>(SELECT COALESCE(MAX(rowid),0)-20000 FROM orchestration_v2_projection_messages)")
+    };
+    let sql = format!(
+        "SELECT m.message_id,m.thread_id,t.project_id,m.role,m.created_at,json_extract(m.payload_json,'$.text')
+          FROM {source} JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id
+          JOIN projection_projects p ON p.project_id=t.project_id
+          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id
+          WHERE {condition} AND p.deleted_at IS NULL AND t.deleted_at IS NULL AND t.archived_at IS NULL
+           AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
+           AND json_extract(t.payload_json,'$.lineage.sideChat') IS NOT 1
+           AND json_extract(t.payload_json,'$.lineage.workflowStep') IS NOT 1
+           AND json_type(t.payload_json,'$.delegatedFrom') IS NOT 'object'
+           AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
+           AND (m.role != 'user' OR COALESCE(json_extract(m.payload_json,'$.createdBy'),'user') = 'user')
+           AND m.role IN ('user','assistant') AND m.streaming=0 AND r.status IS NOT 'rolled_back'
+           AND (?1='null' OR t.project_id IN (SELECT value FROM json_each(?1)))
+          ORDER BY m.rowid DESC LIMIT 10000"
+    );
+    let mut statement = connection.prepare(&sql).map_err(check)?;
+    let rows = statement.query_map(params![projects.to_string(),search],|row| Ok(json!({
+        "messageId":row.get::<_,String>(0)?,"threadId":row.get::<_,String>(1)?,"projectId":row.get::<_,String>(2)?,
+        "source":row.get::<_,String>(3)?,"messageCreatedAt":row.get::<_,Option<String>>(4)?,
+        "text":row.get::<_,Option<String>>(5)?,
+    }))).map_err(check)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(check)
+}
+
+pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, String> {
+    let raw = required(input, "query")?.trim();
+    if !(2..=200).contains(&raw.encode_utf16().count()) {
+        return Err("Invalid search query length".into());
+    }
+    let limit = input["limit"].as_u64().unwrap_or(50);
+    if !(1..=50).contains(&limit) {
+        return Err("Invalid search limit".into());
+    }
+    let exact = raw.starts_with('"') && raw.ends_with('"');
+    let query = fold(raw.trim_matches('"'), true).0;
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut matches = HashMap::<String, Value>::new();
+    if input["titlesOnly"] != true
+        && words
+            .iter()
+            .any(|word| word.chars().count() >= if word.is_ascii() { 3 } else { 2 })
+    {
+        for mut row in search_rows(&state.db, &input["projectIds"], &words)? {
+            let id = required(&row, "threadId")?.to_owned();
+            let raw = row
+                .as_object_mut()
+                .unwrap()
+                .remove("text")
+                .unwrap_or_default();
+            let text = safe_search_text(raw.as_str().unwrap_or_default());
+            let Some((score, offset)) = quality(&text, &words, exact) else {
+                continue;
+            };
+            let current = matches.get_mut(&id);
+            let mut hits = 1u64;
+            if let Some(current) = current {
+                let old_score = current["quality"].as_f64().unwrap_or_default();
+                if old_score > score {
+                    continue;
+                }
+                if old_score == score {
+                    hits = current["hits"].as_u64().unwrap_or_default() + 1;
+                    current["hits"] = json!(hits);
+                    let source_rank = |row: &Value| u8::from(row["source"] == "user");
+                    if source_rank(current) > source_rank(&row)
+                        || (source_rank(current) == source_rank(&row)
+                            && current["messageCreatedAt"].as_str()
+                                >= row["messageCreatedAt"].as_str())
+                    {
+                        continue;
+                    }
+                }
+            }
+            row["quality"] = json!(score);
+            row["hits"] = json!(hits);
+            row["snippet"] = json!(snippet(&text, offset));
+            matches.insert(id, row);
+        }
+    }
+    let mut rows: Vec<_> = matches.into_values().collect();
+    let shells = state.db.threads(false);
+    let by_id: HashMap<_, _> = shells
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(|id| (id, row)))
+        .collect();
+    let score = |row: &Value| {
+        let quality = row["quality"].as_f64().unwrap_or_default();
+        let hits = row["hits"].as_u64().unwrap_or_default();
+        let shell = row["threadId"].as_str().and_then(|id| by_id.get(id));
+        let picked = shell.is_some_and(|shell| {
+            list(&shell["opens"], "picks")
+                .iter()
+                .any(|pick| pick["query"] == query)
+        });
+        quality * 100.0 + (hits as f64).ln_1p() + if picked { 10.0 } else { 0.0 }
+    };
+    rows.sort_by(|a, b| {
+        score(b).total_cmp(&score(a)).then(
+            b["messageCreatedAt"]
+                .as_str()
+                .cmp(&a["messageCreatedAt"].as_str()),
+        )
+    });
+    rows.truncate(limit as usize);
+    let Some(before) = input["olderSettledBefore"].as_str() else {
+        return Ok(json!({"matches":rows}));
+    };
+    let projects: HashMap<_, _> = state
+        .db
+        .projects()
+        .into_iter()
+        .filter_map(|project| {
+            Some((
+                project["id"].as_str()?.to_owned(),
+                project["title"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let mut older = shells
+        .iter()
+        .filter(|thread| {
+            crate::orchestration::settled_before(thread, before, None)
+                && input["projectIds"]
+                    .as_array()
+                    .is_none_or(|ids| ids.contains(&thread["projectId"]))
+        })
+        .filter_map(|thread| {
+            let mut fields = [
+                thread["title"].as_str(),
+                thread["branch"].as_str(),
+                thread["id"].as_str(),
+                thread["projectId"]
+                    .as_str()
+                    .and_then(|id| projects.get(id).map(String::as_str)),
+                input["environmentLabel"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            for issue in list(thread, "issues") {
+                fields.extend(
+                    [issue["displayKey"].as_str(), issue["url"].as_str()]
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            for pull in list(thread, "pullRequests") {
+                fields.extend(
+                    [pull["url"].as_str(), pull["snapshot"]["title"].as_str()]
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            fields
+                .into_iter()
+                .filter_map(|text| quality(text, &words, exact).map(|(score, _)| score))
+                .max_by(f64::total_cmp)
+                .map(|score| (score, thread))
+        })
+        .collect::<Vec<_>>();
+    older.sort_by(|(a, left), (b, right)| {
+        b.total_cmp(a)
+            .then(right["settledAt"].as_str().cmp(&left["settledAt"].as_str()))
+    });
+    let mut older: Vec<_> = older
+        .into_iter()
+        .take(15)
+        .map(|(_, thread)| thread)
+        .collect();
+    for row in &rows {
+        if let Some(thread) = row["threadId"]
+            .as_str()
+            .and_then(|id| by_id.get(id))
+            .copied()
+        {
+            if crate::orchestration::settled_before(thread, before, None)
+                && !older.iter().any(|old| old["id"] == thread["id"])
+            {
+                older.push(thread);
+            }
+        }
+    }
+    Ok(json!({"matches":rows,"snapshotSequence":state.db.max_sequence(),"threads":older}))
+}
+
+pub(crate) fn subscribe(
+    state: &std::sync::Arc<AppState>,
+    tx: &tokio::sync::mpsc::UnboundedSender<crate::rpc::Out>,
+    streams: &mut HashMap<crate::rpc::ReqId, tokio::task::JoinHandle<()>>,
+    id: crate::rpc::ReqId,
+    input: Value,
+) {
+    use crate::rpc::{chunk, failure, success};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct StreamGuard(std::sync::Arc<AtomicBool>);
+    impl Drop for StreamGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let state = std::sync::Arc::clone(state);
+    let tx = tx.clone();
+    let request = id.clone();
+    let stopped = std::sync::Arc::new(AtomicBool::new(false));
+    let guard = StreamGuard(stopped.clone());
+    streams.insert(
+        id,
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = tokio::task::spawn_blocking(move || {
+                let result = stream(&state, &input, |value| {
+                    !stopped.load(Ordering::Relaxed)
+                        && tx.send(chunk(&request, vec![value])).is_ok()
+                });
+                if !stopped.load(Ordering::Relaxed) {
+                    let _ = tx.send(match result {
+                        Ok(()) => success(&request, Value::Null),
+                        Err(message) => failure(
+                            &request,
+                            crate::orchestration::query_error(
+                                "orchestration.searchThreadStream",
+                                &input,
+                                message,
+                            ),
+                        ),
+                    });
+                }
+            })
+            .await;
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn search_finds_rendered_labels_and_skips_markdown_urls() {
+        let parts =
+            markdown("Try **fresh** [coffee](https://private.example/path)\n\nParagraph two");
+        assert_eq!(parts, ["Try fresh coffee", "Paragraph two"]);
+        assert_eq!(
+            quality("Have caf\u{e9} today", &["cafe"], false),
+            Some((1.0, 5))
+        );
+        assert!(quality(&parts.join(" "), &["private"], false).is_none());
+    }
+    #[test]
+    fn search_index_tracks_persisted_messages_and_project_filters() {
+        let db = crate::db::Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.mutate_project(
+            &json!({"type":"project.create","commandId":"p","projectId":"project",
+            "workspaceRoot":".","title":"Project"}),
+            now,
+        )
+        .unwrap();
+        db.create_thread(
+            &json!({"id":"thread","projectId":"project","title":"Test thread",
+            "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+            "createdAt":now,"updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        db.add_user_message(
+            "thread",
+            "message",
+            &json!({"text":"Fresh caf\u{e9} today"}),
+            "dispatch",
+            "queued",
+            now,
+        )
+        .unwrap();
+        let rows = search_rows(&db, &json!(["project"]), &["fresh", "cafe"]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["messageId"], "message");
+        assert!(search_rows(&db, &json!(["other"]), &["fresh"])
+            .unwrap()
+            .is_empty());
+        assert!(search_rows(&db, &Value::Null, &["unrelated"])
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn find_starts_at_the_matching_context() {
+        let doc = Document {
+            entry: json!("message"),
+            run: Value::Null,
+            segments: vec!["first caf\u{e9}, second caf\u{e9} done".into()],
+        };
+        assert_eq!(
+            scan_document(
+                &doc,
+                "caf\u{e9}",
+                Some(&json!({"before":"second ","after":" done"})),
+                0
+            ),
+            (2, 1)
+        );
+    }
+}

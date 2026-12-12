@@ -1,4 +1,4 @@
-use crate::orchestration::{assert_codex_enabled, list, required};
+use crate::orchestration::{assert_provider_enabled, list, required};
 use crate::orchestration_commands::{lookup_receipt, receipt};
 use crate::state::AppState;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -10,7 +10,12 @@ fn error(error: rusqlite::Error) -> String {
     error.to_string()
 }
 
-fn write_task(tx: &Connection, task: &Value, command: &str, time: &str) -> Result<i64, String> {
+pub(crate) fn write_task(
+    tx: &Connection,
+    task: &Value,
+    command: &str,
+    time: &str,
+) -> Result<i64, String> {
     let thread = required(task, "threadId")?;
     tx.execute(
         "INSERT INTO orchestration_v2_projection_subagents
@@ -76,28 +81,35 @@ fn start(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             .collect();
         let selection = &cmd["modelSelection"];
         let instance = required(selection, "instanceId")?;
-        assert_codex_enabled(state, required(thread, "projectId")?, instance)?;
+        assert_provider_enabled(state, required(thread, "projectId")?, instance)?;
         let time = crate::threads::now();
-        let (branch, worktree) = if let Some(strategy) = cmd.get("workspaceStrategy") {
-            let root = state
+        let workspace = if let Some(strategy) = cmd.get("workspaceStrategy") {
+            let project = state
                 .db
-                .project_root(required(thread, "projectId")?)
+                .project(required(thread, "projectId")?)
                 .ok_or("Project not found")?;
-            crate::threads::resolve_workspace(state, &child_id, &root, strategy)?
+            crate::orchestration_workspace::prepare(state, &child_id, &project, strategy)?
         } else {
-            (thread["branch"].clone(), thread["worktreePath"].clone())
+            crate::orchestration_workspace::Workspace {
+                branch: thread["branch"].clone(),
+                path: thread["worktreePath"].clone(),
+                tracked: thread["rs3TrackedWorktrees"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            }
         };
         let child = json!({
             "id":child_id,"title":title,"projectId":thread["projectId"],"providerInstanceId":instance,
             "modelSelection":selection,"runtimeMode":required(cmd,"runtimeMode")?,"interactionMode":required(cmd,"interactionMode")?,
-            "branch":branch,"worktreePath":worktree,"activeProviderThreadId":null,"createdBy":"agent",
+            "branch":workspace.branch,"worktreePath":workspace.path,"rs3TrackedWorktrees":workspace.tracked,"activeProviderThreadId":null,"createdBy":"agent",
             "creationSource":"server","lineage":{"parentThreadId":parent_id,"relationshipToParent":"subagent","rootThreadId":thread["lineage"]["rootThreadId"].as_str().unwrap_or(parent_id)},
             "forkedFrom":{"type":"node","nodeId":task_id},"createdAt":time,"updatedAt":time,
             "archivedAt":null,"deletedAt":null,"settledAt":null,"settledOverride":null,"lastVisitedAt":null,
         });
         let task = json!({
             "id":task_id,"threadId":parent_id,"runId":run_id,"parentNodeId":node_id,"origin":"app_owned",
-            "createdBy":"agent","driver":"codex","providerInstanceId":instance,"providerThreadId":null,
+            "createdBy":"agent","driver":crate::orchestration::provider_driver(state,instance),"providerInstanceId":instance,"providerThreadId":null,
             "childThreadId":child_id,"nativeTaskRef":null,"prompt":required(cmd,"task")?,"title":title,
             "model":required(selection,"model")?,"modelSelection":selection,
             "completionWake":cmd["completionWake"].as_str().unwrap_or("settled_only"),
@@ -117,19 +129,26 @@ fn start(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             &child,
         )
         .map_err(error)?;
-        let seq = write_task(&tx, &task, command, &time)?;
+        write_task(&tx, &task, command, &time)?;
+        let message =
+            json!({"text":required(cmd,"task")?,"creationSource":"server","attachments":[]});
+        let (seq, _) = crate::db::Database::insert_user_turn(
+            &tx,
+            &child,
+            &child_id,
+            &format!("message:rs3:delegate:{digest}"),
+            &message,
+            command,
+            "queued",
+            &time,
+        )?;
         receipt(&tx, command, kind, parent_id, &time, seq)?;
         tx.commit().map_err(error)?;
         seq
     };
-    let dispatch = json!({
-        "threadId":child_id,"messageId":format!("message:rs3:delegate:{digest}"),
-        "commandId":format!("{command}:delegate-message"),"text":required(cmd,"task")?,
-        "creationSource":"server","attachments":[],"dispatchMode":{"type":"start_immediately"},
-    });
-    let child_seq = crate::orchestration_runs::dispatch_message(state, &dispatch)?;
-    publish(state, &child_id, child_seq);
-    publish(state, parent_id, seq.max(child_seq));
+    crate::orchestration_runs::activate_queued(state, &child_id)?;
+    publish(state, &child_id, seq);
+    publish(state, parent_id, seq);
     Ok(seq)
 }
 
@@ -155,7 +174,11 @@ fn update(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         .ok_or("Thread not found")?;
     let mut task = list(&projection, "subagents")
         .iter()
-        .find(|task| task["id"] == task_id && task["origin"] == "app_owned")
+        .find(|task| {
+            task["id"] == task_id
+                && (task["origin"] == "app_owned"
+                    || (kind == "subagent.stop" && task["origin"] == "provider_native"))
+        })
         .cloned()
         .ok_or("Delegated task was not found")?;
     let time = crate::threads::now();
@@ -168,16 +191,24 @@ fn update(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         {
             return Err("The delegated task is no longer running".into());
         }
-        let child = required(&task, "childThreadId")?;
-        crate::orchestration_runs::command(
-            state,
-            &json!({
-                "type":"thread.stop","threadId":child,"commandId":format!("{command}:child-stop"),
-            }),
-        )?;
+        if task["origin"] == "provider_native" {
+            let runtime =
+                tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?;
+            runtime
+                .block_on(crate::orchestration_runs::stop_native_task(
+                    state, thread, &task,
+                ))
+                .map_err(|reason| format!("Claude task could not be stopped ({reason})"))?;
+        } else {
+            let child = required(&task, "childThreadId")?;
+            crate::orchestration_runs::command(
+                state,
+                &json!({"type":"thread.stop","threadId":child,"commandId":format!("{command}:child-stop")}),
+            )?;
+            task["completionDelivery"] = json!({"state":"disposed","observedByRunId":null});
+        }
         task["status"] = json!("interrupted");
         task["completedAt"] = json!(time);
-        task["completionDelivery"] = json!({"state":"disposed","observedByRunId":null});
     } else if kind == "delegated_task.wake-policy" {
         let policy = required(cmd, "completionWake")?;
         if !matches!(policy, "always" | "settled_only") {

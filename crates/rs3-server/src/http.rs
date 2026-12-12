@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn router(state: Arc<AppState>) -> Router {
+    crate::orchestration_settlement::start(&state);
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
         .route("/api/auth/session", get(auth_session))

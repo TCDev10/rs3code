@@ -6,17 +6,20 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
 pub(crate) struct Turns {
     pub(crate) launch: Mutex<()>,
+    pub(crate) checkpoints: Mutex<()>,
     inner: Mutex<HashMap<String, ActiveTurn>>,
 }
 
 struct ActiveTurn {
     run: String,
+    driver: &'static str,
     stop: Option<oneshot::Sender<()>>,
+    controls: mpsc::Sender<crate::codex_session::Control>,
 }
 
 fn error(e: rusqlite::Error) -> String {
@@ -66,7 +69,13 @@ fn update_run(conn: &Connection, run: &Value, status: &str, time: &str) -> rusql
         payload["queuePosition"] = Value::Null;
     }
     match status {
-        "running" => payload["startedAt"] = json!(time),
+        "running" => {
+            payload["startedAt"] = json!(time);
+            payload["completedAt"] = Value::Null;
+            if let Some(record) = payload.as_object_mut() {
+                record.remove("failure");
+            }
+        }
         "interrupted" | "cancelled" | "failed" => payload["completedAt"] = json!(time),
         _ => {}
     }
@@ -112,9 +121,6 @@ fn edit(conn: &Connection, input: &Value, run: &Value, time: &str) -> Result<Val
     ).map_err(error)?;
     if let Some(model) = model {
         let provider = required(model, "instanceId")?;
-        if provider != "codex" {
-            return Err("Provider is not available in the Rust server".into());
-        }
         conn.execute(
             "UPDATE orchestration_v2_projection_runs SET provider_instance_id = ?2, payload_json = json_set(payload_json,
              '$.modelSelection', json(?3), '$.providerInstanceId', ?2) WHERE run_id = ?1",
@@ -138,6 +144,84 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
     let command = required(cmd, "commandId")?;
     let mut turns = state.turns.inner.lock().unwrap();
     let projection = run_projection(state, thread)?;
+
+    if let Some(seq) = lookup_receipt(&state.db.conn.lock().unwrap(), command, kind, thread)? {
+        return Ok(seq);
+    }
+    if !projection["thread"]["archivedAt"].is_null() {
+        return Err("Thread is archived".into());
+    }
+    let project = required(&projection["thread"], "projectId")?;
+    if let Some(provider) = cmd["modelSelection"]["instanceId"].as_str() {
+        crate::orchestration::assert_provider_enabled(state, project, provider)?;
+    }
+    if matches!(kind, "queue.resume" | "queued-run.start") {
+        let queued = queued_runs(&projection);
+        let next = if kind == "queued-run.start" {
+            let next = queued
+                .iter()
+                .find(|run| run["id"] == cmd["runId"])
+                .ok_or("Run is not queued")?;
+            let manual = list(&projection, "messages").iter().any(|message| {
+                message["id"] == next["userMessageId"]
+                    && message["role"] == "user"
+                    && message["notification"].is_null()
+                    && message["delegatedCompletion"].is_null()
+            });
+            if !manual {
+                return Err("Only a queued user message can be sent now".into());
+            }
+            Some(*next)
+        } else {
+            queued.first().copied()
+        };
+        if let Some(provider) = next.and_then(|run| run["providerInstanceId"].as_str()) {
+            crate::orchestration::assert_provider_enabled(state, project, provider)?;
+            let recovery = &projection["thread"]["limitRecovery"];
+            let previous = list(&projection, "runs")
+                .iter()
+                .rev()
+                .find(|run| !run["startedAt"].is_null());
+            if crate::orchestration_commands::epoch(&recovery["resetAt"])
+                .is_some_and(|reset| reset > crate::auth::now_ms())
+                && previous.is_some_and(|run| {
+                    run["id"] == recovery["runId"]
+                        && run["status"] == "failed"
+                        && run["providerInstanceId"] == provider
+                })
+            {
+                return Err("Continue the limited thread before resuming its queue".into());
+            }
+        }
+    }
+    let prepared = if matches!(kind, "prepared-run.release" | "prepared-run.retry") {
+        let run_id = required(cmd, "runId")?;
+        let expected = if kind == "prepared-run.release" {
+            "preparing"
+        } else {
+            "failed"
+        };
+        let record = list(&projection, "runs")
+            .iter()
+            .find(|run| run["id"] == run_id && run["status"] == expected)
+            .ok_or("Run preparation cannot be released in its current state")?;
+        if record["rs3WorkspaceStrategy"].is_object() {
+            let project = state
+                .db
+                .project(required(&projection["thread"], "projectId")?)
+                .ok_or("Project not found")?;
+            Some(crate::orchestration_workspace::prepare(
+                state,
+                thread,
+                &project,
+                &record["rs3WorkspaceStrategy"],
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut queued = queued_runs(&projection);
     let time = now();
     let finished = {
@@ -147,6 +231,14 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             .map_err(error)?;
         if let Some(sequence) = lookup_receipt(&tx, command, kind, thread)? {
             return Ok(sequence);
+        }
+        if let Some(workspace) = &prepared {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads SET
+                    payload_json=json_set(payload_json,'$.branch',json(?2),'$.worktreePath',json(?3),'$.rs3TrackedWorktrees',json(?4))
+                    WHERE thread_id=?1",
+                params![thread,workspace.branch.to_string(),workspace.path.to_string(),json!(workspace.tracked).to_string()],
+            ).map_err(error)?;
         }
         let mut event = None;
         let mut start = None;
@@ -171,11 +263,16 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                                 && matches!(run["status"].as_str(), Some("preparing" | "failed"))
                         })
                         .ok_or("Run is not being prepared")?;
+                    if kind != "prepared-run.retry" && preparing["status"] != "preparing" {
+                        return Err("The run is no longer preparing".into());
+                    }
                     let mut record = preparing.clone();
                     match kind {
                         "prepared-run.release" => {
                             if active_run(&projection).is_some() || turns.contains_key(thread) {
-                                update_run(&tx, preparing, "queued", &time).map_err(error)?;
+                                record["status"] = json!("queued");
+                                record["queuePosition"] = preparing["ordinal"].clone();
+                                update_run(&tx, &record, "queued", &time).map_err(error)?;
                             } else {
                                 start = Some(preparing);
                             }
@@ -186,6 +283,8 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                         }
                         "prepared-run.fail" => {
                             record["failure"] = cmd["failure"].clone();
+                            record["status"] = json!("failed");
+                            record["completedAt"] = json!(time);
                             update_run(&tx, &record, "failed", &time).map_err(error)?;
                         }
                         _ => {
@@ -294,6 +393,20 @@ fn answer_request(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             .unwrap_or("Runtime request is not resumable")
             .into());
     }
+    if request["responseCapability"]["type"] == "live" {
+        let active = turns
+            .get(thread)
+            .filter(|turn| turn.stop.is_some())
+            .ok_or("The live provider session for this request is unavailable")?;
+        return crate::orchestration_runtime::respond(
+            state,
+            thread,
+            cmd,
+            request,
+            &projection,
+            &active.controls,
+        );
+    }
     if request["kind"] != "user_input" || request["responseCapability"]["type"] != "message" {
         return Err("The live provider session for this request is unavailable".into());
     }
@@ -349,7 +462,13 @@ fn answer_request(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         if replies.is_empty() {
             return Err("Enter an answer before sending".into());
         }
-        if projection["thread"]["providerInstanceId"] != "codex"
+        if crate::orchestration::provider_driver(
+            state,
+            projection["thread"]["providerInstanceId"]
+                .as_str()
+                .unwrap_or_default(),
+        )
+        .is_none()
             || !projection["thread"]["archivedAt"].is_null()
         {
             return Err("The provider is unavailable for this thread".into());
@@ -457,7 +576,7 @@ fn answer_request(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
     Ok(seq)
 }
 
-fn detach(state: &AppState, cmd: &Value) -> Result<i64, String> {
+fn detach(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
     let thread = required(cmd, "threadId")?;
     let command = required(cmd, "commandId")?;
     let session = required(cmd, "providerSessionId")?;
@@ -478,6 +597,16 @@ fn detach(state: &AppState, cmd: &Value) -> Result<i64, String> {
         if count == 0 {
             return Err("Provider session does not belong to this thread".into());
         }
+        if let Some(run) = session.strip_prefix("session:rs3:") {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=NULL
+                 WHERE thread_id=?1 AND active_provider_thread_id=(
+                    SELECT 'rs3-native:'||json_extract(payload_json,'$.rs3NativeThreadId')
+                    FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?2)",
+                params![thread, run],
+            )
+            .map_err(error)?;
+        }
         let mut event = json!({"providerSessionId":session,"detachedAt":time});
         if let Some(reason) = cmd.get("reason") {
             event["reason"] = reason.clone();
@@ -495,22 +624,90 @@ fn detach(state: &AppState, cmd: &Value) -> Result<i64, String> {
         tx.commit().map_err(error)?;
         seq
     };
+    if let Some(run) = session.strip_prefix("session:rs3:") {
+        let local = state
+            .turns
+            .inner
+            .lock()
+            .unwrap()
+            .get(thread)
+            .is_some_and(|active| active.run == run);
+        if local {
+            let stop_command = json!({"type":"run.interrupt","runId":run,"threadId":thread,
+                "commandId":format!("{command}:detach-stop")});
+            stop(state, &stop_command, false)?;
+        }
+    }
+    publish(state, thread, seq);
+    Ok(seq)
+}
+
+fn send_steer(
+    state: &AppState,
+    turns: &HashMap<String, ActiveTurn>,
+    thread: &str,
+    target: &str,
+    cmd: &Value,
+    queued: Option<&Value>,
+) -> Result<i64, String> {
+    let name = required(cmd, "type")?;
+    let command = required(cmd, "commandId")?;
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(error)?;
+    if let Some(seq) = lookup_receipt(&tx, command, name, thread)? {
+        return Ok(seq);
+    }
+    let turn = turns
+        .get(thread)
+        .filter(|turn| turn.run == target && turn.stop.is_some())
+        .ok_or("The target provider turn is no longer active")?;
+    let permit = turn
+        .controls
+        .try_reserve()
+        .map_err(|_| "The provider cannot receive another steer now")?;
+    let (seq, message, item_id) =
+        crate::orchestration_runtime::record_steer(&tx, thread, target, cmd, queued, &time)?;
+    receipt(&tx, command, name, thread, &time, seq)?;
+    tx.commit().map_err(error)?;
+    drop(connection);
+    permit.send(crate::codex_session::Control::Steer {
+        message: crate::orchestration_attachments::resolve(state, thread, &message),
+        item_id,
+    });
     publish(state, thread, seq);
     Ok(seq)
 }
 
 fn promote(state: &AppState, cmd: &Value) -> Result<i64, String> {
-    let projection = run_projection(state, required(cmd, "threadId")?)?;
-    if !queued_runs(&projection)
+    let thread = required(cmd, "threadId")?;
+    let target = required(cmd, "targetRunId")?;
+    let command = required(cmd, "commandId")?;
+    let turns = state.turns.inner.lock().unwrap();
+    if let Some(sequence) = lookup_receipt(
+        &state.db.conn.lock().unwrap(),
+        command,
+        "queued-message.promote-to-steer",
+        thread,
+    )? {
+        return Ok(sequence);
+    }
+    let projection = run_projection(state, thread)?;
+    let queued = queued_runs(&projection)
+        .into_iter()
+        .find(|run| run["id"] == cmd["queuedRunId"])
+        .ok_or("The selected run is no longer queued")?;
+    let message = list(&projection, "messages")
         .iter()
-        .any(|run| run["id"] == cmd["queuedRunId"])
-    {
-        return Err("The selected run is no longer queued".into());
-    }
-    if !active_run(&projection).is_some_and(|run| run["id"] == cmd["targetRunId"]) {
-        return Err("The target run is no longer active".into());
-    }
-    Err("The Codex exec transport does not support live steering".into())
+        .find(|message| message["id"] == queued["userMessageId"])
+        .ok_or("The queued message is unavailable")?;
+    let mut promoted = cmd.clone();
+    promoted["messageId"] = message["id"].clone();
+    promoted["text"] = message["text"].clone();
+    promoted["attachments"] = message["attachments"].clone();
+    send_steer(state, &turns, thread, target, &promoted, Some(queued))
 }
 
 pub(crate) fn command(state: &Arc<AppState>, cmd: &Value) -> Result<Option<i64>, String> {
@@ -529,7 +726,19 @@ pub(crate) fn command(state: &Arc<AppState>, cmd: &Value) -> Result<Option<i64>,
         | "prepared-run.progress"
         | "prepared-run.fail"
         | "prepared-run.retry" => queued_command(state, cmd)?,
-        "thread.stop" | "run.interrupt" => stop(state, cmd, false)?.0,
+        "thread.stop" | "run.interrupt" => {
+            let seq = stop(state, cmd, false)?.0;
+            if (kind == "thread.stop" && cmd["stopDelegatedTasks"] != false)
+                || cmd["holdQueue"] == true
+            {
+                stop_children(
+                    state,
+                    required(cmd, "threadId")?,
+                    required(cmd, "commandId")?,
+                );
+            }
+            seq
+        }
         "checkpoint.rollback" => {
             let turns = state.turns.inner.lock().unwrap();
             if turns.contains_key(required(cmd, "threadId")?) {
@@ -545,6 +754,9 @@ pub(crate) fn command(state: &Arc<AppState>, cmd: &Value) -> Result<Option<i64>,
 }
 
 pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
+    let mut dispatch = cmd.clone();
+    dispatch["type"] = json!("message.dispatch");
+    let cmd = &dispatch;
     let thread = required(cmd, "threadId")?;
     let message = required(cmd, "messageId")?;
     let command = required(cmd, "commandId")?;
@@ -564,7 +776,7 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
     let selection = cmd
         .get("modelSelection")
         .unwrap_or(&projection["thread"]["modelSelection"]);
-    crate::orchestration::assert_codex_enabled(
+    crate::orchestration::assert_provider_enabled(
         state,
         required(&projection["thread"], "projectId")?,
         required(selection, "instanceId")?,
@@ -589,7 +801,8 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
             "queued"
         }
         "steer_active" => {
-            return Err("The Codex exec transport does not support live steering".into())
+            let target = required(&cmd["dispatchMode"], "targetRunId")?;
+            return send_steer(state, &turns, thread, target, cmd, None);
         }
         _ => return Err("Invalid dispatch mode".into()),
     };
@@ -597,15 +810,86 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
         .db
         .add_user_message(thread, message, cmd, command, status, &now())?;
     if status == "running" {
+        {
+            let conn = state.db.conn.lock().unwrap();
+            set_hold(&conn, thread, false).map_err(error)?;
+        }
         spawn(state, thread, &run, &mut turns)?;
     }
-    if mode == "restart_active" {
+    if status == "preparing" && cmd["dispatchMode"]["workspaceStrategy"].is_object() {
+        let state = Arc::clone(state);
+        let thread = thread.to_owned();
+        let command = command.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let release = json!({"commandId":format!("{command}:prepared"),"threadId":thread,"runId":run,"type":"prepared-run.release"});
+            if queued_command(&state, &release).is_err() {
+                let failed = json!({"commandId":format!("{command}:preparation-failed"),"threadId":thread,"runId":run,"type":"prepared-run.fail",
+                    "failure":{"class":"unknown","code":"workspace_preparation_failed","message":"The workspace could not be prepared","retryable":true}});
+                let _ = queued_command(&state, &failed);
+            }
+        });
+    } else if mode == "restart_active" {
+        let conn = state.db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.queuePosition',
+               CASE WHEN run_id=?2 THEN 1 ELSE MAX(1,COALESCE(json_extract(payload_json,'$.queuePosition'),ordinal))+1 END)
+             WHERE thread_id=?1 AND status='queued'",
+            params![thread,run],
+        ).map_err(error)?;
+        set_hold(&conn, thread, false).map_err(error)?;
+        drop(conn);
         if let Some(stop) = turns.get_mut(thread).and_then(|turn| turn.stop.take()) {
             let _ = stop.send(());
         }
     }
     publish(state, thread, seq);
     Ok(seq)
+}
+
+fn previous_conversation(projection: &Value, ordinal: u64) -> String {
+    let executed: std::collections::HashSet<_> = list(projection, "runs")
+        .iter()
+        .filter(|run| {
+            run["ordinal"]
+                .as_u64()
+                .is_some_and(|number| number < ordinal)
+                && matches!(run["status"].as_str(), Some("completed" | "interrupted"))
+                && !run["startedAt"].is_null()
+        })
+        .filter_map(|run| run["id"].as_str())
+        .collect();
+    let mut budget = 60_000usize;
+    let mut parts = Vec::new();
+    for message in list(projection, "messages").iter().rev() {
+        if !message["runId"]
+            .as_str()
+            .is_some_and(|id| executed.contains(id))
+            || !message["notification"].is_null()
+            || !message["delegatedCompletion"].is_null()
+        {
+            continue;
+        }
+        let role = match message["role"].as_str() {
+            Some("user") => "User: ",
+            Some("assistant") => "Assistant: ",
+            _ => continue,
+        };
+        let Some(text) = message["text"].as_str().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let available = budget.saturating_sub(role.len() + 2);
+        if available == 0 {
+            break;
+        }
+        let mut start = text.len().saturating_sub(available);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        budget = available - (text.len() - start);
+        parts.push(format!("{role}{}", &text[start..]));
+    }
+    parts.reverse();
+    parts.join("\n\n")
 }
 
 fn spawn(
@@ -623,21 +907,34 @@ fn spawn(
         .iter()
         .find(|message| message["id"] == record["userMessageId"])
         .ok_or("User message not found")?;
-    let (stop, cancel) = oneshot::channel();
-    turns.insert(
-        thread.to_owned(),
-        ActiveTurn {
-            run: run.to_owned(),
-            stop: Some(stop),
-        },
-    );
     let (context, transfers) = if record["freshContext"] == true {
         (String::new(), Vec::new())
     } else {
         crate::orchestration_lineage::pending_context(state, thread)
     };
-    let args =
-        crate::threads::CodexTurn::new(state, &projection["thread"], record, message, &context);
+    let mut args =
+        crate::threads::ProviderTurn::new(state, &projection["thread"], record, message, &context);
+    if args.native.is_none() && record["freshContext"] != true {
+        let history =
+            previous_conversation(&projection, record["ordinal"].as_u64().unwrap_or_default());
+        if !history.is_empty() {
+            args.text = format!(
+                "Prior conversation in this thread:\n\n{history}\n\n{}",
+                args.text
+            );
+        }
+    }
+    let (stop, cancel) = oneshot::channel();
+    let (control, controls) = mpsc::channel(32);
+    turns.insert(
+        thread.to_owned(),
+        ActiveTurn {
+            run: run.to_owned(),
+            driver: args.driver,
+            stop: Some(stop),
+            controls: control,
+        },
+    );
     let state = Arc::clone(state);
     let thread = thread.to_owned();
     let run = run.to_owned();
@@ -651,7 +948,13 @@ fn spawn(
             })
         };
         let _ = checkpoint(true).await;
-        let outcome = crate::threads::run_codex(&state, &thread, args, cancel).await;
+        let outcome = match args.driver {
+            "codex" => crate::codex_session::run(&state, &thread, args, cancel, controls).await,
+            "claudeAgent" => {
+                crate::claude_session::run(&state, &thread, args, cancel, controls).await
+            }
+            _ => Some(Err("The selected provider is unavailable".into())),
+        };
         let _ = checkpoint(false).await;
         let mut turns = state.turns.inner.lock().unwrap();
         if turns.get(&thread).is_some_and(|turn| turn.run == run) {
@@ -702,6 +1005,14 @@ fn spawn(
         );
     });
     Ok(())
+}
+
+pub(crate) fn activate_queued(state: &Arc<AppState>, thread: &str) -> Result<(), String> {
+    let mut turns = state.turns.inner.lock().unwrap();
+    if turns.contains_key(thread) {
+        return Ok(());
+    }
+    resume_next(state, thread, &mut turns, &now())
 }
 
 fn finish_cancelled(state: &AppState, thread: &str, run: &str, time: &str) -> Result<i64, String> {
@@ -827,6 +1138,100 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
         resume_next(state, thread, &mut turns, &time)?;
     }
     Ok((seq, signalled))
+}
+
+pub(crate) async fn stop_workflow(state: &AppState, input: &Value) -> Result<Value, Value> {
+    let failure = |reason| {
+        json!({"_tag":"OrchestrationV2StopWorkflowError","threadId":input["threadId"],
+        "subagentId":input["subagentId"],"reason":reason})
+    };
+    let thread = required(input, "threadId").map_err(|_| failure("unavailable"))?;
+    let projection = state
+        .db
+        .thread_projection(thread)
+        .ok_or_else(|| failure("unavailable"))?;
+    let task = list(&projection, "subagents")
+        .iter()
+        .find(|task| {
+            task["id"] == input["subagentId"]
+                && task["status"] == "running"
+                && task["workflow"].is_object()
+        })
+        .ok_or_else(|| failure("not-running"))?;
+    stop_native_task(state, thread, task)
+        .await
+        .map_err(failure)?;
+    Ok(Value::Null)
+}
+
+pub(crate) async fn stop_native_task(
+    state: &AppState,
+    thread: &str,
+    task: &Value,
+) -> Result<(), &'static str> {
+    if task["driver"] != "claudeAgent" || task["origin"] != "provider_native" {
+        return Err("unsupported");
+    }
+    let task_id = required(&task["nativeTaskRef"], "nativeId").map_err(|_| "unavailable")?;
+    let (confirmed, waiting) = oneshot::channel();
+    {
+        let turns = state.turns.inner.lock().unwrap();
+        let turn = turns
+            .get(thread)
+            .filter(|turn| {
+                task["runId"] == turn.run && turn.driver == "claudeAgent" && turn.stop.is_some()
+            })
+            .ok_or("unavailable")?;
+        turn.controls
+            .try_send(crate::codex_session::Control::StopTask {
+                task_id: task_id.to_owned(),
+                confirmed,
+            })
+            .map_err(|_| "unavailable")?;
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        == Some(true)
+    {
+        Ok(())
+    } else {
+        Err("stop-failed")
+    }
+}
+
+fn stop_children(state: &Arc<AppState>, root: &str, command: &str) {
+    let mut pending = vec![root.to_owned()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(parent) = pending.pop() {
+        if !visited.insert(parent.clone()) {
+            continue;
+        }
+        let Some(projection) = state.db.thread_projection(&parent) else {
+            continue;
+        };
+        for task in list(&projection, "subagents") {
+            if task["origin"] != "app_owned" {
+                continue;
+            }
+            let Some(child) = task["childThreadId"].as_str() else {
+                continue;
+            };
+            if visited.contains(child) {
+                continue;
+            }
+            if matches!(
+                task["status"].as_str(),
+                Some("pending" | "running" | "waiting")
+            ) {
+                let input = json!({"threadId":child,"type":"thread.stop","commandId":format!("{command}:descendant:{child}"),
+                    "stopDelegatedTasks":false});
+                let _ = stop(state, &input, false);
+            }
+            pending.push(child.to_owned());
+        }
+    }
 }
 
 pub(crate) fn force_stop(state: &Arc<AppState>, input: &Value) -> Result<Value, String> {

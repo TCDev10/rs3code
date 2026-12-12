@@ -3,6 +3,7 @@ use crate::state::AppState;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -22,12 +23,13 @@ fn reference(scope: &str, ordinal: u64) -> String {
     format!("refs/t3/orchestration-v2/checkpoints/{key}/ordinal/{ordinal}")
 }
 
-fn patch(
+fn patch_paths(
     cwd: &Path,
     from: &str,
     to: &str,
     ignore_whitespace: bool,
     cap: usize,
+    paths: &[String],
 ) -> Result<String, String> {
     let mut git = git(cwd);
     git.args([
@@ -41,7 +43,8 @@ fn patch(
         git.arg("--ignore-all-space");
     }
     let mut child = git
-        .args(["--end-of-options", from, to, "--", "."])
+        .args(["--end-of-options", from, to, "--"])
+        .args(paths)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -63,14 +66,369 @@ fn patch(
                 bytes.truncate(error.valid_up_to());
             }
         }
-        let mut result = String::from_utf8_lossy(&bytes).into_owned();
+        let mut result = collapse_binary(&String::from_utf8_lossy(&bytes));
         result.push_str(TRUNCATED);
         return Ok(result);
     }
     if !child.wait().map_err(|error| error.to_string())?.success() {
         return Err("Checkpoint references could not be compared".into());
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(collapse_binary(&String::from_utf8_lossy(&bytes)))
+}
+
+#[cfg(test)]
+fn patch(cwd: &Path, from: &str, to: &str, ignore: bool, cap: usize) -> Result<String, String> {
+    patch_paths(cwd, from, to, ignore, cap, &[".".into()])
+}
+
+fn collapse_binary(patch: &str) -> String {
+    let binary = |path: &str| {
+        Path::new(path.trim_matches('"').trim_end_matches('\t'))
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "pdf"
+                        | "png"
+                        | "jpeg"
+                        | "jpg"
+                        | "gif"
+                        | "bmp"
+                        | "webp"
+                        | "ico"
+                        | "tif"
+                        | "tiff"
+                        | "avif"
+                        | "mp4"
+                        | "webm"
+                        | "mov"
+                        | "mp3"
+                        | "wav"
+                        | "ogg"
+                        | "woff"
+                        | "woff2"
+                        | "ttf"
+                        | "otf"
+                        | "zip"
+                        | "tar"
+                        | "gz"
+                        | "7z"
+                        | "rar"
+                        | "sqlite"
+                        | "sqlite3"
+                        | "docx"
+                        | "xlsx"
+                        | "pptx"
+                        | "odt"
+                        | "ods"
+                        | "odp"
+                        | "epub"
+                )
+            })
+    };
+    let mut result = String::new();
+    let mut lines = patch.split_inclusive('\n').peekable();
+    let mut skipping = false;
+    let mut in_header = false;
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") {
+            skipping = false;
+            in_header = true;
+        }
+        if skipping {
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_header = false;
+        }
+        if in_header {
+            if let Some(old) = line.strip_prefix("--- ") {
+                if let Some(new) = lines.peek().and_then(|line| line.strip_prefix("+++ ")) {
+                    let old = old.trim_end_matches(['\n', '\r', '\t']);
+                    let new = new.trim_end_matches(['\n', '\r', '\t']);
+                    if binary(if new == "/dev/null" { old } else { new }) {
+                        result.push_str(&format!("Binary files {old} and {new} differ\n"));
+                        lines.next();
+                        skipping = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        result.push_str(line);
+    }
+    result
+}
+
+fn git_bytes(mut command: Command) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .take(PATCH_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > PATCH_LIMIT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Git output exceeded the checkpoint limit".into());
+    }
+    if !child.wait().map_err(|error| error.to_string())?.success() {
+        return Err("Git rejected the checkpoint operation".into());
+    }
+    Ok(bytes)
+}
+
+fn changed_paths(cwd: &Path, from: &str, to: &str) -> Result<BTreeSet<String>, String> {
+    let mut diff = git(cwd);
+    diff.args([
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--no-ext-diff",
+        "-z",
+        "--end-of-options",
+        from,
+        to,
+        "--",
+    ]);
+    let bytes = git_bytes(diff)?;
+    let names = std::str::from_utf8(&bytes).map_err(|_| "Git returned a non-UTF-8 filename")?;
+    Ok(names.split_terminator('\0').map(str::to_owned).collect())
+}
+
+fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<String>>, String> {
+    let parents = |ref_name: &str| {
+        let mut command = git(cwd);
+        command.args([
+            "show",
+            "-s",
+            "--format=%ct %P",
+            "--end-of-options",
+            ref_name,
+        ]);
+        let raw = git_text(command)?;
+        Ok::<_, String>(
+            raw.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let before = parents(from)?;
+    let after = parents(to)?;
+    let (Some(start), Some(end)) = (before.get(1), after.get(1)) else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(None);
+    }
+    let timestamp = before[0]
+        .parse::<u64>()
+        .map_err(|_| "Invalid checkpoint time")?;
+    let mut retained = changed_paths(cwd, start, from)?;
+    retained.extend(changed_paths(cwd, end, to)?);
+
+    let mut remote = git(cwd);
+    remote.args([
+        "log",
+        "-g",
+        "--remotes",
+        &format!("--max-age={timestamp}"),
+        "--format=%H %gs",
+    ]);
+    let remote = git_text(remote)?;
+    let proves_fetch = remote
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, operation)| operation.starts_with("fetch") || operation.starts_with("pull"));
+    let fetched_roots: HashSet<_> = proves_fetch.map(|(commit, _)| commit).collect();
+    let mut local = git(cwd);
+    local.args([
+        "log",
+        "-g",
+        "--branches",
+        "HEAD",
+        &format!("--max-age={timestamp}"),
+        "--format=%H %gs",
+    ]);
+    let local = git_text(local).unwrap_or_default();
+    let created: HashSet<_> = local
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, operation)| {
+            operation.starts_with("commit")
+                || operation.starts_with("merge")
+                || operation.starts_with("cherry-pick")
+        })
+        .map(|(commit, _)| commit)
+        .collect();
+    let mut ancestry = git(cwd);
+    ancestry.args([
+        "rev-list",
+        &format!("--max-age={timestamp}"),
+        &format!("{start}..{end}"),
+    ]);
+    let recent = git_text(ancestry)?;
+    let commits: Vec<_> = recent.lines().collect();
+    if commits.len() > 512 || fetched_roots.len() > 64 {
+        return Ok(None);
+    }
+    for commit in commits {
+        let imported = !created.contains(commit)
+            && fetched_roots.iter().any(|tip| {
+                let mut query = git(cwd);
+                query
+                    .args(["merge-base", "--is-ancestor", commit, tip])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                query.status().is_ok_and(|status| status.success())
+            });
+        if imported {
+            continue;
+        }
+        let mut list = git(cwd);
+        list.args([
+            "show",
+            "--format=",
+            "--name-only",
+            "--diff-merges=remerge",
+            "--no-renames",
+            "-z",
+            commit,
+            "--",
+        ]);
+        let bytes = git_bytes(list)?;
+        let names = std::str::from_utf8(&bytes).map_err(|_| "Git returned a non-UTF-8 filename")?;
+        retained.extend(
+            names
+                .split_terminator('\0')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    let mut removed = git(cwd);
+    removed.args([
+        "log",
+        "--format=",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        &format!("{end}..{start}"),
+        "--",
+    ]);
+    let bytes = git_bytes(removed)?;
+    let names = std::str::from_utf8(&bytes).map_err(|_| "Git returned a non-UTF-8 filename")?;
+    retained.extend(
+        names
+            .split_terminator('\0')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+    );
+    Ok(Some(retained))
+}
+
+fn nested_paths(cwd: &Path, scopes: &[Value]) -> Vec<String> {
+    let base = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let submodules = std::fs::read_to_string(cwd.join(".gitmodules")).unwrap_or_default();
+    let declared: HashSet<_> = submodules
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "path")
+        .map(|(_, value)| value.trim().trim_matches('"'))
+        .collect();
+    let mut nested = BTreeSet::new();
+    for scope in scopes {
+        let Some(child) = scope["cwd"].as_str().map(Path::new) else {
+            continue;
+        };
+        let child = child.canonicalize().unwrap_or_else(|_| child.to_owned());
+        let Ok(path) = child.strip_prefix(&base) else {
+            continue;
+        };
+        let path = path.to_string_lossy().replace('\\', "/");
+        if !path.is_empty() && !declared.contains(path.as_str()) {
+            nested.insert(path);
+        }
+    }
+    nested.into_iter().collect()
+}
+
+fn pathspecs(excluded: &[String]) -> Vec<String> {
+    std::iter::once(".".to_owned())
+        .chain(
+            excluded
+                .iter()
+                .map(|path| format!(":(exclude,literal){path}")),
+        )
+        .collect()
+}
+
+fn review_patch(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    ignore: bool,
+    cap: usize,
+    scopes: &[Value],
+) -> Result<String, String> {
+    let paths = pathspecs(&nested_paths(cwd, scopes));
+    let retained = authored_paths(cwd, from, to).ok().flatten();
+    let Some(retained) = retained else {
+        return patch_paths(cwd, from, to, ignore, cap, &paths);
+    };
+    if retained.is_empty() {
+        return Ok(String::new());
+    }
+    let excluded: Vec<_> = paths.into_iter().skip(1).collect();
+    let mut prefix = git(cwd);
+    prefix.args(["rev-parse", "--show-prefix"]);
+    let prefix = git_text(prefix)?;
+    let mut result = String::new();
+    let mut paths = Vec::new();
+    let mut length = 0;
+    for path in retained
+        .into_iter()
+        .filter(|path| path.starts_with(&prefix))
+        .map(|path| format!(":(top,literal){path}"))
+    {
+        length += path.encode_utf16().count() + 1;
+        paths.push(path);
+        if length >= 12_000 {
+            let mut batch = std::mem::take(&mut paths);
+            batch.extend(excluded.iter().cloned());
+            result.push_str(&patch_paths(
+                cwd,
+                from,
+                to,
+                ignore,
+                cap.saturating_sub(result.len()),
+                &batch,
+            )?);
+            if result.ends_with(TRUNCATED) {
+                return Ok(result);
+            }
+            length = 0;
+        }
+    }
+    if !paths.is_empty() {
+        paths.extend(excluded);
+        result.push_str(&patch_paths(
+            cwd,
+            from,
+            to,
+            ignore,
+            cap.saturating_sub(result.len()),
+            &paths,
+        )?);
+    }
+    Ok(result)
 }
 
 fn relative_path(base: &Path, target: &Path) -> String {
@@ -162,7 +520,14 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
                 .ok_or("Source turn checkpoint is unavailable")?;
             required(start, "ref")?.to_owned()
         };
-        let diff = patch(cwd, &start, required(end, "ref")?, ignore, remaining)?;
+        let diff = review_patch(
+            cwd,
+            &start,
+            required(end, "ref")?,
+            ignore,
+            remaining,
+            scopes,
+        )?;
         remaining = remaining.saturating_sub(diff.len());
         result["diff"] = json!(diff);
     }
@@ -199,12 +564,13 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
             continue;
         }
         let repo = Path::new(required(repository, "cwd")?);
-        if let Ok(diff) = patch(
+        if let Ok(diff) = review_patch(
             repo,
             required(first, "ref")?,
             required(last, "ref")?,
             ignore,
             remaining,
+            scopes,
         ) {
             if diff.is_empty() {
                 continue;
@@ -248,7 +614,11 @@ impl ScratchIndex {
     }
 }
 
-fn indexed_tree(cwd: &Path, working_dir: &Path) -> Result<(ScratchIndex, String), String> {
+fn indexed_tree_excluding(
+    cwd: &Path,
+    working_dir: &Path,
+    excluded: &[String],
+) -> Result<(ScratchIndex, String), String> {
     std::fs::create_dir_all(working_dir).map_err(|error| error.to_string())?;
     let index = ScratchIndex(working_dir.join(format!("index-{}", uuid::Uuid::new_v4())));
     let mut read = index.git(cwd);
@@ -259,12 +629,62 @@ fn indexed_tree(cwd: &Path, working_dir: &Path) -> Result<(ScratchIndex, String)
         git_text(empty)?;
     }
     let mut add = index.git(cwd);
-    add.args(["add", "-A", "--", "."]);
+    add.args(["add", "-A", "--"]).args(pathspecs(excluded));
     git_text(add)?;
     let mut write = index.git(cwd);
     write.arg("write-tree");
     let tree = git_text(write)?;
     Ok((index, tree))
+}
+
+#[cfg(test)]
+fn indexed_tree(cwd: &Path, working_dir: &Path) -> Result<(ScratchIndex, String), String> {
+    indexed_tree_excluding(cwd, working_dir, &[])
+}
+
+fn checkpoint_commit(cwd: &Path, tree: &str) -> Result<String, String> {
+    let mut commit = git(cwd);
+    commit
+        .env("GIT_AUTHOR_NAME", "T3 Code")
+        .env("GIT_AUTHOR_EMAIL", "checkpoint@localhost")
+        .env("GIT_COMMITTER_NAME", "T3 Code")
+        .env("GIT_COMMITTER_EMAIL", "checkpoint@localhost")
+        .args(["commit-tree", tree, "-m", "T3 Code checkpoint"]);
+    let mut head = git(cwd);
+    head.args(["rev-parse", "--verify", "HEAD"]);
+    if let Ok(head) = git_text(head) {
+        commit.args(["-p", &head]);
+    }
+    git_text(commit)
+}
+
+fn repository_scopes(state: &AppState, thread: &Value, root: &Value, time: &str) -> Vec<Value> {
+    let Some(project) = thread["projectId"]
+        .as_str()
+        .and_then(|id| state.db.project(id))
+    else {
+        return Vec::new();
+    };
+    let root_dir = Path::new(root["cwd"].as_str().unwrap_or_default())
+        .canonicalize()
+        .ok();
+    let mut used = HashSet::new();
+    list(&project,"trackedFolders").iter().filter_map(|folder| {
+        let repository = folder["path"].as_str()?;
+        let path = thread["rs3TrackedWorktrees"][repository].as_str().unwrap_or(repository);
+        let cwd = Path::new(path).canonicalize().ok()?;
+        if root_dir.as_ref() == Some(&cwd) || !used.insert(cwd.clone()) { return None; }
+        let mut top = git(&cwd);
+        top.args(["rev-parse","--show-toplevel"]);
+        if Path::new(&git_text(top).ok()?).canonicalize().ok()? != cwd { return None; }
+        let id = format!("{}:repository:{:x}",root["id"].as_str()?,Sha256::digest(repository.as_bytes()));
+        Some(json!({
+            "id":id,"threadId":thread["id"],"runId":root["runId"],"nodeId":root["nodeId"],
+            "parentScopeId":root["id"],"providerThreadId":null,"kind":"manual","ordinalWithinParent":0,
+            "advancesAppRunCount":false,"cwd":cwd,"repositoryPath":repository,
+            "label":folder["name"].as_str().unwrap_or(repository),"createdAt":time,
+        }))
+    }).collect()
 }
 
 pub(crate) fn capture(
@@ -285,72 +705,100 @@ pub(crate) fn capture(
     let ordinal = run["ordinal"]
         .as_u64()
         .ok_or("Run ordinal is unavailable")?;
+
     let node = required(run, "rootNodeId")?;
-    let scope = format!("checkpoint-scope:rs3:{thread}");
-    let cwd = crate::threads::thread_cwd(state, &projection["thread"]);
-    let cwd = Path::new(&cwd);
     let time = crate::threads::now();
-    if before
-        && list(&projection, "checkpoints")
+    let cwd = crate::threads::thread_cwd(state, &projection["thread"]);
+    let root = json!({
+        "id":format!("checkpoint-scope:rs3:{thread}"), "threadId":thread,"runId":run["id"],"nodeId":node,
+        "parentScopeId":null,"providerThreadId":null,"kind":"root_run","ordinalWithinParent":0,
+        "advancesAppRunCount":true,"cwd":cwd,"createdAt":time,
+    });
+    let _capture = state.turns.checkpoints.lock().unwrap();
+    let mut scopes = vec![root];
+    scopes.extend(repository_scopes(
+        state,
+        &projection["thread"],
+        &scopes[0],
+        &time,
+    ));
+    let checkpoints = list(&projection, "checkpoints");
+    let mut captures = Vec::new();
+    for scope in &scopes {
+        let scope_id = required(scope, "id")?;
+        let is_root = scope["kind"] == "root_run";
+        let point = if before {
+            ordinal.saturating_sub(1)
+        } else {
+            ordinal
+        };
+        if before
+            && checkpoints
+                .iter()
+                .any(|entry| entry["scopeId"] == scope_id && entry["ordinalWithinScope"] == point)
+        {
+            continue;
+        }
+        let ref_name = reference(scope_id, point);
+        let cwd = Path::new(required(scope, "cwd")?);
+        let status = if projection["thread"]["lineage"]["sideChat"] == true {
+            "missing"
+        } else if cwd.is_dir()
+            && git(cwd)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        {
+            let (_, tree) = indexed_tree_excluding(
+                cwd,
+                &state.t3_home.join("checkpoint-indexes"),
+                &nested_paths(cwd, &scopes),
+            )?;
+            let commit = checkpoint_commit(cwd, &tree)?;
+            let mut update = git(cwd);
+            update.args(["update-ref", &ref_name, &commit]);
+            git_text(update)?;
+            "ready"
+        } else {
+            "missing"
+        };
+        let prior = checkpoints
             .iter()
-            .any(|entry| entry["scopeId"] == scope && entry["ordinalWithinScope"] == 0)
-    {
-        return Ok(());
-    }
-    let point = if before { 0 } else { ordinal };
-    let id = format!("checkpoint:rs3:{thread}:{point}");
-    let git_ref = reference(&scope, point);
-    let status = if cwd.is_dir()
-        && git(cwd)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .is_ok_and(|output| output.status.success())
-    {
-        let (_, tree) = indexed_tree(cwd, &state.t3_home.join("checkpoint-indexes"))?;
-        let mut commit = git(cwd);
-        commit
-            .env("GIT_AUTHOR_NAME", "T3 Code")
-            .env("GIT_AUTHOR_EMAIL", "checkpoint@localhost")
-            .env("GIT_COMMITTER_NAME", "T3 Code")
-            .env("GIT_COMMITTER_EMAIL", "checkpoint@localhost")
-            .args(["commit-tree", &tree, "-m", "T3 Code checkpoint"]);
-        let commit = git_text(commit)?;
-        let mut update = git(cwd);
-        update.args(["update-ref", &git_ref, &commit]);
-        git_text(update)?;
-        "ready"
-    } else {
-        "missing"
-    };
-    let prior = list(&projection, "checkpoints")
-        .iter()
-        .filter(|entry| {
-            entry["scopeId"] == scope
-                && entry["ordinalWithinScope"]
-                    .as_u64()
-                    .is_some_and(|ordinal| ordinal < point)
-        })
-        .max_by_key(|entry| entry["ordinalWithinScope"].as_u64());
-    let mut files = Vec::new();
-    if status == "ready" {
-        if let Some(old) = prior.filter(|entry| entry["status"] == "ready") {
-            let mut numstat = git(cwd);
-            numstat.args([
-                "diff",
-                "--numstat",
-                "-z",
-                "--no-renames",
-                "--end-of-options",
-                required(old, "ref")?,
-                &git_ref,
-                "--",
-                ".",
-            ]);
-            if let Ok(output) = numstat.output() {
-                if output.status.success() {
-                    for row in String::from_utf8_lossy(&output.stdout).split_terminator('\0') {
+            .filter(|entry| {
+                entry["scopeId"] == scope_id
+                    && entry["ordinalWithinScope"]
+                        .as_u64()
+                        .is_some_and(|ordinal| ordinal < point)
+            })
+            .max_by_key(|entry| entry["ordinalWithinScope"].as_u64());
+        let mut files = Vec::new();
+        if status == "ready" {
+            if let Some(old) = prior.filter(|entry| entry["status"] == "ready") {
+                let previous = required(old, "ref")?;
+                let retained = authored_paths(cwd, previous, &ref_name).ok().flatten();
+                let mut numstat = git(cwd);
+                numstat
+                    .args([
+                        "diff",
+                        "--numstat",
+                        "-z",
+                        "--no-renames",
+                        "--end-of-options",
+                        previous,
+                        &ref_name,
+                        "--",
+                    ])
+                    .args(pathspecs(&nested_paths(cwd, &scopes)));
+                if let Ok(bytes) = git_bytes(numstat) {
+                    for row in String::from_utf8_lossy(&bytes).split_terminator('\0') {
                         let fields: Vec<_> = row.splitn(3, '\t').collect();
                         if let [additions, deletions, path] = fields.as_slice() {
+                            if retained
+                                .as_ref()
+                                .is_some_and(|paths| !paths.contains(*path))
+                            {
+                                continue;
+                            }
                             files.push(json!({"path":path,"kind":"modified",
                                 "additions":additions.parse::<u64>().unwrap_or(0),
                                 "deletions":deletions.parse::<u64>().unwrap_or(0)}));
@@ -359,63 +807,168 @@ pub(crate) fn capture(
                 }
             }
         }
+        let id = format!("checkpoint:rs3:{scope_id}:{point}");
+        let record = json!({
+            "id":id,"scopeId":scope_id,"threadId":thread,"runId":(!before).then_some(&run["id"]),
+            "nodeId":node,"parentCheckpointId":prior.and_then(|entry| entry["id"].as_str()),
+            "ordinalWithinScope":point,"appRunOrdinal":(!before && is_root).then_some(ordinal),
+            "ref":ref_name,"status":status,"files":files,"capturedAt":time,
+        });
+        captures.push((scope, record));
     }
-    let scope_record = json!({
-        "id":scope, "threadId":thread, "runId":run["id"], "nodeId":node,
-        "parentScopeId":null, "providerThreadId":null, "kind":"root_run",
-        "ordinalWithinParent":0, "advancesAppRunCount":true, "cwd":cwd, "createdAt":time,
-    });
-    let parent = prior.and_then(|entry| entry["id"].as_str());
-    let record = json!({
-        "id":id, "scopeId":scope, "threadId":thread,
-        "runId":(!before).then_some(&run["id"]), "nodeId":node,
-        "parentCheckpointId":parent, "ordinalWithinScope":point,
-        "appRunOrdinal":(!before).then_some(ordinal), "ref":git_ref,
-        "status":status, "files":files, "capturedAt":time,
-    });
+    if captures.is_empty() {
+        return Ok(());
+    }
     let mut conn = state.db.conn.lock().unwrap();
     let tx = conn.transaction().map_err(|error| error.to_string())?;
-    tx.execute(
-        "INSERT OR IGNORE INTO orchestration_v2_projection_checkpoint_scopes
-          (scope_id,thread_id,run_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
-         VALUES (?1,?2,?3,?4,'root_run',0,1,?5,?6)",
-        params![scope,thread,run["id"].as_str(),node,time,scope_record.to_string()],
-    ).map_err(|error| error.to_string())?;
-    tx.execute(
-        "INSERT INTO orchestration_v2_projection_checkpoints
-          (checkpoint_id,thread_id,scope_id,run_id,node_id,parent_checkpoint_id,ordinal_within_scope,app_run_ordinal,status,captured_at,payload_json)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
-         ON CONFLICT(checkpoint_id) DO UPDATE SET status=excluded.status, captured_at=excluded.captured_at, payload_json=excluded.payload_json",
-        params![id,thread,scope,(!before).then(|| run["id"].as_str()).flatten(),node,parent,point,
-            (!before).then_some(ordinal),status,time,record.to_string()],
-    ).map_err(|error| error.to_string())?;
-    if before {
+    for (scope, record) in captures {
+        let scope_id = scope["id"].as_str();
+        let scope_created = tx.execute(
+            "INSERT OR IGNORE INTO orchestration_v2_projection_checkpoint_scopes
+              (scope_id,thread_id,run_id,node_id,parent_scope_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json)
+             VALUES (?1,?2,?3,?4,?5,?6,0,?7,?8,?9)",
+            params![scope_id,thread,run["id"].as_str(),node,scope["parentScopeId"].as_str(),scope["kind"].as_str(),
+                scope["advancesAppRunCount"].as_bool(),time,scope.to_string()],
+        ).map_err(|error| error.to_string())?;
+        if scope_created == 1 {
+            crate::db::Database::append_thread_event(
+                &tx,
+                thread,
+                "checkpoint-scope.created",
+                "",
+                &time,
+                scope,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO orchestration_v2_projection_checkpoints
+              (checkpoint_id,thread_id,scope_id,run_id,node_id,parent_checkpoint_id,ordinal_within_scope,app_run_ordinal,status,captured_at,payload_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(checkpoint_id) DO UPDATE SET status=excluded.status,captured_at=excluded.captured_at,payload_json=excluded.payload_json",
+            params![record["id"].as_str(),thread,scope_id,record["runId"].as_str(),node,record["parentCheckpointId"].as_str(),
+                record["ordinalWithinScope"].as_u64(),record["appRunOrdinal"].as_u64(),record["status"].as_str(),time,record.to_string()],
+        ).map_err(|error| error.to_string())?;
         crate::db::Database::append_thread_event(
             &tx,
             thread,
-            "checkpoint-scope.created",
+            "checkpoint.captured",
             "",
             &time,
-            &scope_record,
+            &record,
         )
-        .map_err(|error| error.to_string())?;
-    }
-    crate::db::Database::append_thread_event(
-        &tx,
-        thread,
-        "checkpoint.captured",
-        "",
-        &time,
-        &record,
-    )
-    .map_err(|error| error.to_string())?;
-    if !before {
-        tx.execute(
-            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.checkpointId',?2) WHERE run_id=?1",
-            params![run["id"].as_str(),id],
-        ).map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
+        if !before && scope["kind"] == "root_run" {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.checkpointId',?2) WHERE run_id=?1",
+                params![run["id"].as_str(),record["id"].as_str()],
+            ).map_err(|error| error.to_string())?;
+        }
     }
     tx.commit().map_err(|error| error.to_string())
+}
+
+struct Restore {
+    cwd: std::path::PathBuf,
+    working_dir: std::path::PathBuf,
+    expected: String,
+    target: String,
+    excluded: Vec<String>,
+}
+
+impl Restore {
+    fn apply(&self, expected: &str, source: &str) -> Result<(), String> {
+        let (index, current) =
+            indexed_tree_excluding(&self.cwd, &self.working_dir, &self.excluded)?;
+        if current != expected {
+            return Err("Workspace changed since the latest checkpoint".into());
+        }
+        let mut restore = index.git(&self.cwd);
+        restore
+            .args(["restore", "--worktree", &format!("--source={source}"), "--"])
+            .args(pathspecs(&self.excluded));
+        git_text(restore)?;
+        Ok(())
+    }
+
+    fn forward(&self) -> Result<(), String> {
+        self.apply(&self.expected, &self.target)
+    }
+
+    fn reverse(&self) -> Result<(), String> {
+        self.apply(&self.target, &self.expected)
+    }
+}
+
+fn checkpoint_tree(cwd: &Path, checkpoint: &Value) -> Result<String, String> {
+    let reference = required(checkpoint, "ref")?;
+    if !reference.starts_with("refs/t3/") {
+        return Err("Invalid checkpoint reference".into());
+    }
+    let mut git = git(cwd);
+    git.args(["rev-parse", "--verify", "--end-of-options"])
+        .arg(format!("{reference}^{{tree}}"));
+    git_text(git)
+}
+
+fn restoration_plan(
+    state: &AppState,
+    projection: &Value,
+    root: &Value,
+    point: &Value,
+    ordinal: u64,
+) -> Result<Vec<Restore>, String> {
+    let scopes = list(projection, "checkpointScopes");
+    let checkpoints = list(projection, "checkpoints");
+    let working_dir = state.t3_home.join("checkpoint-indexes");
+    let mut plan = Vec::new();
+    for scope in scopes {
+        let root_scope = scope["id"] == root["id"];
+        if !root_scope && !scope["repositoryPath"].is_string() {
+            continue;
+        }
+        let entries = || {
+            checkpoints
+                .iter()
+                .filter(|entry| entry["scopeId"] == scope["id"] && entry["status"] == "ready")
+        };
+        let target = if root_scope {
+            (point["status"] == "ready").then_some(point)
+        } else {
+            entries()
+                .filter(|entry| {
+                    entry["ordinalWithinScope"]
+                        .as_u64()
+                        .is_some_and(|count| count >= ordinal)
+                })
+                .min_by_key(|entry| entry["ordinalWithinScope"].as_u64())
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        let latest = entries()
+            .max_by_key(|entry| entry["ordinalWithinScope"].as_u64())
+            .ok_or("Latest checkpoint is unavailable")?;
+        if target["id"] == latest["id"] {
+            continue;
+        }
+        let cwd = Path::new(required(scope, "cwd")?);
+        let expected = checkpoint_tree(cwd, latest)?;
+        let target = checkpoint_tree(cwd, target)?;
+        let excluded = nested_paths(cwd, scopes);
+        let (_, current) = indexed_tree_excluding(cwd, &working_dir, &excluded)?;
+        if current != expected {
+            return Err("Workspace changed since the latest checkpoint".into());
+        }
+        plan.push(Restore {
+            cwd: cwd.to_owned(),
+            working_dir: working_dir.clone(),
+            expected,
+            target,
+            excluded,
+        });
+    }
+    Ok(plan)
 }
 
 pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
@@ -458,7 +1011,45 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
         return Err("Checkpoint is outside the root turn scope".into());
     }
     let ordinal = checkpoint["appRunOrdinal"].as_u64().unwrap_or(0);
+
+    let native = state.db.native_thread_id(thread).filter(|native| {
+        crate::orchestration::provider_driver(
+            state,
+            projection["thread"]["providerInstanceId"]
+                .as_str()
+                .unwrap_or_default(),
+        ) == Some("codex")
+            && runs
+                .iter()
+                .any(|run| run["rs3NativeThreadId"] == native.as_str())
+    });
+    let known_removed: Vec<_> = runs
+        .iter()
+        .filter(|run| {
+            run["ordinal"].as_u64().is_some_and(|count| count > ordinal)
+                && native
+                    .as_deref()
+                    .is_some_and(|id| run["rs3NativeThreadId"] == id)
+        })
+        .filter_map(|run| run["rs3NativeTurnId"].as_str().map(str::to_owned))
+        .collect();
+    let kept = runs
+        .iter()
+        .rev()
+        .filter(|run| {
+            run["ordinal"]
+                .as_u64()
+                .is_some_and(|count| count <= ordinal)
+                && native
+                    .as_deref()
+                    .is_some_and(|id| run["rs3NativeThreadId"] == id)
+        })
+        .find_map(|run| run["rs3NativeTurnId"].as_str());
     let time = crate::threads::now();
+    let native_cwd = native
+        .as_ref()
+        .map(|_| crate::threads::thread_cwd(state, &projection["thread"]));
+    let _workspace = state.turns.checkpoints.lock().unwrap();
     let mut conn = state.db.conn.lock().unwrap();
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -466,50 +1057,16 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
     if let Some(seq) = lookup_receipt(&tx, command, "checkpoint.rollback", thread)? {
         return Ok(seq);
     }
-    if cmd["restoreFiles"] != false && checkpoint["status"] == "ready" {
-        let checkpoints = list(&projection, "checkpoints");
-        if list(&projection, "checkpointScopes")
-            .iter()
-            .any(|entry| entry["repositoryPath"].is_string())
-        {
-            return Err(
-                "Restoring multiple tracked repositories requires their checkpoint service".into(),
-            );
+
+    let mut restored: Vec<&Restore> = Vec::new();
+    let plan = if cmd["restoreFiles"] != false {
+        if !matches!(checkpoint["status"].as_str(), Some("ready" | "missing")) {
+            return Err("Checkpoint files are unavailable".into());
         }
-        let latest = checkpoints
-            .iter()
-            .filter(|entry| entry["scopeId"] == scope_id && entry["status"] == "ready")
-            .max_by_key(|entry| entry["ordinalWithinScope"].as_u64())
-            .ok_or("Latest checkpoint is unavailable")?;
-        let cwd = Path::new(required(scope, "cwd")?);
-        let (index, current) = indexed_tree(cwd, &state.t3_home.join("checkpoint-indexes"))?;
-        let latest_ref = required(latest, "ref")?;
-        let mut compare = git(cwd);
-        compare
-            .args(["rev-parse", "--verify", "--end-of-options"])
-            .arg(format!("{latest_ref}^{{tree}}"));
-        let latest_tree = git_text(compare)?;
-        if latest_tree != current {
-            return Err("Workspace changed since the latest checkpoint".into());
-        }
-        let target = required(checkpoint, "ref")?;
-        if !target.starts_with("refs/t3/") {
-            return Err("Invalid checkpoint reference".into());
-        }
-        let mut restore = index.git(cwd);
-        restore.args([
-            "restore",
-            "--worktree",
-            &format!("--source={target}"),
-            "--",
-            ".",
-        ]);
-        git_text(restore)?;
-    } else if cmd["restoreFiles"] != false
-        && !matches!(checkpoint["status"].as_str(), Some("missing"))
-    {
-        return Err("Checkpoint files are unavailable".into());
-    }
+        restoration_plan(state, &projection, scope, checkpoint, ordinal)?
+    } else {
+        Vec::new()
+    };
 
     tx.execute(
         "UPDATE orchestration_v2_projection_runs SET status='rolled_back',
@@ -517,10 +1074,17 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
         params![thread,ordinal],
     ).map_err(|error| error.to_string())?;
     tx.execute(
-        "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=NULL, updated_at=?2,
+        "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?3,updated_at=?2,
            payload_json=json_set(payload_json,'$.activeProviderThreadId',NULL,'$.updatedAt',?2) WHERE thread_id=?1",
-        params![thread,time],
+        params![thread,time,native.as_ref().map(|id|format!("rs3-native:{id}"))],
     ).map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE orchestration_v2_projection_checkpoints SET status='stale',
+          payload_json=json_set(payload_json,'$.status','stale')
+          WHERE thread_id=?1 AND ordinal_within_scope>?2",
+        params![thread, ordinal],
+    )
+    .map_err(|error| error.to_string())?;
     for run in runs
         .iter()
         .filter(|run| run["ordinal"].as_u64().is_some_and(|count| count > ordinal))
@@ -550,7 +1114,43 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
     )
     .map_err(|error| error.to_string())?;
     receipt(&tx, command, "checkpoint.rollback", thread, &time, seq)?;
-    tx.commit().map_err(|error| error.to_string())?;
+
+    for repo in &plan {
+        if let Err(error) = repo.forward() {
+            for completed in restored.into_iter().rev() {
+                let _ = completed.reverse();
+            }
+            return Err(error);
+        }
+        restored.push(repo);
+    }
+
+    if let Some(native) = &native {
+        if !known_removed.is_empty() {
+            let result = tokio::runtime::Handle::try_current()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime.block_on(crate::codex_session::rewind(
+                        native_cwd.as_deref().unwrap_or_default(),
+                        native,
+                        kept,
+                        &known_removed,
+                    ))
+                });
+            if let Err(error) = result {
+                for completed in restored.into_iter().rev() {
+                    let _ = completed.reverse();
+                }
+                return Err(error);
+            }
+        }
+    }
+    if let Err(error) = tx.commit() {
+        for completed in restored.into_iter().rev() {
+            let _ = completed.reverse();
+        }
+        return Err(error.to_string());
+    }
     Ok(seq)
 }
 #[cfg(test)]
@@ -567,6 +1167,12 @@ mod tests {
         let mut init = git(&cwd);
         init.args(["init", "-q"]);
         git_text(init).unwrap();
+        git_text({
+            let mut command = git(&cwd);
+            command.args(["config", "core.autocrlf", "false"]);
+            command
+        })
+        .unwrap();
         std::fs::write(cwd.join("example.txt"), "before\n").unwrap();
         let (_, before) = indexed_tree(&cwd, &cwd.join(".git").join("rs3-indexes")).unwrap();
         std::fs::write(cwd.join("example.txt"), "after\n").unwrap();
@@ -580,6 +1186,24 @@ mod tests {
         let mut status = git(&cwd);
         status.args(["status", "--short"]);
         assert_eq!(git_text(status).unwrap(), "?? example.txt");
+        let restore = Restore {
+            cwd: cwd.clone(),
+            working_dir: cwd.join(".git").join("rs3-indexes"),
+            expected: after,
+            target: before,
+            excluded: vec![],
+        };
+        restore.forward().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("example.txt")).unwrap(),
+            "before\n"
+        );
+        assert!(restore.forward().is_err());
+        restore.reverse().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("example.txt")).unwrap(),
+            "after\n"
+        );
         std::fs::remove_dir_all(cwd).unwrap();
     }
 }

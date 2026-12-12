@@ -1,4 +1,4 @@
-use crate::orchestration::{list, required};
+use crate::orchestration::required;
 use crate::rpc::{chunk, failure, success, Out, ReqId};
 use crate::state::AppState;
 use rusqlite::{params, OptionalExtension};
@@ -11,6 +11,15 @@ use tokio::sync::mpsc;
 
 const SCRIPT_LIMIT: usize = 256 * 1024;
 const COMMAND_TAIL: usize = 48_000;
+pub(crate) const MAX_COMMAND_SOURCE: usize = 4 * COMMAND_TAIL;
+
+pub(crate) fn keep_command_tail(output: &mut String) {
+    let mut start = output.len().saturating_sub(MAX_COMMAND_SOURCE);
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    output.drain(..start);
+}
 
 pub(crate) fn script(input: &Value) -> Result<Value, Value> {
     let path = input["scriptPath"].as_str().unwrap_or_default();
@@ -77,29 +86,6 @@ fn read_script(root: &Path, path: &Path) -> Result<Value, &'static str> {
     )
 }
 
-pub(crate) fn workflow_stop_error(state: &AppState, input: &Value) -> Value {
-    let reason = match input["threadId"]
-        .as_str()
-        .and_then(|id| state.db.thread_projection(id))
-    {
-        None => "unavailable",
-        Some(projection) => match list(&projection, "subagents").iter().find(|task| {
-            task["id"] == input["subagentId"]
-                && task["status"] == "running"
-                && task["workflow"].is_object()
-        }) {
-            None => "not-running",
-            Some(task)
-                if task["origin"] != "provider_native" || task["driver"] != "claudeAgent" =>
-            {
-                "unsupported"
-            }
-            Some(_) => "unavailable",
-        },
-    };
-    json!({"_tag":"OrchestrationV2StopWorkflowError","threadId":input["threadId"],"subagentId":input["subagentId"],"reason":reason})
-}
-
 pub(crate) fn output_frame(item: &Value, previous: Option<&Value>) -> Value {
     let output = item["output"].as_str().unwrap_or_default();
     let running = matches!(
@@ -116,6 +102,7 @@ pub(crate) fn output_frame(item: &Value, previous: Option<&Value>) -> Value {
             .and_then(|previous| previous["output"].as_str())
             .filter(|text| !text.is_empty())
             .and_then(|text| tail.strip_prefix(text))
+            .filter(|text| text.len() <= 16 * 1024)
         {
             return json!({"kind":"append", "text":append, "truncated":false, "running":true});
         }
@@ -180,7 +167,9 @@ pub(crate) fn record_command(
             "input":item["command"].as_str().unwrap_or_default(),
         });
         if let Some(text) = item["aggregated_output"].as_str() {
-            row["output"] = json!(text);
+            let mut output = text.to_owned();
+            keep_command_tail(&mut output);
+            row["output"] = json!(output);
         }
         if let Some(code) = item["exit_code"].as_i64() {
             row["exitCode"] = json!(code);
@@ -256,6 +245,15 @@ pub(crate) fn subscribe_command_output(
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => {
                         let _ = tx.send(failure(&request, disconnected));
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                for _ in 0..256 {
+                    if !matches!(
+                        updates.try_recv(),
+                        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                    ) {
                         break;
                     }
                 }

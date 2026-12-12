@@ -3,10 +3,7 @@
 use crate::auth::{iso, now_ms};
 use crate::state::AppState;
 use serde_json::{json, Value};
-use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::oneshot;
 
 pub fn now() -> String {
     iso(now_ms())
@@ -48,112 +45,6 @@ pub(crate) fn thread_cwd(state: &AppState, thread: &Value) -> String {
         .unwrap_or_else(|| state.t3_home.join("scratch").to_string_lossy().into_owned())
 }
 
-pub(crate) fn resolve_workspace(
-    state: &AppState,
-    id: &str,
-    root: &str,
-    strategy: &Value,
-) -> Result<(Value, Value), String> {
-    use crate::orchestration::required;
-    use crate::orchestration_checkpoints::git;
-    use sha2::{Digest, Sha256};
-    use std::path::Path;
-
-    let root = Path::new(root);
-    let branch = strategy["branch"].as_str();
-    let current_branch = |cwd: &Path| {
-        git(cwd)
-            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    match required(strategy, "type")? {
-        "root" => Ok((
-            branch
-                .map(str::to_owned)
-                .or_else(|| current_branch(root))
-                .into(),
-            Value::Null,
-        )),
-        "existing_worktree" => {
-            let path = Path::new(required(strategy, "worktreePath")?);
-            if !path.is_absolute() || !path.is_dir() {
-                return Err("Worktree path is unavailable".into());
-            }
-            Ok((
-                branch
-                    .map(str::to_owned)
-                    .or_else(|| current_branch(path))
-                    .into(),
-                json!(path),
-            ))
-        }
-        "worktree" => {
-            let base = required(strategy, "baseRef")?;
-            if base.starts_with('-') || base.starts_with(':') {
-                return Err("Invalid base ref".into());
-            }
-            if strategy["repositories"]
-                .as_array()
-                .is_some_and(|paths| !paths.is_empty())
-            {
-                return Err("Tracked repository worktrees require the task-folder service".into());
-            }
-            let start = if strategy["startFromOrigin"] == true {
-                let name = base.strip_prefix("refs/heads/").unwrap_or(base);
-                let fetch = git(root)
-                    .args(["fetch", "--no-tags", "--", "origin", name])
-                    .output()
-                    .map_err(|error| error.to_string())?;
-                if !fetch.status.success() {
-                    return Err("Could not fetch the worktree base from origin".into());
-                }
-                "FETCH_HEAD"
-            } else {
-                base
-            };
-            let resolved = git(root)
-                .args(["rev-parse", "--verify", "--end-of-options"])
-                .arg(format!("{start}^{{commit}}"))
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !resolved.status.success() {
-                return Err("Worktree base does not resolve to a commit".into());
-            }
-            let commit = String::from_utf8_lossy(&resolved.stdout);
-            let digest = format!("{:x}", Sha256::digest(id.as_bytes()));
-            let dest = state.t3_home.join("worktrees").join(&digest[..24]);
-            std::fs::create_dir_all(dest.parent().unwrap()).map_err(|error| error.to_string())?;
-            let generated = format!("t3/{}", &digest[..16]);
-            let branch = branch.unwrap_or(&generated);
-            if !git(root)
-                .args(["check-ref-format", "--branch", branch])
-                .output()
-                .map_err(|error| error.to_string())?
-                .status
-                .success()
-                || branch.starts_with('-')
-                || branch.starts_with('@')
-            {
-                return Err("Invalid worktree branch".into());
-            }
-            let created = git(root)
-                .args(["worktree", "add", "-b", branch, "--"])
-                .arg(&dest)
-                .arg(commit.trim())
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !created.status.success() {
-                return Err("Could not create the worktree".into());
-            }
-            Ok((json!(branch), json!(dest)))
-        }
-        _ => Err("Invalid workspace strategy".into()),
-    }
-}
-
 /// Handles orchestration.launchThread. Returns the RPC result.
 pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, String> {
     use crate::orchestration::required;
@@ -164,12 +55,12 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
     let now = now();
     let command = required(input, "commandId")?;
     let project = required(input, "projectId")?;
-    let root = state.db.project_root(project).ok_or("Project not found")?;
+    let project_record = state.db.project(project).ok_or("Project not found")?;
     let model = input
         .get("modelSelection")
         .ok_or("modelSelection is required")?;
     let provider = required(model, "instanceId")?;
-    crate::orchestration::assert_codex_enabled(state, project, provider)?;
+    crate::orchestration::assert_provider_enabled(state, project, provider)?;
     required(model, "model")?;
     let title = required(input, "title")?;
     let runtime = required(input, "runtimeMode")?;
@@ -187,6 +78,16 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         }
         None => format!("thread:rs3:{:x}", Sha256::digest(command.as_bytes())),
     };
+    let initial = input.get("initialMessage").map(|message| {
+        let mut dispatch = message.clone();
+        dispatch["threadId"] = json!(thread_id);
+        dispatch["commandId"] = json!(format!("{command}:initial-message"));
+        if dispatch["messageId"].is_null() {
+            dispatch["messageId"] = json!(format!("{thread_id}:{command}:initial-message"));
+        }
+        dispatch["dispatchMode"] = json!({"type":"queue_after_active"});
+        dispatch
+    });
     let kind = if input["reuseExistingThread"] == true {
         "thread.metadata.update"
     } else {
@@ -222,15 +123,19 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         if state.db.thread_payload(&thread_id).is_some() {
             return Err("Thread ID is already in use".into());
         }
-        let (branch, worktree) =
-            resolve_workspace(state, &thread_id, &root, &input["workspaceStrategy"])?;
+        let workspace = crate::orchestration_workspace::prepare(
+            state,
+            &thread_id,
+            &project_record,
+            &input["workspaceStrategy"],
+        )?;
         let mut thread = json!({
             "createdBy": "user",
             "creationSource": input.get("creationSource").cloned().unwrap_or(json!("web")),
             "id": thread_id, "projectId": project, "title": title,
             "providerInstanceId": provider, "modelSelection": model,
             "runtimeMode":runtime, "interactionMode":interaction,
-            "branch": branch, "worktreePath": worktree, "activeProviderThreadId": null,
+            "branch":workspace.branch, "worktreePath":workspace.path, "rs3TrackedWorktrees":workspace.tracked, "activeProviderThreadId":null,
             "lineage": { "parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id },
             "forkedFrom": null,
             "createdAt": now, "updatedAt": now, "archivedAt": null, "settledOverride": null,
@@ -243,17 +148,19 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
                 }
             }
         }
-        state.db.create_thread(&thread, command, &now)?
-    };
-    if let Some(message) = input.get("initialMessage") {
-        let mut dispatch = message.clone();
-        dispatch["threadId"] = json!(thread_id);
-        dispatch["commandId"] = json!(format!("{command}:initial-message"));
-        if dispatch["messageId"].is_null() {
-            dispatch["messageId"] = json!(format!("{thread_id}:{command}:initial-message"));
+        if input["generateTitle"] == true && initial.is_some() {
+            thread["titleRegeneration"] = json!({"requestId":command,"startedAt":now});
         }
-        dispatch["dispatchMode"] = json!({"type":"queue_after_active"});
+        state
+            .db
+            .create_launched_thread(&thread, command, &now, initial.as_ref())?
+    };
+    if let Some(dispatch) = initial {
         sequence = crate::orchestration_runs::dispatch_message(state, &dispatch)?;
+        crate::orchestration_runs::activate_queued(state, &thread_id)?;
+        if input["generateTitle"] == true && prior.is_none() && !reused {
+            crate::orchestration_title::generate(state, &thread_id, command, Some(&dispatch));
+        }
     }
     publish_shell(state, &thread_id, sequence);
     let projection = state
@@ -294,11 +201,35 @@ pub fn dispatch_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, Str
     if kind == "thread.group.set" && state.settings.current()["threadGroupsEnabled"] != true {
         return Err("Thread groups is off on this machine".into());
     }
+    if matches!(kind, "thread.model-selection.set" | "provider.switch") {
+        let thread = state
+            .db
+            .thread_payload(&thread_id)
+            .ok_or("Thread not found")?;
+        crate::orchestration::assert_provider_enabled(
+            state,
+            crate::orchestration::required(&thread, "projectId")?,
+            crate::orchestration::required(&cmd["modelSelection"], "instanceId")?,
+        )?;
+    }
     let archived = state
         .db
         .thread_payload(&thread_id)
         .is_some_and(|thread| !thread["archivedAt"].is_null());
     let sequence = state.db.thread_command(cmd, &now)?;
+    if kind == "thread.metadata.update" {
+        if cmd["continuation"].is_object() {
+            crate::orchestration_runs::activate_queued(state, &thread_id)?;
+        }
+        if cmd["regenerateTitle"] == true {
+            crate::orchestration_title::generate(
+                state,
+                &thread_id,
+                crate::orchestration::required(cmd, "commandId")?,
+                None,
+            );
+        }
+    }
     if kind == "thread.delete" && state.db.thread_payload(&thread_id).is_none() {
         let _ = state.shell_changes.send(json!({
             "kind": "thread.removed", "sequence": sequence, "location": if archived { "archive" } else { "active" }, "threadId": thread_id,
@@ -321,17 +252,22 @@ fn create_from_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, Stri
     Ok(json!({"sequence":result["sequence"]}))
 }
 
-pub(crate) struct CodexTurn {
-    run: String,
-    cwd: String,
-    model: Option<String>,
-    effort: Option<String>,
-    runtime_mode: String,
-    native: Option<String>,
-    text: String,
+pub(crate) struct ProviderTurn {
+    pub(crate) driver: &'static str,
+    pub(crate) instance: String,
+    pub(crate) interaction_mode: String,
+    pub(crate) run: String,
+    pub(crate) cwd: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) disabled_skills: Vec<String>,
+    pub(crate) runtime_mode: String,
+    pub(crate) native: Option<String>,
+    pub(crate) text: String,
+    pub(crate) message: Value,
 }
 
-impl CodexTurn {
+impl ProviderTurn {
     pub(crate) fn new(
         state: &AppState,
         thread: &Value,
@@ -345,20 +281,52 @@ impl CodexTurn {
             .iter()
             .find(|option| matches!(option["id"].as_str(), Some("reasoningEffort" | "thinking")))
             .and_then(|option| option["value"].as_str());
+        let instance = run["providerInstanceId"].as_str().unwrap_or("codex");
+        let settings = state.settings.current();
+        let project = thread["projectId"].as_str().unwrap_or_default();
+        let mut disabled_skills: std::collections::BTreeSet<_> =
+            crate::orchestration::list(&settings, "disabledSkills")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        for (rules, enabled) in [
+            (
+                &settings["projectSettingsOverrides"][project]["disabledSkills"],
+                false,
+            ),
+            (&thread["toolOverrides"]["skills"], true),
+        ] {
+            for (name, rule) in rules.as_object().into_iter().flatten() {
+                if rule.as_bool() == Some(enabled) {
+                    disabled_skills.remove(name);
+                } else if rule.as_bool() == Some(!enabled) {
+                    disabled_skills.insert(name.to_owned());
+                }
+            }
+        }
         Self {
+            driver: crate::orchestration::provider_driver(state, instance).unwrap_or("unsupported"),
+            instance: instance.to_owned(),
+            interaction_mode: thread["interactionMode"]
+                .as_str()
+                .unwrap_or("default")
+                .to_owned(),
             run: run["id"].as_str().unwrap_or_default().to_owned(),
             cwd: thread_cwd(state, thread),
             model: selection["model"].as_str().map(str::to_owned),
             effort: effort.map(str::to_owned),
+            disabled_skills: disabled_skills.into_iter().collect(),
             runtime_mode: thread["runtimeMode"]
                 .as_str()
                 .unwrap_or("full-access")
                 .to_owned(),
-            native: if run["freshContext"] == true {
+            native: if run["freshContext"] == true || thread["providerInstanceId"] != instance {
                 None
             } else {
                 state.db.native_thread_id(id)
             },
+            message: crate::orchestration_attachments::resolve(state, id, message),
             text: {
                 let message = message["text"].as_str().unwrap_or_default();
                 if context.is_empty() {
@@ -371,171 +339,18 @@ impl CodexTurn {
     }
 }
 
-pub(crate) async fn run_codex(
-    state: &AppState,
-    thread_id: &str,
-    turn: CodexTurn,
-    mut cancelled: oneshot::Receiver<()>,
-) -> Option<Result<String, String>> {
-    match execute_codex(state, thread_id, turn, &mut cancelled).await {
-        Ok(outcome) => outcome.map(Ok),
-        Err(error) => Some(Err(error)),
-    }
-}
-
-async fn execute_codex(
-    state: &AppState,
-    thread_id: &str,
-    turn: CodexTurn,
-    cancelled: &mut oneshot::Receiver<()>,
-) -> Result<Option<String>, String> {
-    if !matches!(
-        cancelled.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ) {
-        return Ok(None);
-    }
-    std::fs::create_dir_all(&turn.cwd).map_err(|error| error.to_string())?;
-    let mut cmd = tokio::process::Command::new("codex");
-    cmd.arg("exec");
-    if let Some(native) = &turn.native {
-        if native.starts_with('-') {
-            return Err("Invalid provider session ID".into());
-        }
-        cmd.arg("resume").arg(native);
-    }
-    cmd.arg("--json").arg("--skip-git-repo-check");
-    if let Some(model) = &turn.model {
-        cmd.arg("-m").arg(model);
-    }
-    if let Some(effort) = turn
-        .effort
-        .filter(|effort| effort.chars().all(|c| c.is_ascii_alphanumeric()))
-    {
-        cmd.arg("-c")
-            .arg(format!("model_reasoning_effort=\"{effort}\""));
-    }
-    let sandbox = match turn.runtime_mode.as_str() {
-        "full-access" => "danger-full-access",
-        "read-only" => "read-only",
-        _ => "workspace-write",
-    };
-    if turn.native.is_some() {
-        cmd.arg("-c").arg(format!("sandbox_mode=\"{sandbox}\""));
-    } else {
-        cmd.arg("-s").arg(sandbox);
-    }
-    cmd.arg("-").current_dir(&turn.cwd).kill_on_drop(true);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Cannot start Codex: {e}"))?;
-    let mut process_tree = TurnProcessTree::attach(&child).map_err(|error| error.to_string())?;
-    let mut input = child.stdin.take().ok_or("Codex stdin is unavailable")?;
-    let stdout = child.stdout.take().ok_or("Codex stdout is unavailable")?;
-    let mut lines = BufReader::new(stdout).lines();
-    let send = async move {
-        input
-            .write_all(turn.text.as_bytes())
-            .await
-            .map_err(|_| "Could not send Codex input")?;
-        input
-            .shutdown()
-            .await
-            .map_err(|_| "Could not close Codex input")
-    };
-    let read = async {
-        let mut reply = String::new();
-        while let Some(line) = lines.next_line().await.map_err(|error| error.to_string())? {
-            let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            match event["type"].as_str() {
-                Some("thread.started") => {
-                    if let Some(id) = event["thread_id"].as_str() {
-                        state.db.set_native_thread_id(thread_id, id);
-                    }
-                }
-                Some("item.started" | "item.updated" | "item.completed")
-                    if event["item"]["type"] == "command_execution" =>
-                {
-                    let _ = crate::orchestration_work::record_command(
-                        state,
-                        thread_id,
-                        &turn.run,
-                        &event["item"],
-                        event["type"] == "item.completed",
-                    );
-                }
-                Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                    if let Some(text) = event["item"]["text"].as_str() {
-                        if !reply.is_empty() {
-                            reply.push_str("\n\n");
-                        }
-                        reply.push_str(text);
-                    }
-                }
-                Some("turn.failed" | "error") => return Err("Codex reported a turn failure".into()),
-                _ => {}
-            }
-        }
-        Ok::<_, String>(reply)
-    };
-
-    let collect = async { tokio::try_join!(async { send.await.map_err(str::to_owned) }, read) };
-    let reply = tokio::select! {
-        biased;
-        _ = &mut *cancelled => None,
-        result = collect => Some(result?.1),
-    };
-    let status = if reply.is_some() {
-        tokio::select! {
-            biased;
-            _ = &mut *cancelled => None,
-            result = child.wait() => Some(result.map_err(|error| error.to_string())?),
-        }
-    } else {
-        None
-    };
-    match status {
-        None => {
-            drop(process_tree);
-            let _ = child.kill().await;
-            Ok(None)
-        }
-        Some(status) => {
-            process_tree.exited();
-            if status.success() {
-                Ok(reply)
-            } else {
-                Err(format!("Codex exited with {status}"))
-            }
-        }
-    }
-}
-
 #[cfg(unix)]
-struct TurnProcessTree(libc::pid_t);
+pub(crate) struct TurnProcessTree(libc::pid_t);
 
 #[cfg(unix)]
 impl TurnProcessTree {
-    fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
+    pub(crate) fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
         child
             .id()
             .and_then(|id| libc::pid_t::try_from(id).ok())
             .filter(|id| *id > 0)
             .map(Self)
             .ok_or_else(|| std::io::Error::other("Codex process group is unavailable"))
-    }
-
-    fn exited(&mut self) {
-        self.0 = 0;
     }
 }
 
@@ -552,13 +367,13 @@ impl Drop for TurnProcessTree {
 }
 
 #[cfg(windows)]
-struct TurnProcessTree {
+pub(crate) struct TurnProcessTree {
     _job: std::os::windows::io::OwnedHandle,
 }
 
 #[cfg(windows)]
 impl TurnProcessTree {
-    fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
+    pub(crate) fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -590,13 +405,13 @@ impl TurnProcessTree {
             Ok(Self { _job: job })
         }
     }
-
-    fn exited(&mut self) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     #[tokio::test]
     async fn cancelling_the_process_tree_terminates_the_owned_process() {

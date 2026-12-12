@@ -470,14 +470,6 @@ impl Database {
         rows.flatten().collect()
     }
 
-    pub fn thread_messages(&self, thread: &str) -> Vec<Value> {
-        Self::payload_rows(
-            &self.conn.lock().unwrap(),
-            "SELECT payload_json FROM (SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'rolled_back')) ORDER BY created_at DESC, message_id DESC LIMIT 200) ORDER BY created_at, message_id",
-            thread,
-        )
-    }
-
     /// Full thread projection assembled from the stored payload rows.
     pub fn thread_projection(&self, thread_id: &str) -> Option<Value> {
         let thread = self.thread_payload(thread_id)?;
@@ -647,7 +639,14 @@ impl Database {
     }
 
     /// Creates a thread row (app-thread payload) and returns the event sequence.
+    #[cfg(test)]
     pub fn create_thread(&self, thread: &Value, command_id: &str, now: &str) -> Result<i64, String> {
+        self.create_launched_thread(thread,command_id,now,None)
+    }
+
+    pub(crate) fn create_launched_thread(
+        &self, thread: &Value, command_id: &str, now: &str, initial: Option<&Value>,
+    ) -> Result<i64,String> {
         let id = thread.get("id").and_then(Value::as_str).ok_or("thread id missing")?;
         let mut conn = self.conn.lock().unwrap();
         let conn = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -659,6 +658,13 @@ impl Database {
         let sequence = Self::append_thread_event(&conn, id, "thread.created", command_id, now, thread)
             .map_err(|error| error.to_string())?;
         crate::orchestration_commands::receipt(&conn, command_id, "thread.create", id, now, sequence)?;
+        let sequence = if let Some(initial) = initial {
+            let message = crate::orchestration::required(initial,"messageId")?;
+            let command = crate::orchestration::required(initial,"commandId")?;
+            let (sequence,_) = Self::insert_user_turn(&conn, thread, id, message, initial, command,"queued",now)?;
+            crate::orchestration_commands::receipt(&conn,command,"message.dispatch",id,now,sequence)?;
+            sequence
+        } else { sequence };
         conn.commit().map_err(|error| error.to_string())?;
         Ok(sequence)
     }
@@ -712,11 +718,14 @@ impl Database {
             .unwrap_or(1);
         let run_id = format!("run:thread:{thread_id}:ordinal:{ordinal}");
         let root_node = format!("node:run:run%3Athread%3A{thread_id}%3Aordinal%3A{ordinal}:root");
-        let message = json!({
+        let mut message = json!({
             "createdBy":"user", "creationSource":input["creationSource"].as_str().unwrap_or("web"), "id":message_id, "threadId": thread_id,
             "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": attachments,
             "streaming": false, "createdAt": now, "updatedAt": now,
         });
+        for field in ["context","notification","delegatedCompletion","scheduledTaskId","senderThreadId","outputSchema"] {
+            if let Some(value) = input.get(field) { message[field] = value.clone(); }
+        }
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'user', 0, ?5, ?5, ?6)",
             params![message_id, thread_id, run_id, root_node, now, message.to_string()],
@@ -737,10 +746,11 @@ impl Database {
             "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
             "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
             "userMessageId": message_id, "rootNodeId": root_node, "status": status, "queuePosition": (status == "queued").then_some(ordinal),
-            "requestedAt": now, "startedAt": started_at, "freshContext": input["freshContext"] == true, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
+            "requestedAt": now, "startedAt": started_at, "freshContext": input["freshContext"] == true, "rs3WorkspaceStrategy":input["dispatchMode"]["workspaceStrategy"], "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, 'codex', ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
+             VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6, ?7)",
             params![run_id, thread_id, ordinal, status, now, run.to_string(), provider_instance],
         ).map_err(|e| e.to_string())?;
         let node = json!({
@@ -874,11 +884,20 @@ impl Database {
         .map(|s| s.trim_start_matches("rs3-native:").to_string())
     }
 
-    pub fn set_native_thread_id(&self, thread_id: &str, native: &str) {
+    pub fn set_native_thread_id(&self, thread_id: &str, run: &str, native: &str) {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
-            "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id = ?2 WHERE thread_id = ?1",
-            params![thread_id, format!("rs3-native:{native}")],
+            "UPDATE orchestration_v2_projection_runs
+             SET payload_json=json_set(payload_json,'$.rs3NativeThreadId',?3)
+             WHERE thread_id=?1 AND run_id=?2 AND status IN ('starting','running','waiting')",
+            params![thread_id,run,native],
+        );
+        let _ = conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?3
+             WHERE thread_id=?1 AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.run_id=?2 AND r.thread_id=?1 AND r.status IN ('starting','running','waiting')
+                  AND r.provider_instance_id=orchestration_v2_projection_threads.provider_instance_id)",
+            params![thread_id,run,format!("rs3-native:{native}")],
         );
     }
 
