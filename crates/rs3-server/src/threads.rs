@@ -180,7 +180,7 @@ fn start_turn(
             Ok(reply) => (reply, "completed"),
             Err(err) => (format!("Codex failed: {err}"), "failed"),
         };
-        let now = now();
+        let now = crate::threads::now();
         let seq = state2
             .db
             .add_assistant_message(&thread_id2, &run_id, &reply, status, &now)
