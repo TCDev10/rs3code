@@ -320,7 +320,7 @@ async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Re
         }
         file = root.join("index.html");
     }
-    match tokio::fs::read(&file).await {
+    match std::fs::read(&file).await {
         Ok(bytes) => {
             let mut res = Response::new(Body::from(bytes));
             res.headers_mut().insert(

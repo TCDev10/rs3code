@@ -58,8 +58,7 @@ pub fn read_bootstrap(fd: i32) -> Result<Bootstrap, String> {
     if fd != 0 {
         return Err(format!("unsupported bootstrap fd {fd}; only fd 0 is supported"));
     }
-    let stdin = std::io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = BufReader::new(std::io::stdin());
     let mut line = String::new();
     loop {
         let mut chunk = String::new();
