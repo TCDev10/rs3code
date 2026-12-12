@@ -340,8 +340,7 @@ function EffortSlider(props: {
   const percent = last > 0 ? (index / last) * 100 : 0;
   return (
     <div className="flex flex-col gap-1.5 px-2 pt-1 pb-1.5" data-effort-slider>
-      <div className="flex items-center justify-between text-xs">
-        <span className="text-muted-foreground">{props.descriptor.label}</span>
+      <div className="flex items-center justify-end text-xs">
         <span className="font-medium">{choices[index]?.label}</span>
       </div>
       <div className="relative mx-1.5 h-5">
@@ -393,22 +392,6 @@ function EffortSlider(props: {
             pick(next);
           }}
         />
-      </div>
-      <div className="flex justify-between text-3xs text-muted-foreground">
-        {choices.map((option, i) => (
-          <button
-            key={option.id}
-            type="button"
-            tabIndex={-1}
-            className={cn(
-              "max-w-16 truncate hover:text-foreground",
-              i === index && "text-foreground",
-            )}
-            onClick={() => pick(i)}
-          >
-            {option.label}
-          </button>
-        ))}
       </div>
     </div>
   );
