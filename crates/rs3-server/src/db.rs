@@ -477,7 +477,27 @@ impl Database {
             .unwrap_or_else(|| json!(crate::auth::iso(crate::auth::now_ms())));
         Some(json!({
             "thread": thread,
-            "runs": rows("runs", "ORDER BY ordinal ASC"),
+            "runs": rows("runs", "ORDER BY ordinal ASC")
+                .into_iter()
+                .map(|mut run| {
+                    if let Some(obj) = run.as_object_mut() {
+                        if !obj.contains_key("modelSelection") {
+                            let ms = thread
+                                .get("modelSelection")
+                                .cloned()
+                                .unwrap_or_else(|| json!({ "instanceId": "codex", "model": "gpt-6-luna" }));
+                            obj.insert("modelSelection".into(), ms);
+                        }
+                        obj.entry("providerThreadId").or_insert(Value::Null);
+                        obj.entry("activeAttemptId").or_insert(Value::Null);
+                        obj.entry("checkpointId").or_insert(Value::Null);
+                        obj.entry("contextHandoffId").or_insert(Value::Null);
+                        obj.entry("startedAt").or_insert(Value::Null);
+                        obj.entry("completedAt").or_insert(Value::Null);
+                    }
+                    run
+                })
+                .collect::<Vec<Value>>(),
             "attempts": rows("run_attempts", "ORDER BY attempt_ordinal ASC"),
             "nodes": rows("nodes", ""),
             "subagents": rows("subagents", ""),
@@ -572,6 +592,16 @@ impl Database {
         command_id: &str,
         now: &str,
     ) -> Result<(i64, i64, String), String> {
+        let thread = self.thread_payload(thread_id).unwrap_or(Value::Null);
+        let model_selection = thread
+            .get("modelSelection")
+            .cloned()
+            .unwrap_or_else(|| json!({ "instanceId": "codex", "model": "gpt-6-luna" }));
+        let provider_instance = thread
+            .get("providerInstanceId")
+            .and_then(Value::as_str)
+            .unwrap_or("codex")
+            .to_string();
         let conn = self.conn.lock().unwrap();
         let ordinal: i64 = conn
             .query_row(
@@ -604,7 +634,8 @@ impl Database {
             params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
         let run = json!({
-            "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": "codex",
+            "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
+            "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
             "userMessageId": message_id, "rootNodeId": root_node, "status": "running", "queuePosition": null,
             "requestedAt": now, "startedAt": now, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
@@ -612,6 +643,19 @@ impl Database {
             "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, 'codex', 'running', ?4, ?5, 'codex')",
             params![run_id, thread_id, ordinal, now, run.to_string()],
         ).map_err(|e| e.to_string())?;
+        let node = json!({
+            "id": root_node, "threadId": thread_id, "runId": run_id, "parentNodeId": null, "rootNodeId": root_node,
+            "kind": "root_turn", "status": "running", "countsForRun": true, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": now, "completedAt": null,
+        });
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, started_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?1, 'root_turn', 'running', ?4, ?5)",
+            params![root_node, thread_id, run_id, now, node.to_string()],
+        );
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
+            params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
+        );
         let seq = Self::append_thread_event(&conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
         Ok((seq, ordinal, run_id))
     }
@@ -627,26 +671,46 @@ impl Database {
     ) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
         let message_id = format!("message:rs3:{}", uuid::Uuid::new_v4());
+        let root_node: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
         let message = json!({
             "createdBy": "agent", "creationSource": "provider", "id": message_id, "threadId": thread_id,
-            "runId": run_id, "nodeId": null, "role": "assistant", "text": text, "attachments": [],
+            "runId": run_id, "nodeId": root_node, "role": "assistant", "text": text, "attachments": [],
             "streaming": false, "createdAt": now, "updatedAt": now,
         });
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, NULL, 'assistant', 0, ?4, ?4, ?5)",
-            params![message_id, thread_id, run_id, now, message.to_string()],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'assistant', 0, ?5, ?5, ?6)",
+            params![message_id, thread_id, run_id, root_node, now, message.to_string()],
         ).map_err(|e| e.to_string())?;
         let item_ordinal = Self::next_turn_ordinal(&conn, thread_id);
         let item = json!({
-            "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": null,
+            "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
             "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
             "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
             "type": "assistant_message", "phase": "final_answer", "messageId": message_id, "text": text, "streaming": false,
         });
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?4, 'assistant_message', 'completed', ?5, ?6)",
-            params![format!("turn-item:message:{message_id}"), thread_id, run_id, item_ordinal, now, item.to_string()],
+            params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
+            params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
+        );
+        if let Some(node_id) = root_node.as_deref() {
+            let _ = conn.execute(
+                "UPDATE orchestration_v2_projection_nodes SET status = ?2, completed_at = ?3, payload_json = json_set(payload_json, '$.status', ?2, '$.completedAt', ?3) WHERE node_id = ?1",
+                params![node_id, status, now],
+            );
+        }
         if let Ok(payload) = conn.query_row(
             "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ?1",
             params![run_id],
@@ -683,7 +747,7 @@ impl Database {
     pub fn native_thread_id(&self, thread_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            "SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
             params![thread_id],
             |r| r.get::<_, Option<String>>(0),
         )
