@@ -40,7 +40,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
     });
 
     // Long-lived streams: request id -> subscription task.
-    let mut streams: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut streams: HashMap<ReqId, tokio::task::JoinHandle<()>> = HashMap::new();
 
     while let Some(Ok(msg)) = stream.next().await {
         let text = match msg {
@@ -81,7 +81,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    eprintln!("[rs3-server] rpc request {id}: {method} {}", payload.to_string().chars().take(300).collect::<String>());
+                    eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
                     handle_request(&state, &tx, &mut streams, id, &method, payload);
                 }
                 _ => {}
@@ -96,30 +96,39 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
     let _ = writer.await;
 }
 
-fn request_id(m: &Value) -> Option<String> {
+/// Request ids are echoed back exactly as received (numbers stay numbers).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ReqId(String);
+
+impl ReqId {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.0).unwrap_or(Value::Null)
+    }
+}
+
+fn request_id(m: &Value) -> Option<ReqId> {
     match m.get("id").or_else(|| m.get("requestId")) {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(v @ Value::String(_)) | Some(v @ Value::Number(_)) => Some(ReqId(v.to_string())),
         _ => None,
     }
 }
 
-fn success(id: &str, value: Value) -> Out {
+fn success(id: &ReqId, value: Value) -> Out {
     Out::Text(
-        json!({ "_tag": "Exit", "requestId": id, "exit": { "_tag": "Success", "value": value } })
+        json!({ "_tag": "Exit", "requestId": id.json(), "exit": { "_tag": "Success", "value": value } })
             .to_string(),
     )
 }
 
-fn chunk(id: &str, values: Vec<Value>) -> Out {
-    Out::Text(json!({ "_tag": "Chunk", "requestId": id, "values": values }).to_string())
+fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
+    Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
 }
 
-fn defect(id: &str, message: String) -> Out {
+fn defect(id: &ReqId, message: String) -> Out {
     Out::Text(
         json!({
             "_tag": "Exit",
-            "requestId": id,
+            "requestId": id.json(),
             "exit": { "_tag": "Failure", "cause": [{ "_tag": "Die", "defect": message }] }
         })
         .to_string(),
@@ -129,8 +138,8 @@ fn defect(id: &str, message: String) -> Out {
 fn handle_request(
     state: &Arc<AppState>,
     tx: &mpsc::UnboundedSender<Out>,
-    streams: &mut HashMap<String, tokio::task::JoinHandle<()>>,
-    id: String,
+    streams: &mut HashMap<ReqId, tokio::task::JoinHandle<()>>,
+    id: ReqId,
     method: &str,
     payload: Value,
 ) {
