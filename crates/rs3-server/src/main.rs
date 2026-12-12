@@ -4,6 +4,7 @@
 //! protocol as the TypeScript server, so the existing web client and the
 //! Tauri shell can talk to it unchanged.
 
+mod assets;
 mod auth;
 mod bootstrap;
 mod db;
@@ -11,6 +12,9 @@ mod http;
 mod rpc;
 mod settings;
 mod state;
+mod terminal;
+mod threads;
+mod vcs;
 
 use std::path::PathBuf;
 use std::sync::Arc;

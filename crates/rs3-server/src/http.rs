@@ -351,6 +351,11 @@ async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap,
 
 async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = percent_decode(uri.path());
+    if let Some((status, mime, bytes)) = crate::assets::serve(&state, &path) {
+        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return (code, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    let path = percent_decode(uri.path());
     if path.starts_with("/api/") || path.starts_with("/oauth/") {
         return json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" }));
     }
