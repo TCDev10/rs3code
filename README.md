@@ -118,6 +118,56 @@ If you fork, redistribute, or build on T3 Code's source code:
 - **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
 - **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
 
+## rs3code desktop (Tauri)
+
+`rs3code` replaces the Electron desktop shell in `apps/desktop` with a **Tauri v2** shell (`apps/desktop/src-tauri`) while keeping the existing React UI (`apps/web`) and TypeScript server (`apps/server`, package `t3`) as a Node.js sidecar.
+
+### Architecture
+
+- **Tauri v2 shell (`apps/desktop/src-tauri`)**: Manages the native window, application menu, native dialogs, external browser links, client settings persistence, and the `window.desktopBridge` initialization script.
+- **TypeScript server sidecar (`apps/server`)**: On startup, Tauri locates `node` (`RS3CODE_NODE_PATH` or `PATH`) and the bundled `server/dist/bin.mjs` (`RS3CODE_SERVER_ENTRY` or bundled resources), picks a free loopback port on `127.0.0.1`, spawns `node <entry> --bootstrap-fd 0`, and writes the `DesktopBackendBootstrap` JSON envelope to `stdin` (`fd 0`). Using `stdin` (`--bootstrap-fd 0`) avoids Windows limitations around inheriting extra file descriptors (`fd 3`), while matching `apps/server/src/bootstrap.ts` cross-platform.
+- **Authentication & UI (`apps/web`)**: Tauri waits for `http://127.0.0.1:<port>/.well-known/t3/environment` to return `200 OK`, then loads the server URL in the webview. `window.desktopBridge` provides the generated `bootstrapToken` and exchanges it via `POST /oauth/token` so the UI authenticates automatically without a pairing prompt.
+
+### Prerequisites
+
+- **Node.js** (>= 22, `26.14.0` in `engines`) and **pnpm** via Corepack (`corepack enable`)
+- **Rust** (`stable` toolchain via `rustup`) and **Tauri CLI** (`cargo install tauri-cli --version "^2"`)
+- **Windows**: Visual Studio Build Tools (C++ workload) and WebView2 (preinstalled on Windows 10/11)
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`)
+- **Linux (Debian/Ubuntu)**: Tauri v2 system dependencies (`libwebkit2gtk-4.1-dev`, `build-essential`, `curl`, `wget`, `file`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`)
+
+### Development and build commands
+
+```bash
+# 1. Install workspace dependencies
+pnpm install
+
+# 2. Build the web UI + TypeScript server and stage sidecar resources into apps/desktop/src-tauri/resources/server
+pnpm run build:desktop:sidecar
+
+# 3. Run the Tauri desktop app in development mode (or build installers)
+pnpm run start:desktop
+pnpm run build:desktop
+
+# Platform bundle shortcuts
+pnpm run dist:desktop:win
+pnpm run dist:desktop:dmg
+pnpm run dist:desktop:linux
+```
+
+You can override the Node binary or server entry during development with `RS3CODE_NODE_PATH` and `RS3CODE_SERVER_ENTRY`. Note: macOS `.icns` bundling requires generating `apps/desktop/src-tauri/icons/icon.icns` via `cargo tauri icon assets/prod/black-universal-1024.png`.
+
+### Phase 0 TODOs
+
+The following Electron-era features are stubbed or deferred in Phase 0:
+
+- Rust server rewrite (Phase 1)
+- Deep links (`t3://`), system tray, and auto-updater
+- Integrated browser preview (`desktopBridge.preview`)
+- SSH remote environments and WSL backend management
+- SnapShot screen capture, macOS Apple Speech dictation, and Clerk desktop auth
+- Native context menu item selection (currently returns `null`)
+
 Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
 
 See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.

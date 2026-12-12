@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "rs3code",
+  "version": "0.1.15",
+  "identifier": "xyz.tcdev.rs3code",
+  "build": {
+    "beforeDevCommand": "",
+    "beforeBuildCommand": ""
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/32x32.png", "icons/192x192.png", "icons/512x512.png", "icons/icon.ico"],
+    "resources": ["resources/server"]
+  }
+}
