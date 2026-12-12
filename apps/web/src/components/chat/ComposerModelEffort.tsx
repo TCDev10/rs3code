@@ -12,6 +12,7 @@ import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide
 import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
+import { isElectron } from "~/env";
 import { cn } from "~/lib/utils";
 import {
   Menu,
@@ -311,6 +312,108 @@ function EffortLevels(props: { traits: TraitsSelectionInput }) {
   );
 }
 
+/**
+ * Desktop: the reasoning levels as a stepped slider. Each stop is one level; the level names sit
+ * under the track and can be clicked. Arrow keys, Home and End move between stops.
+ */
+function EffortSlider(props: {
+  descriptor: SelectDescriptor;
+  choices: ReturnType<typeof selectableProviderOptionChoices>;
+  value: string;
+  onPick: (id: string) => void;
+}) {
+  const { choices, value } = props;
+  const found = choices.findIndex((option) => option.id === value);
+  const index =
+    found >= 0
+      ? found
+      : Math.max(
+          0,
+          choices.findIndex((option) => option.isDefault),
+        );
+  const last = choices.length - 1;
+  const pick = (next: number) => {
+    const clamped = Math.min(last, Math.max(0, next));
+    const option = choices[clamped];
+    if (option && option.id !== value) props.onPick(option.id);
+  };
+  const percent = last > 0 ? (index / last) * 100 : 0;
+  return (
+    <div className="flex flex-col gap-1.5 px-2 pt-1 pb-1.5" data-effort-slider>
+      <div className="flex items-center justify-between text-xs">
+        <span className="text-muted-foreground">{props.descriptor.label}</span>
+        <span className="font-medium">{choices[index]?.label}</span>
+      </div>
+      <div className="relative mx-1.5 h-5">
+        <div className="absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-foreground/10" />
+        <div
+          className="absolute top-1/2 left-0 h-1 -translate-y-1/2 rounded-full bg-primary"
+          style={{ width: `${percent}%` }}
+        />
+        {choices.map((option, i) => (
+          <span
+            key={option.id}
+            aria-hidden="true"
+            className={cn(
+              "absolute top-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full",
+              i <= index ? "bg-primary" : "bg-foreground/30",
+            )}
+            style={{ left: `${last > 0 ? (i / last) * 100 : 0}%` }}
+          />
+        ))}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-border bg-background shadow"
+          style={{ left: `${percent}%` }}
+        />
+        <input
+          type="range"
+          data-effort-row
+          min={0}
+          max={last}
+          step={1}
+          value={index}
+          aria-label={props.descriptor.label}
+          aria-valuetext={choices[index]?.label}
+          className="absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0"
+          onChange={(event) => pick(Number(event.currentTarget.value))}
+          onKeyDown={(event) => {
+            const moves: Record<string, number> = {
+              ArrowLeft: index - 1,
+              ArrowDown: index - 1,
+              ArrowRight: index + 1,
+              ArrowUp: index + 1,
+              Home: 0,
+              End: last,
+            };
+            const next = moves[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            event.stopPropagation();
+            pick(next);
+          }}
+        />
+      </div>
+      <div className="flex justify-between text-3xs text-muted-foreground">
+        {choices.map((option, i) => (
+          <button
+            key={option.id}
+            type="button"
+            tabIndex={-1}
+            className={cn(
+              "max-w-16 truncate hover:text-foreground",
+              i === index && "text-foreground",
+            )}
+            onClick={() => pick(i)}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 type TraitsSelection = ReturnType<typeof useTraitsSelection>;
 
 function EffortRows(props: { control: ColumnControl; traits: TraitsSelection }) {
@@ -338,6 +441,16 @@ function EffortRows(props: { control: ColumnControl; traits: TraitsSelection }) 
   const choices = selectableProviderOptionChoices(control.descriptor);
   // A legacy Ultrathink selection is a level the column does not offer.
   const shown = choices.some((option) => option.id === value);
+  if (isElectron && choices.length > 1) {
+    return (
+      <EffortSlider
+        descriptor={control.descriptor}
+        choices={choices}
+        value={value}
+        onPick={(id) => traits.changeSelect(control.descriptor, id)}
+      />
+    );
+  }
   return (
     <div role="radiogroup" aria-label={descriptor.label} className="flex flex-col gap-0.5">
       {choices.map((option, index) => (
