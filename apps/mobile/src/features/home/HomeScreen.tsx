@@ -99,7 +99,6 @@ import {
   type ThreadListV2ListItem,
 } from "../threads/threadListV2";
 import {
-  insertThreadListShelfSpacer,
   ThreadListV2ShelfSpacer,
   useThreadListShelfAnchor,
   type ThreadListV2ShelfSpacerItem,
@@ -596,7 +595,6 @@ export function HomeScreen(props: HomeScreenProps) {
     actions: props.bulkActions,
     onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
   });
-  const homeListItems = insertThreadListShelfSpacer(threadListV2Items);
   const hasAnyThreads =
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
@@ -614,6 +612,19 @@ export function HomeScreen(props: HomeScreenProps) {
         : Math.max(insets.bottom, 16, (fabTop ?? 0) + 12),
   );
   const listMounted = hasAnyThreads && (Platform.OS !== "android" || threadListV2Items.length > 0);
+  const shelfAnchor = useThreadListShelfAnchor({
+    items: threadListV2Items,
+    listRef,
+    listMounted,
+    estimatedItemSize: ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT,
+    nativeTopInset: Platform.OS === "ios" ? contentTopInset : 0,
+    paddingBottom: listPaddingBottom,
+  });
+  const { listItems: homeListItems, folded } = shelfAnchor;
+  const horizontalPadding = {
+    paddingLeft: (contentSideInsets?.left ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
+    paddingRight: (contentSideInsets?.right ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
+  };
   // Android unmounts the list for an empty search. A remount measures rows afresh, so a pixel
   // offset drifts; anchor on the row that was at the top when returning to the unfiltered list.
   const [lastListMounted, setLastListMounted] = useState(listMounted);
@@ -626,14 +637,6 @@ export function HomeScreen(props: HomeScreenProps) {
         : undefined,
     );
   }
-  const shelfAnchor = useThreadListShelfAnchor({
-    listRef,
-    listMounted,
-    estimatedItemSize: ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT,
-    nativeTopInset: Platform.OS === "ios" ? contentTopInset : 0,
-    paddingBottom: listPaddingBottom,
-    hasShelves: homeListItems !== threadListV2Items,
-  });
   const { bindContainer, maintainVisibleContentPosition } = useThreadListScrollAnchor(
     homeListItems,
     props.visible &&
@@ -722,7 +725,7 @@ export function HomeScreen(props: HomeScreenProps) {
           count={item.count}
           disabled={item.disabled}
           expanded={item.expanded}
-          onToggle={toggleWorkingShelf}
+          onToggle={() => shelfAnchor.toggle(item, toggleWorkingShelf)}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
       );
@@ -733,7 +736,7 @@ export function HomeScreen(props: HomeScreenProps) {
           count={item.count}
           disabled={item.disabled}
           expanded={item.expanded}
-          onToggle={toggleSnoozedShelf}
+          onToggle={() => shelfAnchor.toggle(item, toggleSnoozedShelf)}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
       );
@@ -744,7 +747,7 @@ export function HomeScreen(props: HomeScreenProps) {
           count={item.count}
           disabled={item.disabled}
           expanded={item.expanded}
-          onToggle={toggleSettledShelf}
+          onToggle={() => shelfAnchor.toggle(item, toggleSettledShelf)}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
       );
@@ -867,7 +870,7 @@ export function HomeScreen(props: HomeScreenProps) {
   };
 
   // A hidden list gets no layout, so it never reports its rows as laid out.
-  const hasRowsToLayOut = props.visible && hasAnyThreads && threadListV2Items.length > 0;
+  const hasRowsToLayOut = props.visible && hasAnyThreads && homeListItems.length > 0;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the native launch splash, which is outside React, until the rows are gone or this list unmounts; a layout effect runs before the splash hides in this commit
   useLayoutEffect(() => {
     return hasRowsToLayOut ? holdLaunchSplashForHomeRows() : undefined;
@@ -1076,7 +1079,7 @@ export function HomeScreen(props: HomeScreenProps) {
                     />
                   ) : null
                 }
-                ListEmptyComponent={v2ListEmpty}
+                ListEmptyComponent={folded.length === 0 ? v2ListEmpty : null}
                 style={{ flex: 1 }}
                 automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
                 contentInsetAdjustmentBehavior="never"
@@ -1093,15 +1096,20 @@ export function HomeScreen(props: HomeScreenProps) {
                 {...scrollGateHandlers}
                 scrollEventThrottle={16}
                 contentContainerStyle={{
-                  paddingLeft:
-                    (contentSideInsets?.left ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
-                  paddingRight:
-                    (contentSideInsets?.right ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
-                  paddingBottom: listPaddingBottom,
+                  ...horizontalPadding,
+                  paddingBottom: folded.length === 0 ? listPaddingBottom : 0,
                 }}
               />
             </GestureDetector>
           </SwipeableScrollGateProvider>
+          {folded.length > 0 ? (
+            <View style={{ ...horizontalPadding, paddingBottom: listPaddingBottom }}>
+              {!sidebarSurface ? <View className="ml-5 h-px bg-border-subtle" /> : null}
+              {folded.map((item) => (
+                <View key={item.key}>{renderV2Item({ item })}</View>
+              ))}
+            </View>
+          ) : null}
         </View>
       </ScreenContent>
       {bottomNotice}

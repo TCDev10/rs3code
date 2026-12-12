@@ -103,7 +103,6 @@ import {
   type ThreadListV2ListItem,
 } from "./threadListV2";
 import {
-  insertThreadListShelfSpacer,
   ThreadListV2ShelfSpacer,
   useThreadListShelfAnchor,
   type ThreadListV2ShelfSpacerItem,
@@ -424,7 +423,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           },
         ]
       : threadListV2Items;
-  const listItems: readonly SidebarListItem[] = insertThreadListShelfSpacer(baseListItems);
   const iosListPaddingBottom = Math.max(noticeClearance, Math.max(insets.bottom, 16) + 16);
   const androidListPaddingBottom = Math.max(
     // The list ends this inset above the bottom the notice measures from.
@@ -435,13 +433,14 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       : 16,
   );
   const shelfAnchor = useThreadListShelfAnchor({
+    items: baseListItems,
     listRef,
-    listMounted: Platform.OS === "ios" || listItems.length > 0,
+    listMounted: Platform.OS === "ios" || baseListItems.length > 0,
     estimatedItemSize: 64,
     nativeTopInset: Platform.OS === "ios" ? barInset : 0,
     paddingBottom: Platform.OS === "ios" ? iosListPaddingBottom : androidListPaddingBottom,
-    hasShelves: listItems !== baseListItems,
   });
+  const { listItems, folded } = shelfAnchor;
   const { bindContainer, maintainVisibleContentPosition } = useThreadListScrollAnchor(
     listItems,
     tabActive &&
@@ -687,7 +686,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             count={item.count}
             disabled={item.disabled}
             expanded={item.expanded}
-            onToggle={toggleWorkingShelf}
+            onToggle={() => shelfAnchor.toggle(item, toggleWorkingShelf)}
             pane="sidebar"
           />
         );
@@ -697,7 +696,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             count={item.count}
             disabled={item.disabled}
             expanded={item.expanded}
-            onToggle={toggleSnoozedShelf}
+            onToggle={() => shelfAnchor.toggle(item, toggleSnoozedShelf)}
             pane="sidebar"
           />
         );
@@ -707,7 +706,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             count={item.count}
             disabled={item.disabled}
             expanded={item.expanded}
-            onToggle={toggleSettledShelf}
+            onToggle={() => shelfAnchor.toggle(item, toggleSettledShelf)}
             pane="sidebar"
           />
         );
@@ -722,6 +721,20 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         );
     }
   };
+  const foldedHeaders =
+    folded.length > 0 ? (
+      <View
+        style={
+          Platform.OS === "ios"
+            ? [styles.threadListContent, { paddingBottom: iosListPaddingBottom }]
+            : { paddingBottom: androidListPaddingBottom }
+        }
+      >
+        {folded.map((item) => (
+          <View key={item.key}>{renderListItem({ item })}</View>
+        ))}
+      </View>
+    ) : null;
   const header = (
     <WorkspaceListHeader
       accessibilityLabel={gt`${{ appName: "T3 Code" }}, Threads`}
@@ -828,7 +841,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 contentContainerStyle={[
                   styles.threadListContent,
                   {
-                    paddingBottom: iosListPaddingBottom,
+                    paddingBottom: foldedHeaders ? 0 : iosListPaddingBottom,
                     paddingTop: 6,
                   },
                 ]}
@@ -839,10 +852,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 scrollEventThrottle={16}
                 showsVerticalScrollIndicator={false}
                 style={styles.threadList}
-                ListEmptyComponent={listEmpty}
+                ListEmptyComponent={foldedHeaders ? null : listEmpty}
               />
             </GestureDetector>
           </SwipeableScrollGateProvider>
+          {foldedHeaders}
           <ThreadUndoNotice
             visible={props.visible}
             onOpenThread={props.onOpenThread}
@@ -869,7 +883,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
-        {listItems.length === 0 ? (
+        {baseListItems.length === 0 ? (
           <View className="flex-1 items-center justify-center">{listEmpty}</View>
         ) : (
           <SwipeableScrollGateProvider enabled={swipeEnabled}>
@@ -892,7 +906,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 keyExtractor={(item) => item.key}
                 renderItem={renderListItem}
                 contentContainerStyle={{
-                  paddingBottom: androidListPaddingBottom,
+                  paddingBottom: foldedHeaders ? 0 : androidListPaddingBottom,
                   paddingTop: 6,
                 }}
                 keyboardDismissMode="on-drag"
@@ -902,11 +916,12 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 scrollEventThrottle={16}
                 showsVerticalScrollIndicator={false}
                 style={styles.threadList}
-                ListEmptyComponent={listEmpty}
+                ListEmptyComponent={foldedHeaders ? null : listEmpty}
               />
             </GestureDetector>
           </SwipeableScrollGateProvider>
         )}
+        {foldedHeaders}
       </View>
       {header}
       <ThreadUndoNotice

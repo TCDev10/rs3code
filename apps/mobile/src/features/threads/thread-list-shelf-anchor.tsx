@@ -30,7 +30,7 @@ function isShelfHeaderItem(item: { readonly type: string }): boolean {
 }
 
 /** Places a single anchor spacer right before the first shelf header so shelves sit at the bottom when content is short. */
-export function insertThreadListShelfSpacer<T extends { readonly type: string }>(
+function insertThreadListShelfSpacer<T extends { readonly type: string }>(
   items: ReadonlyArray<T>,
 ): ReadonlyArray<T | ThreadListV2ShelfSpacerItem> {
   const firstShelfIndex = items.findIndex(isShelfHeaderItem);
@@ -120,21 +120,42 @@ function syncThreadListShelfAnchor(input: {
   }
 }
 
-export function useThreadListShelfAnchor(input: {
+export function useThreadListShelfAnchor<
+  T extends { readonly type: string; readonly key: string },
+>(input: {
+  readonly items: ReadonlyArray<T>;
   readonly listRef: RefObject<LegendListRef | null>;
   readonly listMounted: boolean;
   readonly estimatedItemSize: number;
   readonly nativeTopInset: number;
   readonly paddingBottom: number;
-  readonly hasShelves: boolean;
-}): {
-  readonly store: ThreadListShelfAnchorStore;
-  readonly sync: () => void;
-} {
+}) {
   const [store] = useState(createThreadListShelfAnchorStore);
   const syncingRef = useRef(false);
-  const { listRef, listMounted, estimatedItemSize, nativeTopInset, paddingBottom, hasShelves } =
-    input;
+  const { items, listRef, listMounted, estimatedItemSize, nativeTopInset, paddingBottom } = input;
+  const folded = items.filter((item) => "expanded" in item && !item.expanded);
+  const scrolling = folded.length === 0 ? items : items.filter((item) => !folded.includes(item));
+  const listItems = insertThreadListShelfSpacer(scrolling);
+  const hasShelves = listItems !== scrolling;
+  const pendingShelf = useRef<string | null>(null);
+  const toggle = (
+    item: { readonly key: string; readonly expanded: boolean },
+    onToggle: () => void,
+  ) => {
+    pendingShelf.current = item.expanded ? null : item.key;
+    onToggle();
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the header enters LegendList only after its expansion commits
+  useLayoutEffect(() => {
+    const key = pendingShelf.current;
+    if (key === null) return;
+    pendingShelf.current = null;
+    const index = listItems.findIndex((item) => item.key === key);
+    if (index >= 0) {
+      void listRef.current?.scrollToIndex({ index, viewPosition: 0.2, animated: true });
+    }
+  }, [listItems, listRef]);
 
   const sync = () => {
     syncThreadListShelfAnchor({
@@ -177,7 +198,7 @@ export function useThreadListShelfAnchor(input: {
     };
   }, [listMounted, hasShelves, listRef, paddingBottom, store, sync]);
 
-  return { store, sync };
+  return { store, sync, listItems, folded, toggle };
 }
 
 export const ThreadListV2ShelfSpacer = memo(function ThreadListV2ShelfSpacer(props: {

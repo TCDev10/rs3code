@@ -171,7 +171,12 @@ import {
 } from "./ThreadListRow.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 
-type ShelfKind = "working" | "snoozed" | "settled";
+const SHELF_KIND = {
+  "v2-working-shelf": "working",
+  "v2-snoozed-shelf": "snoozed",
+  "v2-settled-shelf": "settled",
+} as const;
+type ShelfKind = (typeof SHELF_KIND)[keyof typeof SHELF_KIND];
 
 const SELECTION_DISMISS_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "back",
@@ -1073,9 +1078,13 @@ function ChatsContent() {
       syncingEnvironmentIds,
     ],
   );
-  const toggleShelf = useCallback((kind: ShelfKind) => {
+  const [shelfAnchor, setShelfAnchor] = useState<keyof typeof SHELF_KIND | null>(null);
+  const toggleShelf = useCallback((type: keyof typeof SHELF_KIND) => {
+    const kind = SHELF_KIND[type];
     const key = SHELF_PREFERENCE[kind];
-    void savePreferences({ [key]: !readPreferences()[key] });
+    const expanding = !readPreferences()[key];
+    setShelfAnchor(expanding ? type : null);
+    void savePreferences({ [key]: expanding });
   }, []);
   const toggleProjectFolder = useCallback((folderKey: string) => {
     const next = new Set(readPreferences().threadListCollapsedProjectFolders);
@@ -1139,14 +1148,20 @@ function ChatsContent() {
 
   const [rows] = useState(() => createListDataSource<Rows>({ isContentEqualByType: rowContent }));
   const [noticeClearance, setNoticeClearance] = useState(0);
-  const listBottomPadding = Math.max(
+  const folded = useMemo(
+    () => items.flatMap((item) => ("expanded" in item && !item.expanded ? [item] : [])),
+    [items],
+  );
+  const bottomClearance = Math.max(
     noticeClearance,
     Platform.OS === "android" ? insets.bottom + 88 : 16,
   );
+  const listBottomPadding = folded.length === 0 ? bottomClearance : 0;
   const chatsList = useMemo(
     () => (
       <List
         dataSource={rows}
+        {...(shelfAnchor ? { anchorItem: { type: "shelf" as const, key: shelfAnchor } } : {})}
         renderers={renderers}
         estimatedItemSize={72}
         contentPadding={{
@@ -1158,7 +1173,7 @@ function ChatsContent() {
         layout={{ flex: 1 }}
       />
     ),
-    [rows, insets.left, insets.right, listBottomPadding],
+    [rows, insets.left, insets.right, listBottomPadding, shelfAnchor],
   );
 
   const hasAnyThreads =
@@ -1270,27 +1285,21 @@ function ChatsContent() {
             onPress: () => toggleProjectFolderShowAll(entry.folderKey),
           },
         });
-      } else {
-        const kind: ShelfKind =
-          entry.type === "v2-working-shelf"
-            ? "working"
-            : entry.type === "v2-snoozed-shelf"
-              ? "snoozed"
-              : "settled";
+      } else if (entry.expanded) {
         listRows.push({
           type: "shelf",
           key: entry.key,
           data: {
-            kind,
+            kind: SHELF_KIND[entry.type],
             count: entry.count,
             expanded: entry.expanded,
-            onToggle: () => toggleShelf(kind),
+            onToggle: () => toggleShelf(entry.type),
             sidebarPane: inSidebar,
           },
         });
       }
     }
-    if (listRows.length === 0)
+    if (items.length === 0)
       listRows.push({
         type: "empty",
         key: "empty",
@@ -1534,7 +1543,36 @@ function ChatsContent() {
         railCompose
       />
       {hasAnyThreads ? (
-        chatsList
+        <>
+          {chatsList}
+          {folded.length > 0 ? (
+            <View
+              layout={{
+                paddingLeft: insets.left,
+                paddingRight: insets.right,
+                paddingBottom:
+                  bottomClearance + (Platform.OS === "ios" && !selectionMode ? insets.bottom : 0),
+              }}
+            >
+              {!inSidebar ? (
+                <View
+                  layout={{ height: 1, marginLeft: 20 }}
+                  style={{ background: theme.borderSubtle }}
+                />
+              ) : null}
+              {folded.map((item) => (
+                <ShelfHeader
+                  key={item.key}
+                  kind={SHELF_KIND[item.type]}
+                  count={item.count}
+                  expanded={false}
+                  onToggle={() => toggleShelf(item.type)}
+                  sidebarPane={inSidebar}
+                />
+              ))}
+            </View>
+          ) : null}
+        </>
       ) : (
         <HomeEmptyState
           title={emptyState.title}
