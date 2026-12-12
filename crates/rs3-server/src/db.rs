@@ -326,6 +326,19 @@ impl Database {
             other => Err(format!("unsupported project mutation '{other}'")),
         }
     }
+
+    /// Finds the live project whose workspace root is the given root.
+    pub fn project_id_by_root(&self, root: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT project_id FROM projection_projects WHERE workspace_root = ?1 AND deleted_at IS NULL LIMIT 1",
+            params![root],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
 }
 
 #[cfg(test)]
