@@ -829,6 +829,22 @@ export function buildThreadListV2ListItems<P extends ThreadListPendingTask>(inpu
   });
 }
 
+export function splitFoldedThreadListShelves<T extends { readonly type: string }>(
+  items: readonly T[],
+) {
+  const scrolling: T[] = [];
+  const folded: { item: T; index: number }[] = [];
+  let inFoldedShelf = false;
+  for (const item of items) {
+    // A folded shelf may still contain the open thread in split view.
+    if ("expanded" in item) inFoldedShelf = !item.expanded;
+    else if (item.type !== "v2-thread") inFoldedShelf = false;
+    if (inFoldedShelf) folded.push({ item, index: scrolling.length });
+    else scrolling.push(item);
+  }
+  return { scrolling, folded };
+}
+
 // threadList.ts re-exports this module and is the entry apps import, so this module runs first:
 // nothing imported from it may be read until a function here is called.
 let sortSettledThreadsReusingLast:

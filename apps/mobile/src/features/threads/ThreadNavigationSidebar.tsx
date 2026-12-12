@@ -730,7 +730,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             : { paddingBottom: androidListPaddingBottom }
         }
       >
-        {folded.map((item) => (
+        {folded.map(({ item }) => (
           <View key={item.key}>{renderListItem({ item })}</View>
         ))}
       </View>

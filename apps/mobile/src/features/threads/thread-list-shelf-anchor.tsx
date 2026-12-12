@@ -1,4 +1,5 @@
 import type { LegendListRef } from "@legendapp/list/react-native";
+import { splitFoldedThreadListShelves } from "@t3tools/client-runtime/state/thread-list";
 import {
   memo,
   useLayoutEffect,
@@ -133,8 +134,7 @@ export function useThreadListShelfAnchor<
   const [store] = useState(createThreadListShelfAnchorStore);
   const syncingRef = useRef(false);
   const { items, listRef, listMounted, estimatedItemSize, nativeTopInset, paddingBottom } = input;
-  const folded = items.filter((item) => "expanded" in item && !item.expanded);
-  const scrolling = folded.length === 0 ? items : items.filter((item) => !folded.includes(item));
+  const { folded, scrolling } = splitFoldedThreadListShelves(items);
   const listItems = insertThreadListShelfSpacer(scrolling);
   const hasShelves = listItems !== scrolling;
   const pendingShelf = useRef<string | null>(null);

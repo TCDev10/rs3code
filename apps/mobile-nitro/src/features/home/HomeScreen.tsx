@@ -7,6 +7,7 @@ import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
+  splitFoldedThreadListShelves,
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
   threadListInboxReturns,
@@ -1086,10 +1087,10 @@ function ChatsContent() {
     const key = SHELF_PREFERENCE[kind];
     const expanding = !readPreferences()[key];
     pendingShelfToggle.current = true;
-    // Nitro clamps anchors at zero, but iOS puts the start of the list at a negative offset
-    // below the navigation bar. Reopen at the native start for headers in the first two rows.
+    // On iOS, jumping beyond the mounted cells can leave a blank viewport until the next drag.
+    // Mount at the new anchor, or at the native start where the navigation bar needs a negative inset.
     const fromTop = expanding && Platform.OS === "ios" && (index ?? 0) < 2;
-    if (fromTop) setListKey((key) => key + 1);
+    if (expanding && Platform.OS === "ios") setListKey((key) => key + 1);
     setShelfAnchor(expanding && !fromTop ? type : null);
     void savePreferences({ [key]: expanding });
   }, []);
@@ -1155,10 +1156,7 @@ function ChatsContent() {
 
   const [rows] = useState(() => createListDataSource<Rows>({ isContentEqualByType: rowContent }));
   const [noticeClearance, setNoticeClearance] = useState(0);
-  const folded = useMemo(
-    () => items.flatMap((item) => ("expanded" in item && !item.expanded ? [item] : [])),
-    [items],
-  );
+  const { folded, scrolling } = useMemo(() => splitFoldedThreadListShelves(items), [items]);
   const bottomClearance = Math.max(
     noticeClearance,
     Platform.OS === "android" ? insets.bottom + 88 : 16,
@@ -1235,7 +1233,7 @@ function ChatsContent() {
         : [];
     const listRows: ListItem<Rows>[] = [];
     let includesThread = false;
-    for (const entry of items) {
+    for (const entry of scrolling) {
       if (entry.type === "v2-thread") {
         includesThread = true;
         listRows.push({
@@ -1301,7 +1299,7 @@ function ChatsContent() {
             onPress: () => toggleProjectFolderShowAll(entry.folderKey),
           },
         });
-      } else if (entry.expanded) {
+      } else {
         listRows.push({
           type: "shelf",
           key: entry.key,
@@ -1361,6 +1359,7 @@ function ChatsContent() {
     rowChips,
     recalledQuery,
     items,
+    scrolling,
     contextFor,
     labelByEnvironmentId,
     machineByEnvironmentId,
@@ -1579,18 +1578,20 @@ function ChatsContent() {
                   style={{ background: theme.borderSubtle }}
                 />
               ) : null}
-              {folded.map((item) => (
-                <ShelfHeader
-                  key={item.key}
-                  kind={SHELF_KIND[item.type]}
-                  count={item.count}
-                  expanded={false}
-                  onToggle={() =>
-                    toggleShelf(item.type, layout[`${SHELF_KIND[item.type]}ShelfHeaderIndex`])
-                  }
-                  sidebarPane={inSidebar}
-                />
-              ))}
+              {folded.map(({ item, index }) =>
+                item.type === "v2-thread" ? (
+                  <ThreadListRow key={item.key} item={item} context={contextFor(item)} />
+                ) : "expanded" in item ? (
+                  <ShelfHeader
+                    key={item.key}
+                    kind={SHELF_KIND[item.type]}
+                    count={item.count}
+                    expanded={false}
+                    onToggle={() => toggleShelf(item.type, index)}
+                    sidebarPane={inSidebar}
+                  />
+                ) : null,
+              )}
             </View>
           ) : null}
         </>

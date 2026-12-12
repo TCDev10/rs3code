@@ -1101,15 +1101,15 @@ export function HomeScreen(props: HomeScreenProps) {
                 }}
               />
             </GestureDetector>
+            {folded.length > 0 ? (
+              <View style={{ ...horizontalPadding, paddingBottom: listPaddingBottom }}>
+                {!sidebarSurface ? <View className="ml-5 h-px bg-border-subtle" /> : null}
+                {folded.map(({ item }) => (
+                  <View key={item.key}>{renderV2Item({ item })}</View>
+                ))}
+              </View>
+            ) : null}
           </SwipeableScrollGateProvider>
-          {folded.length > 0 ? (
-            <View style={{ ...horizontalPadding, paddingBottom: listPaddingBottom }}>
-              {!sidebarSurface ? <View className="ml-5 h-px bg-border-subtle" /> : null}
-              {folded.map((item) => (
-                <View key={item.key}>{renderV2Item({ item })}</View>
-              ))}
-            </View>
-          ) : null}
         </View>
       </ScreenContent>
       {bottomNotice}
