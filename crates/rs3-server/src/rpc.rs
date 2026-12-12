@@ -68,6 +68,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
+                    eprintln!("[rs3-server] rpc request {id}: {method} {}", payload.to_string().chars().take(300).collect::<String>());
                     handle_request(&state, &tx, &mut streams, id, &method, payload);
                 }
                 _ => {}
