@@ -20,6 +20,12 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
         while let Some(out) = rx.recv().await {
             match out {
                 Out::Text(text) => {
+                    if let Ok(dir) = std::env::var("T3CODE_HOME") {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("rs3-ws-debug.log")) {
+                            let _ = writeln!(f, "{text}");
+                        }
+                    }
                     eprintln!("[rs3-server] ws send {}", text.chars().take(400).collect::<String>());
                     if sink.send(Message::Text(text.into())).await.is_err() {
                         break;
