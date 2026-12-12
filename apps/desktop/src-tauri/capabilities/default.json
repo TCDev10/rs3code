@@ -6,5 +6,15 @@
   "remote": {
     "urls": ["http://127.0.0.1:*/*", "http://localhost:*/*"]
   },
-  "permissions": ["core:default", "dialog:default", "opener:default"]
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "opener:default",
+    "allow-get-client-settings",
+    "allow-set-client-settings",
+    "allow-pick-folder",
+    "allow-open-external",
+    "allow-reveal-window",
+    "allow-set-theme"
+  ]
 }
