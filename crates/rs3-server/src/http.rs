@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use futures_util::{SinkExt, StreamExt};
+
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -207,7 +207,7 @@ async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-    mut req: axum::extract::Request,
+    req: axum::extract::Request,
 ) -> Response {
     let ticket_ok = query
         .get("wsTicket")
@@ -320,7 +320,7 @@ async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Re
         }
         file = root.join("index.html");
     }
-    match std::fs::read(&file).await {
+    match std::fs::read(&file) {
         Ok(bytes) => {
             let mut res = Response::new(Body::from(bytes));
             res.headers_mut().insert(
