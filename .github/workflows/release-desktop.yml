@@ -127,8 +127,10 @@ permissions:
   actions: read
   contents: read
 
+# NOTE: Disabled in rs3code Phase 0 (Electron -> Tauri migration). Tauri builds run in rs3code-tauri.yml.
 jobs:
   build:
+    if: false
     name: Build ${{ inputs.label }}
     runs-on: ${{ inputs.runner }}
     # Windows waits for the Linux CLI archive inside its own budget (see
@@ -870,6 +872,7 @@ jobs:
           if-no-files-found: error
 
   verify:
+    if: false
     name: Verify
     needs: [build]
     if: inputs.verify_runner != ''

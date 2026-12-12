@@ -3824,7 +3824,8 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     });
   }
 
-  const electronVersion = desktopPackageJson.dependencies.electron;
+  const desktopDependencies: Record<string, string | undefined> = desktopPackageJson.dependencies;
+  const electronVersion = desktopDependencies.electron;
 
   const serverDependencies = serverPackageJson.dependencies;
   if (!serverDependencies || Object.keys(serverDependencies).length === 0) {
@@ -4127,7 +4128,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     ),
     dependencies: stageDependencies,
     devDependencies: {
-      electron: electronVersion,
+      electron: electronVersion ?? "",
     },
   };
 

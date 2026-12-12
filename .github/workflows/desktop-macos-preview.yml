@@ -14,9 +14,9 @@ name: Desktop macOS Preview
 # Closing the PR is handled by the publish workflow too, since deleting the
 # download needs a write token.
 
+# NOTE: Disabled in rs3code Phase 0 (Electron -> Tauri migration).
 on:
-  pull_request:
-    types: [labeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
