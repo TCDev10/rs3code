@@ -169,7 +169,10 @@ impl Database {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             for row in rows.flatten() {
                 if let Ok(v) = serde_json::from_str::<Value>(&row) {
-                    if v.get("id").is_some() {
+                    // payload_json is the app thread, not the shell. Until the shell
+                    // fields are derived, only emit rows that already carry them, so a
+                    // thread written by the TypeScript server cannot break the snapshot.
+                    if v.get("id").is_some() && v.get("status").is_some() && v.get("itemCount").is_some() {
                         out.push(v);
                     }
                 }
