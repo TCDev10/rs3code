@@ -24,6 +24,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .merge(crate::orchestration_http::routes())
         .fallback(static_or_not_found)
         .with_state(state)
 }

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 const SCHEMA: &str = include_str!("../assets/schema.sql");
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl Database {
@@ -156,17 +156,26 @@ impl Database {
     /// Builds V2 thread shells from the stored app-thread payloads plus the runs and
     /// item counts, approximating the TypeScript shell projection.
     pub fn threads(&self, archived: bool) -> Vec<Value> {
+        self.thread_shells(archived, None)
+    }
+
+    fn thread_shells(&self, archived: bool, thread_id: Option<&str>) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
-        let sql = if archived {
-            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NOT NULL ORDER BY updated_at DESC"
-        } else {
-            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC"
-        };
+        let archive = if archived { "IS NOT NULL" } else { "IS NULL" };
+        let single = if thread_id.is_some() { "AND thread_id=?1" } else { "" };
+        let sql = format!(
+            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NULL AND archived_at {archive} {single}
+             ORDER BY updated_at DESC, thread_id ASC"
+        );
         let mut out = Vec::new();
-        let Ok(mut stmt) = conn.prepare(sql) else {
+        let Ok(mut stmt) = conn.prepare(&sql) else {
             return out;
         };
-        let rows: Vec<(String, String)> = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        let params: Vec<_> = thread_id.into_iter().collect();
+        let rows: Vec<(String, String)> = match stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        }) {
             Ok(rows) => rows.flatten().collect(),
             Err(_) => return out,
         };
@@ -176,51 +185,66 @@ impl Database {
             if v.get("id").is_none() {
                 continue;
             }
-            if v.get("status").is_some() && v.get("itemCount").is_some() {
-                out.push(v);
-                continue;
-            }
             let latest: Option<(String, String, Option<String>, String)> = conn
                 .query_row(
-                    "SELECT run_id, status, completed_at, requested_at FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                    "SELECT run_id, status, completed_at, requested_at FROM orchestration_v2_projection_runs
+                     WHERE thread_id = ?1 AND status != 'rolled_back' ORDER BY ordinal DESC LIMIT 1",
                     params![thread_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .ok()
                 .flatten();
-            let item_count: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(item_count), 0) FROM orchestration_v2_projection_turn_item_counts WHERE thread_id = ?1",
-                    params![thread_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let obj = v.as_object_mut().unwrap();
-            let (latest_run_id, status, active_run_id) = match &latest {
-                Some((run_id, status, _, _)) => {
-                    let active = matches!(status.as_str(), "preparing" | "queued" | "starting" | "running" | "waiting");
-                    (
-                        json!(run_id),
-                        json!(status),
-                        if active { json!(run_id) } else { Value::Null },
-                    )
-                }
-                None => (Value::Null, json!("idle"), Value::Null),
-            };
-            obj.insert("latestRunId".into(), latest_run_id);
-            obj.insert("status".into(), status);
-            obj.insert("activeRunId".into(), active_run_id);
-            if let Some((_, _, completed, requested)) = &latest {
-                obj.entry("latestRunRequestedAt".to_string()).or_insert(json!(requested));
-                obj.entry("latestRunCompletedAt".to_string()).or_insert(json!(completed));
-            }
-            obj.entry("pendingRuntimeRequest".to_string()).or_insert(Value::Null);
-            obj.insert("latestVisibleMessage".into(), Value::Null);
-            obj.entry("latestUserMessageAt".to_string()).or_insert(Value::Null);
+            let activity: Option<(String, String)> = conn.query_row(
+                "SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND status IN ('preparing','starting','running','waiting') ORDER BY ordinal DESC LIMIT 1",
+                params![thread_id], |r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional().ok().flatten();
+            let item_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id=?1
+                 AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='rolled_back'))",
+                params![thread_id], |r| r.get(0),
+            ).unwrap_or(0);
+            let latest_message: Option<Value> = conn.query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=?1
+                 AND role IN ('user','assistant') AND (run_id IS NULL OR run_id NOT IN (
+                 SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='rolled_back'))
+                 ORDER BY updated_at DESC, message_id DESC LIMIT 1",
+                params![thread_id], |r| r.get::<_,String>(0),
+            ).optional().ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok());
+            let latest_user: Option<String> = conn.query_row(
+                "SELECT MAX(created_at) FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='user'
+                 AND (run_id IS NULL OR run_id NOT IN (
+                 SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='rolled_back'))",
+                params![thread_id], |r| r.get(0),
+            ).ok().flatten();
+            let runtime: Option<Value> = conn.query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+                 WHERE thread_id=?1 AND status='pending' ORDER BY created_at ASC LIMIT 1",
+                params![thread_id], |r| r.get::<_,String>(0),
+            ).optional().ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok());
+            let Some(obj) = v.as_object_mut() else { continue; };
+            let (run_id, status, completed, requested) = latest.as_ref()
+                .map(|(id,status,completed,requested)| (Some(id), status.as_str(), completed.as_ref(), Some(requested)))
+                .unwrap_or((None,"idle",None,None));
+            obj.insert("latestRunId".into(), json!(run_id));
+            obj.insert("status".into(), json!(activity.as_ref().map(|(_,status)| status.as_str()).unwrap_or(status)));
+            obj.insert("activeRunId".into(), json!(activity.as_ref().map(|(id,_)| id)));
+            obj.insert("activityRunStatus".into(), json!(activity.as_ref().map(|(_,status)| status)));
+            obj.insert("latestRunRequestedAt".into(), json!(requested));
+            obj.insert("latestRunCompletedAt".into(), json!(completed));
+            obj.insert("pendingRuntimeRequest".into(), json!(runtime.map(|request| json!({
+                "id":request["id"], "kind":request["kind"], "createdAt":request["createdAt"],
+                "blocking":request["responseCapability"]["type"] == "live",
+            }))));
+            obj.insert("latestVisibleMessage".into(), json!(latest_message.map(|message| json!({
+                "id":message["id"], "role":message["role"], "updatedAt":message["updatedAt"],
+                "text":message["text"].as_str().unwrap_or_default().chars().take(240).collect::<String>(),
+            }))));
+            obj.insert("latestUserMessageAt".into(), json!(latest_user));
             obj.entry("hasActionableProposedPlan".to_string()).or_insert(json!(false));
-            obj.insert("itemCount".into(), json!(item_count.max(0)));
-            obj.insert("visibleItemCount".into(), json!(item_count.max(0)));
+            obj.insert("itemCount".into(), json!(item_count));
+            obj.insert("visibleItemCount".into(), json!(item_count));
             for key in ["branch", "worktreePath", "forkedFrom", "activeProviderThreadId", "archivedAt", "settledOverride", "settledAt", "deletedAt"] {
                 obj.entry(key.to_string()).or_insert(Value::Null);
             }
@@ -421,6 +445,39 @@ impl Database {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
     }
 
+    pub fn turn_item(&self, thread: &str, item: &str) -> Result<Option<Value>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?2",
+            params![thread, item],
+            |row| row.get::<_, String>(0),
+        ).optional().map_err(|error| error.to_string())?
+            .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
+            .transpose()
+    }
+
+    pub fn thread_worktrees(&self) -> Vec<(String, String)> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut statement) = conn.prepare(
+            "SELECT thread_id, json_extract(payload_json, '$.worktreePath')
+             FROM orchestration_v2_projection_threads
+             WHERE deleted_at IS NULL AND json_type(payload_json, '$.worktreePath')='text'
+             ORDER BY thread_id",
+        ) else { return Vec::new(); };
+        let Ok(rows) = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn thread_messages(&self, thread: &str) -> Vec<Value> {
+        Self::payload_rows(
+            &self.conn.lock().unwrap(),
+            "SELECT payload_json FROM (SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'rolled_back')) ORDER BY created_at DESC, message_id DESC LIMIT 200) ORDER BY created_at, message_id",
+            thread,
+        )
+    }
+
     /// Full thread projection assembled from the stored payload rows.
     pub fn thread_projection(&self, thread_id: &str) -> Option<Value> {
         let thread = self.thread_payload(thread_id)?;
@@ -432,7 +489,7 @@ impl Database {
                 thread_id,
             )
         };
-        let turn_items = rows("turn_items", "ORDER BY ordinal ASC");
+        let turn_items = rows("turn_items", "AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE status = 'rolled_back' AND thread_id = ?1)) ORDER BY ordinal ASC");
         let positions: std::collections::HashMap<String, i64> = {
             let mut m = std::collections::HashMap::new();
             if let Ok(mut stmt) = conn.prepare(
@@ -465,12 +522,25 @@ impl Database {
                 })
             })
             .collect();
-        visible.sort_by_key(|v| v.get("position").and_then(Value::as_i64).unwrap_or(0));
-        let transfers = Self::payload_rows(
+        let mut transfers = Self::payload_rows(
             &conn,
-            "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE target_thread_id = ?1",
+            "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE target_thread_id = ?1 ORDER BY updated_at ASC, context_transfer_id ASC",
             thread_id,
         );
+        let mut inherited = Vec::new();
+        for transfer in &mut transfers {
+            if let Some(rows) = transfer.as_object_mut().and_then(|object| object.remove("rs3InheritedTurnItems")) {
+                if transfer["type"] == "fork" {
+                    inherited = rows.as_array().cloned().unwrap_or_default();
+                }
+            }
+        }
+        let offset = inherited.last().and_then(|row| row["position"].as_u64()).map_or(0, |p| p + 1);
+        for row in &mut visible {
+            row["position"] = json!(row["position"].as_u64().unwrap_or(0) + offset);
+        }
+        visible.sort_by_key(|v| v.get("position").and_then(Value::as_u64).unwrap_or(0));
+        inherited.extend(visible);
         let updated_at = thread
             .get("updatedAt")
             .cloned()
@@ -501,35 +571,31 @@ impl Database {
             "attempts": rows("run_attempts", "ORDER BY attempt_ordinal ASC"),
             "nodes": rows("nodes", ""),
             "subagents": rows("subagents", ""),
-            "providerSessions": rows("provider_sessions", ""),
+            "providerSessions": Self::payload_rows(&conn,
+                "SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id IN
+                (SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings WHERE thread_id=?1)",
+                thread_id),
             "providerThreads": rows("provider_threads", ""),
             "providerTurns": rows("provider_turns", "ORDER BY ordinal ASC"),
             "runtimeRequests": rows("runtime_requests", ""),
-            "messages": rows("messages", "ORDER BY created_at ASC"),
+            "messages": rows("messages", "AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE status = 'rolled_back' AND thread_id = ?1)) ORDER BY created_at ASC"),
             "plans": rows("plans", ""),
             "turnItems": turn_items,
             "checkpointScopes": rows("checkpoint_scopes", ""),
             "checkpoints": rows("checkpoints", ""),
             "contextHandoffs": rows("context_handoffs", ""),
             "contextTransfers": transfers,
-            "visibleTurnItems": visible,
+            "visibleTurnItems": inherited,
             "updatedAt": updated_at,
         }))
     }
 
     /// Shell of one thread (same shape as the shell snapshot entries).
     pub fn thread_shell(&self, thread_id: &str) -> Option<Value> {
-        for archived in [false, true] {
-            for t in self.threads(archived) {
-                if t.get("id").and_then(Value::as_str) == Some(thread_id) {
-                    return Some(t);
-                }
-            }
-        }
-        None
+        [false, true].into_iter().find_map(|archived| self.thread_shells(archived, Some(thread_id)).pop())
     }
 
-    fn next_turn_ordinal(conn: &Connection, thread_id: &str) -> i64 {
+    pub(crate) fn next_turn_ordinal(conn: &Connection, thread_id: &str) -> i64 {
         conn.query_row(
             "SELECT COALESCE(MAX(ordinal), 1000000) + 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1",
             params![thread_id],
@@ -538,7 +604,7 @@ impl Database {
         .unwrap_or(1_000_001)
     }
 
-    fn append_thread_event(
+    pub(crate) fn append_thread_event(
         conn: &Connection,
         thread_id: &str,
         event_type: &str,
@@ -561,10 +627,7 @@ impl Database {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Creates a thread row (app-thread payload) and returns the event sequence.
-    pub fn create_thread(&self, thread: &Value, command_id: &str, now: &str) -> Result<i64, String> {
-        let id = thread.get("id").and_then(Value::as_str).ok_or("thread id missing")?;
-        let conn = self.conn.lock().unwrap();
+    pub(crate) fn insert_thread(conn: &Connection, thread: &Value, id: &str, now: &str) -> Result<(), String> {
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json, provider_instance_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7, NULL, NULL, ?8, ?4)",
@@ -580,7 +643,24 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
-        Self::append_thread_event(&conn, id, "thread.created", command_id, now, thread).map_err(|e| e.to_string())
+        Ok(())
+    }
+
+    /// Creates a thread row (app-thread payload) and returns the event sequence.
+    pub fn create_thread(&self, thread: &Value, command_id: &str, now: &str) -> Result<i64, String> {
+        let id = thread.get("id").and_then(Value::as_str).ok_or("thread id missing")?;
+        let mut conn = self.conn.lock().unwrap();
+        let conn = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if let Some(sequence) = crate::orchestration_commands::lookup_receipt(&conn, command_id, "thread.create", id)? {
+            return Ok(sequence);
+        }
+        Self::insert_thread(&conn, thread, id, now)?;
+        let sequence = Self::append_thread_event(&conn, id, "thread.created", command_id, now, thread)
+            .map_err(|error| error.to_string())?;
+        crate::orchestration_commands::receipt(&conn, command_id, "thread.create", id, now, sequence)?;
+        conn.commit().map_err(|error| error.to_string())?;
+        Ok(sequence)
     }
 
     /// Stores a user message plus its turn item and a queued run. Returns (sequence, run ordinal).
@@ -588,21 +668,41 @@ impl Database {
         &self,
         thread_id: &str,
         message_id: &str,
-        text: &str,
+        input: &Value,
         command_id: &str,
+        status: &str,
         now: &str,
-    ) -> Result<(i64, i64, String), String> {
-        let thread = self.thread_payload(thread_id).unwrap_or(Value::Null);
-        let model_selection = thread
-            .get("modelSelection")
+    ) -> Result<(i64, String), String> {
+        let thread = self.thread_payload(thread_id).ok_or("Thread not found")?;
+        let mut connection = self.conn.lock().unwrap();
+        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let (seq, run) = Self::insert_user_turn(&conn, &thread, thread_id, message_id, input, command_id, status, now)?;
+        crate::orchestration_commands::receipt(&conn, command_id, "message.dispatch", thread_id, now, seq)?;
+        conn.commit().map_err(|error| error.to_string())?;
+        Ok((seq, run))
+    }
+
+    pub(crate) fn insert_user_turn(
+        conn: &Connection, thread: &Value, thread_id: &str, message_id: &str,
+        input: &Value, command_id: &str, status: &str, now: &str,
+    ) -> Result<(i64, String), String> {
+        let text = input["text"].as_str().ok_or("text is required")?;
+        let attachments = input["attachments"].as_array().cloned().unwrap_or_default();
+        let started_at = (status == "running").then_some(now);
+        let model_selection = input.get("modelSelection").or_else(|| thread.get("modelSelection"))
             .cloned()
             .unwrap_or_else(|| json!({ "instanceId": "codex", "model": "gpt-6-luna" }));
-        let provider_instance = thread
-            .get("providerInstanceId")
+        let provider_instance = model_selection
+            .get("instanceId")
             .and_then(Value::as_str)
             .unwrap_or("codex")
             .to_string();
-        let conn = self.conn.lock().unwrap();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?1)",
+            [message_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if exists { return Err("Message ID already in use".into()); }
         let ordinal: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
@@ -613,8 +713,8 @@ impl Database {
         let run_id = format!("run:thread:{thread_id}:ordinal:{ordinal}");
         let root_node = format!("node:run:run%3Athread%3A{thread_id}%3Aordinal%3A{ordinal}:root");
         let message = json!({
-            "createdBy": "user", "creationSource": "web", "id": message_id, "threadId": thread_id,
-            "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": [],
+            "createdBy":"user", "creationSource":input["creationSource"].as_str().unwrap_or("web"), "id":message_id, "threadId": thread_id,
+            "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": attachments,
             "streaming": false, "createdAt": now, "updatedAt": now,
         });
         conn.execute(
@@ -626,8 +726,8 @@ impl Database {
             "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
             "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
             "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
-            "createdBy": "user", "creationSource": "web", "type": "user_message", "messageId": message_id,
-            "inputIntent": "turn_start", "text": text, "attachments": [],
+            "createdBy":"user", "creationSource":input["creationSource"].as_str().unwrap_or("web"), "type":"user_message", "messageId": message_id,
+            "inputIntent": "turn_start", "text": text, "attachments": attachments,
         });
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
@@ -636,28 +736,33 @@ impl Database {
         let run = json!({
             "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
             "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
-            "userMessageId": message_id, "rootNodeId": root_node, "status": "running", "queuePosition": null,
-            "requestedAt": now, "startedAt": now, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
+            "userMessageId": message_id, "rootNodeId": root_node, "status": status, "queuePosition": (status == "queued").then_some(ordinal),
+            "requestedAt": now, "startedAt": started_at, "freshContext": input["freshContext"] == true, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, 'codex', 'running', ?4, ?5, 'codex')",
-            params![run_id, thread_id, ordinal, now, run.to_string()],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, 'codex', ?4, ?5, ?6, ?7)",
+            params![run_id, thread_id, ordinal, status, now, run.to_string(), provider_instance],
         ).map_err(|e| e.to_string())?;
         let node = json!({
             "id": root_node, "threadId": thread_id, "runId": run_id, "parentNodeId": null, "rootNodeId": root_node,
-            "kind": "root_turn", "status": "running", "countsForRun": true, "providerThreadId": null, "providerTurnId": null,
-            "nativeItemRef": null, "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": now, "completedAt": null,
+            "kind": "root_turn", "status": if status == "running" { "running" } else { "pending" }, "countsForRun": true, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": started_at, "completedAt": null,
         });
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, started_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?1, 'root_turn', 'running', ?4, ?5)",
-            params![root_node, thread_id, run_id, now, node.to_string()],
-        );
-        let _ = conn.execute(
+        conn.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, started_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?1, 'root_turn', ?4, ?5, ?6)",
+            params![root_node, thread_id, run_id, node["status"].as_str(), started_at, node.to_string()],
+        ).map_err(|error| error.to_string())?;
+        conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
             params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
-        );
-        let seq = Self::append_thread_event(&conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
-        Ok((seq, ordinal, run_id))
+        ).map_err(|error| error.to_string())?;
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET updated_at=?2,
+                 payload_json=json_set(payload_json,'$.updatedAt',?2) WHERE thread_id=?1",
+            params![thread_id,now],
+        ).map_err(|error| error.to_string())?;
+        let seq = Self::append_thread_event(conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
+        Ok((seq, run_id))
     }
 
     /// Stores the assistant reply, completes the run and bumps item counts.
@@ -669,7 +774,14 @@ impl Database {
         status: &str,
         now: &str,
     ) -> Result<i64, String> {
-        let conn = self.conn.lock().unwrap();
+        let mut connection = self.conn.lock().unwrap();
+        let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let active: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND run_id = ?2 AND status IN ('starting','running','waiting'))",
+            params![thread_id, run_id], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if !active { return crate::orchestration_commands::sequence(&conn).map_err(|error| error.to_string()); }
         let message_id = format!("message:rs3:{}", uuid::Uuid::new_v4());
         let root_node: Option<String> = conn
             .query_row(
@@ -727,8 +839,8 @@ impl Database {
         }
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1",
-                params![thread_id],
+                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND run_id = ?2",
+                params![thread_id, run_id],
                 |r| r.get(0),
             )
             .unwrap_or(0);
@@ -740,7 +852,10 @@ impl Database {
             "UPDATE orchestration_v2_projection_threads SET updated_at = ?2, payload_json = json_set(payload_json, '$.updatedAt', ?2) WHERE thread_id = ?1",
             params![thread_id, now],
         );
-        Self::append_thread_event(&conn, thread_id, "message.updated", "", now, &message).map_err(|e| e.to_string())
+        let sequence = Self::append_thread_event(&conn, thread_id, "message.updated", "", now, &message)
+            .map_err(|error| error.to_string())?;
+        conn.commit().map_err(|error| error.to_string())?;
+        Ok(sequence)
     }
 
     /// Provider thread id (native codex thread) remembered for a thread, if any.
@@ -765,51 +880,6 @@ impl Database {
             "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id = ?2 WHERE thread_id = ?1",
             params![thread_id, format!("rs3-native:{native}")],
         );
-    }
-
-    /// Simple thread metadata commands: archive, unarchive, delete, rename, visit, settle, unsettle, pin, unpin.
-    pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
-        let kind = cmd.get("type").and_then(Value::as_str).unwrap_or("");
-        let thread_id = cmd.get("threadId").and_then(Value::as_str).ok_or("threadId is required")?.to_string();
-        let command_id = cmd.get("commandId").and_then(Value::as_str).unwrap_or("").to_string();
-        let conn = self.conn.lock().unwrap();
-        let err = |e: rusqlite::Error| e.to_string();
-        match kind {
-            "thread.archive" => {
-                conn.execute("UPDATE orchestration_v2_projection_threads SET archived_at = ?2, payload_json = json_set(payload_json, '$.archivedAt', ?2) WHERE thread_id = ?1", params![thread_id, now]).map_err(err)?;
-            }
-            "thread.unarchive" => {
-                conn.execute("UPDATE orchestration_v2_projection_threads SET archived_at = NULL, payload_json = json_set(payload_json, '$.archivedAt', NULL) WHERE thread_id = ?1", params![thread_id]).map_err(err)?;
-            }
-            "thread.delete" => {
-                conn.execute("UPDATE orchestration_v2_projection_threads SET deleted_at = ?2, payload_json = json_set(payload_json, '$.deletedAt', ?2) WHERE thread_id = ?1", params![thread_id, now]).map_err(err)?;
-            }
-            "thread.metadata.update" => {
-                if let Some(title) = cmd.get("title").and_then(Value::as_str) {
-                    conn.execute("UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, payload_json = json_set(payload_json, '$.title', ?2, '$.updatedAt', ?3) WHERE thread_id = ?1", params![thread_id, title, now]).map_err(err)?;
-                }
-            }
-            "thread.visit" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.lastVisitedAt', ?2) WHERE thread_id = ?1", params![thread_id, now]);
-            }
-            "thread.settle" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.settledOverride', 'settled', '$.settledAt', ?2) WHERE thread_id = ?1", params![thread_id, now]);
-            }
-            "thread.unsettle" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.settledOverride', NULL, '$.settledAt', NULL) WHERE thread_id = ?1", params![thread_id]);
-            }
-            "thread.pin" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pinnedAt', ?2) WHERE thread_id = ?1", params![thread_id, now]);
-            }
-            "thread.unpin" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pinnedAt', NULL) WHERE thread_id = ?1", params![thread_id]);
-            }
-            "thread.stop" => {
-                let _ = conn.execute("UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE thread_id = ?1 AND status IN ('preparing','queued','starting','running','waiting')", params![thread_id]);
-            }
-            _ => {}
-        }
-        Self::append_thread_event(&conn, &thread_id, kind, &command_id, now, cmd).map_err(err)
     }
 
     /// Project roots and thread worktrees, used to bound which files asset URLs may serve.
