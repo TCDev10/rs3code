@@ -8,6 +8,7 @@ mod assets;
 mod auth;
 mod bootstrap;
 mod db;
+mod discovered;
 mod http;
 mod rpc;
 mod settings;

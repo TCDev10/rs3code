@@ -350,11 +350,32 @@ fn handle_request(
             streams.insert(id, tokio::spawn(async {}));
         }
         "subscribeDiscoveredLocalServers" => {
-            let _ = tx.send(chunk(
-                &id,
-                vec![json!({ "servers": [], "scannedAt": crate::auth::iso(crate::auth::now_ms()) })],
-            ));
-            streams.insert(id, tokio::spawn(async {}));
+            let configured: Vec<String> = payload
+                .get("configuredUrls")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default();
+            let state2 = state.clone();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                let mut last: Option<Value> = None;
+                loop {
+                    let snapshot = crate::discovered::scan(&state2.terminals, &configured).await;
+                    let servers = snapshot.get("servers").cloned();
+                    if last != servers {
+                        last = servers;
+                        if tx2.send(chunk(&id2, vec![snapshot])).is_err() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    if tx2.is_closed() {
+                        break;
+                    }
+                }
+            });
+            streams.insert(id, handle);
         }
         "subscribeHtmlPreviewTheme" => {
             // Stay open without emitting until this area is implemented.
