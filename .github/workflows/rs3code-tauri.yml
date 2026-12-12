@@ -36,7 +36,8 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev
+            librsvg2-dev \
+            libfuse2t64
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -61,4 +62,6 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
 
       - name: Build Tauri app
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: pnpm run build:desktop:tauri
