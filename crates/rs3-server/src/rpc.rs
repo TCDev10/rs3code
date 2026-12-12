@@ -278,6 +278,54 @@ fn handle_request(
                 json!({ "versionControlSystems": [], "sourceControlProviders": [] }),
             ));
         }
+        "projects.readFile" => {
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let rel = payload.get("relativePath").and_then(Value::as_str).unwrap_or("");
+            let allow_missing = payload.get("allowMissing").and_then(Value::as_bool) == Some(true);
+            let path = {
+                let rp = std::path::Path::new(rel);
+                if rp.is_absolute() { rp.to_path_buf() } else { std::path::Path::new(cwd).join(rp) }
+            };
+            const MAX: usize = 1024 * 1024;
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let truncated = bytes.len() > MAX;
+                    let slice = if truncated { &bytes[..MAX] } else { &bytes[..] };
+                    let _ = tx.send(success(&id, json!({
+                        "relativePath": rel,
+                        "contents": String::from_utf8_lossy(slice),
+                        "byteLength": bytes.len(),
+                        "truncated": truncated,
+                        "exists": true,
+                    })));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+                    let _ = tx.send(success(&id, json!({
+                        "relativePath": rel,
+                        "contents": "",
+                        "byteLength": 0,
+                        "truncated": false,
+                        "exists": false,
+                    })));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, format!("cannot read {}: {e}", path.display())));
+                }
+            }
+        }
+        "preview.list" => {
+            let _ = tx.send(success(&id, json!({ "sessions": [], "serverEpoch": "rs3-server", "revision": 0 })));
+        }
+        "peerLinks.names" => {
+            let _ = tx.send(success(&id, json!({ "links": [] })));
+        }
+        "server.getProviderRuntimeModeLimits" => {
+            let _ = tx.send(success(&id, json!({ "limits": [] })));
+        }
+        "subscribeTerminalMetadata" | "subscribeVcsStatus" | "subscribeHtmlPreviewTheme" => {
+            // Stay open without emitting until these areas are implemented.
+            streams.insert(id, tokio::spawn(async {}));
+        }
         "orchestration.getArchivedShellSnapshot" => {
             let _ = tx.send(success(
                 &id,
