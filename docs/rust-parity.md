@@ -422,13 +422,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | provider-session.detach | partial | Removes the binding, clears its owned resume ID and interrupts the matching local turn. Shared-session last-binding retirement remains. |
 | provider.switch | partial | Resumes provider-specific history and supplies transcript changes since that provider last ran. Provider account isolation and shared session retirement remain. |
 | queue.resume | partial | Persists queue release and recovers eligible queued runs after restart. Provider-account limits and cross-provider delivery remain. |
-| queue_after_active | partial | Orders local queued messages after an active turn. Provider-specific queue delivery and recovery reconciliation remain. |
+| queue_after_active | partial | Preserves queue order across preparation, active turns and recovery, and observes recorded usage limits. Provider-specific queue delivery remains. |
 | queued-message.promote-to-steer | partial | Restores the original queue entry on native rejection or loss of the active turn. Provider-specific steering fallback remains. |
 | queued-run.cancel                              | partial     | Cancels the queued run and root node; attachment cleanup and delivery reconciliation remain                                 |
 | queued-run.edit                                | partial     | Edits queued text, attachments and model in SQLite; attachment claims and provider context rules remain                     |
 | queued-run.reorder                             | done        | Moves a queued run before another or to the tail and persists the resulting order                                           |
 | queued-run.start | partial | Starts a selected manual queued message while idle, respecting project provider settings and local usage-limit recovery. Account-level limit checks and provider-specific delivery remain. |
-| restart_active | partial | Interrupts an owned turn and moves the replacement to the front of the queue. Background-work cancellation and handoff policies remain. |
+| restart_active | partial | Atomically commits the replacement at the head of the queue and signals the active turn after commit. Background-work cancellation and handoff policies remain. |
 | run.interrupt | done | Interrupts the owning Codex or Claude turn, retires its process tree and closes active command output with optional queue hold. |
 | runtime-request.respond | partial | Delivers live approvals, elicitation and user input answers, and resolves message-backed input. Provider-specific variants and delivery recovery remain. |
 | start_immediately | partial | Starts an idle Codex or Claude turn with supported attachments. Other drivers and upload-ticket claiming remain. |

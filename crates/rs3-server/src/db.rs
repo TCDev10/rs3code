@@ -744,10 +744,28 @@ impl Database {
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
             params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
+        let restarting = status == "queued" && input["dispatchMode"]["type"] == "restart_active";
+        if restarting {
+            conn.execute(
+                "UPDATE orchestration_v2_projection_runs
+                    SET payload_json=json_set(payload_json,'$.queuePosition',MAX(1,COALESCE(json_extract(payload_json,'$.queuePosition'),ordinal))+1)
+                  WHERE thread_id=?1 AND status='queued'",[thread_id],
+            ).map_err(|error| error.to_string())?;
+            crate::orchestration_runs::set_hold(conn,thread_id,false).map_err(|error| error.to_string())?;
+        }
+        let position = if restarting {
+            Some(1)
+        } else if status == "queued" {
+            Some(conn.query_row(
+                "SELECT COALESCE(MAX(COALESCE(json_extract(payload_json,'$.queuePosition'),ordinal)),0)+1
+                 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='queued'",
+                [thread_id], |row| row.get::<_,i64>(0),
+            ).map_err(|error| error.to_string())?)
+        } else { None };
         let mut run = json!({
             "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
             "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
-            "userMessageId": message_id, "rootNodeId": root_node, "status": status, "queuePosition": (status == "queued").then_some(ordinal),
+            "userMessageId": message_id, "rootNodeId": root_node, "status": status, "queuePosition": position,
             "requestedAt": now, "startedAt": started_at, "freshContext": input["freshContext"] == true, "rs3WorkspaceStrategy":input["dispatchMode"]["workspaceStrategy"], "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
         if status == "queued" && input.get("modelSelection").is_none() {

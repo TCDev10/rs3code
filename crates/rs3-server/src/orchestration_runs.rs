@@ -164,6 +164,20 @@ pub(crate) fn set_hold(conn: &Connection, thread: &str, hold: bool) -> rusqlite:
     Ok(())
 }
 
+fn limit_holds_queue(projection: &Value, provider: &str, now: i64) -> bool {
+    let recovery = &projection["thread"]["limitRecovery"];
+    crate::orchestration_commands::epoch(&recovery["resetAt"]).is_some_and(|reset| reset > now)
+        && list(projection, "runs")
+            .iter()
+            .rev()
+            .find(|run| !run["startedAt"].is_null())
+            .is_some_and(|run| {
+                run["id"] == recovery["runId"]
+                    && run["status"] == "failed"
+                    && run["providerInstanceId"] == provider
+            })
+}
+
 fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
     let thread = required(cmd, "threadId")?;
     let kind = required(cmd, "type")?;
@@ -203,19 +217,7 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         };
         if let Some(provider) = next.and_then(|run| run["providerInstanceId"].as_str()) {
             crate::orchestration::assert_provider_enabled(state, project, provider)?;
-            let recovery = &projection["thread"]["limitRecovery"];
-            let previous = list(&projection, "runs")
-                .iter()
-                .rev()
-                .find(|run| !run["startedAt"].is_null());
-            if crate::orchestration_commands::epoch(&recovery["resetAt"])
-                .is_some_and(|reset| reset > crate::auth::now_ms())
-                && previous.is_some_and(|run| {
-                    run["id"] == recovery["runId"]
-                        && run["status"] == "failed"
-                        && run["providerInstanceId"] == provider
-                })
-            {
+            if limit_holds_queue(&projection, provider, crate::auth::now_ms()) {
                 return Err("Continue the limited thread before resuming its queue".into());
             }
         }
@@ -897,10 +899,25 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
         .as_str()
         .unwrap_or("start_immediately");
     let running = active_run(&projection);
-    let busy = running.is_some() || turns.contains_key(thread);
+    let busy = running.is_some()
+        || turns.contains_key(thread)
+        || list(&projection, "runs")
+            .iter()
+            .any(|run| run["status"] == "preparing");
     let status = match mode {
         "defer_start" => "preparing",
-        "queue_after_active" if busy || projection["thread"]["rs3QueueHeld"] == true => "queued",
+        "queue_after_active"
+            if busy
+                || projection["thread"]["rs3QueueHeld"] == true
+                || !queued_runs(&projection).is_empty()
+                || limit_holds_queue(
+                    &projection,
+                    required(selection, "instanceId")?,
+                    crate::auth::now_ms(),
+                ) =>
+        {
+            "queued"
+        }
         "start_immediately" if busy => return Err("A turn is already running".into()),
         "queue_after_active" | "start_immediately" => "running",
         "restart_active" => {
@@ -936,20 +953,14 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
     if status == "preparing" && cmd["dispatchMode"]["workspaceStrategy"].is_object() {
         crate::orchestration_prepare::start(state, thread, &run, &run);
     } else if mode == "restart_active" {
-        let conn = state.db.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.queuePosition',
-               CASE WHEN run_id=?2 THEN 1 ELSE MAX(1,COALESCE(json_extract(payload_json,'$.queuePosition'),ordinal))+1 END)
-             WHERE thread_id=?1 AND status='queued'",
-            params![thread,run],
-        ).map_err(error)?;
-        set_hold(&conn, thread, false).map_err(error)?;
-        drop(conn);
         if let Some(stop) = turns.get_mut(thread).and_then(|turn| turn.stop.take()) {
             let _ = stop.send(());
         }
     }
     publish(state, thread, seq);
+    if mode == "queue_after_active" && status == "queued" && !busy {
+        let _ = resume_next(state, thread, &mut turns, &now());
+    }
     Ok(seq)
 }
 
@@ -1179,6 +1190,13 @@ fn resume_next(
         return Ok(());
     }
     if let Some(run) = queued_runs(&projection).first() {
+        if limit_holds_queue(
+            &projection,
+            required(run, "providerInstanceId")?,
+            crate::auth::now_ms(),
+        ) {
+            return Ok(());
+        }
         crate::orchestration::assert_provider_enabled(
             state,
             required(&projection["thread"], "projectId")?,
@@ -1413,6 +1431,44 @@ pub(crate) fn force_stop(state: &Arc<AppState>, input: &Value) -> Result<Value, 
 mod tests {
     use super::*;
     use crate::db::Database;
+
+    #[test]
+    fn restart_commits_queue_head_and_release_with_the_message() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","runtimeMode":"full-access",
+            "interactionMode":"default","providerInstanceId":"codex","updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let (_, first) = db
+            .add_user_message("t", "m1", &json!({"text":"First"}), "first", "queued", now)
+            .unwrap();
+        set_hold(&db.conn.lock().unwrap(), "t", true).unwrap();
+        let (_, replacement) = db
+            .add_user_message(
+                "t",
+                "m2",
+                &json!({"text":"Replace",
+            "dispatchMode":{"type":"restart_active"}}),
+                "replacement",
+                "queued",
+                now,
+            )
+            .unwrap();
+        let (_, last) = db
+            .add_user_message("t", "m3", &json!({"text":"Last"}), "last", "queued", now)
+            .unwrap();
+        let projection = db.thread_projection("t").unwrap();
+        let ids: Vec<_> = queued_runs(&projection)
+            .iter()
+            .map(|run| run["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![replacement, first, last]);
+        assert_eq!(projection["thread"]["rs3QueueHeld"], false);
+    }
 
     #[test]
     fn queued_edits_and_stop_keep_run_and_message_records_consistent() {
