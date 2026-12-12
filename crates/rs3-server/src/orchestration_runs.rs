@@ -238,9 +238,6 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         let mut retry = None;
         if kind == "queue.resume" {
             set_hold(&tx, thread, false).map_err(error)?;
-            if active_run(&projection).is_none() && !turns.contains_key(thread) {
-                start = queued.first().copied();
-            }
         } else {
             let run_id = required(cmd, "runId")?;
             let position = queued.iter().position(|run| run["id"] == run_id);
@@ -464,6 +461,9 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         crate::orchestration_prepare::start(state, thread, run, command);
     }
     publish(state, thread, finished.0);
+    if kind == "queue.resume" && !turns.contains_key(thread) {
+        let _ = resume_next(state, thread, &mut turns, &time);
+    }
     drop(turns);
     if matches!(kind, "queue.resume" | "queued-run.cancel") {
         crate::orchestration_delegation::reconcile_pending(state, Some(thread));
@@ -1189,7 +1189,40 @@ fn resume_next(
     {
         return Ok(());
     }
-    if let Some(run) = queued_runs(&projection).first() {
+    for run in queued_runs(&projection) {
+        let stale_watch = list(&projection, "messages")
+            .iter()
+            .find(|message| message["id"] == run["userMessageId"])
+            .is_some_and(|message| {
+                !crate::orchestration_pull_watch::queued_wake_is_current(
+                    &projection["thread"],
+                    message,
+                )
+            });
+        if stale_watch {
+            let seq = {
+                let mut conn = state.db.conn.lock().unwrap();
+                let tx = conn.transaction().map_err(error)?;
+                update_run(&tx, run, "cancelled", time).map_err(error)?;
+                let mut cancelled = run.clone();
+                cancelled["status"] = json!("cancelled");
+                cancelled["completedAt"] = json!(time);
+                cancelled["queuePosition"] = Value::Null;
+                let seq = crate::db::Database::append_thread_event(
+                    &tx,
+                    thread,
+                    "run.updated",
+                    "",
+                    time,
+                    &cancelled,
+                )
+                .map_err(error)?;
+                tx.commit().map_err(error)?;
+                seq
+            };
+            publish(state, thread, seq);
+            continue;
+        }
         if limit_holds_queue(
             &projection,
             required(run, "providerInstanceId")?,
@@ -1224,6 +1257,7 @@ fn resume_next(
         };
         spawn(state, thread, required(run, "id")?, turns)?;
         publish(state, thread, seq);
+        break;
     }
     Ok(())
 }

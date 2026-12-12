@@ -458,7 +458,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.pull-request.link | partial | Preserves legacy branch links and matches GitCafe, TanStack Source, GitLab, Bitbucket and Azure DevOps aliases. Custom forge authority resolution remains. |
 | thread.pull-request.sync | done | Guards workspace, branch, legacy links and thread sequence before applying discovery and replacing the matching legacy link. |
 | thread.pull-request.unlink | partial | Folds known forge aliases and preserves branch and stack tombstones. Custom forge authority resolution remains. |
-| thread.pull-request.watch                      | partial     | Stores pull request watch state and its resume watermark; host monitoring and wake delivery remain                          |
+| thread.pull-request.watch | partial | Polls GitHub CLI checks, merge state and conflicts, and creates guarded, durable wake messages. Review comments, merge queues and other forge transports remain. |
 | thread.runtime-mode.set                        | done        | Updates the thread projection and indexed runtime mode                                                                      |
 | thread.settle                                  | done        | applied to the projection                                                                                                   |
 | thread.snooze | partial | Validates the wake time, blocks pending approvals and permits queued work held behind a recorded usage limit. Queue recovery handles expiry; provider-specific limit effects remain. |

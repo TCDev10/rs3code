@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub fn router(state: Arc<AppState>) -> Router {
     crate::orchestration_recovery::start(&state);
+    crate::orchestration_pull_watch::start(&state);
     crate::orchestration_settlement::start(&state);
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
