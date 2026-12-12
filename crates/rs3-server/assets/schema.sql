@@ -151,10 +151,6 @@ CREATE VIRTUAL TABLE orchestration_v2_message_search USING fts5(
       contentless_delete = 1,
       tokenize = 'trigram remove_diacritics 1'
     );
-CREATE TABLE 'orchestration_v2_message_search_config'(k PRIMARY KEY, v) WITHOUT ROWID;
-CREATE TABLE 'orchestration_v2_message_search_data'(id INTEGER PRIMARY KEY, block BLOB);
-CREATE TABLE 'orchestration_v2_message_search_docsize'(id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER);
-CREATE TABLE 'orchestration_v2_message_search_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
 CREATE TABLE orchestration_v2_projection_checkpoint_scopes (
       scope_id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL,
@@ -551,7 +547,6 @@ CREATE TABLE scheduled_tasks (
       last_run_error TEXT,
       run_count INTEGER NOT NULL
     , webhook_token TEXT, webhook_secret TEXT, last_run_webhook_delivery_id TEXT, thread_mode TEXT NOT NULL DEFAULT 'new_thread', pending_outcome_thread_id TEXT, pending_outcome_message_id TEXT, gate_script TEXT);
-CREATE TABLE sqlite_sequence(name,seq);
 CREATE TABLE task_folders (
       root TEXT PRIMARY KEY,
       real_root TEXT NOT NULL,
