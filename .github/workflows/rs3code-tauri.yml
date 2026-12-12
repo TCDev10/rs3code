@@ -61,7 +61,10 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri -> target
 
-      - name: Build Tauri app
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
+      - name: Build Tauri app (Linux deb/rpm)
+        if: matrix.os == 'ubuntu-24.04'
+        run: node apps/desktop/scripts/run-tauri.mjs build --bundles deb,rpm
+
+      - name: Build Tauri app (Windows)
+        if: matrix.os == 'windows-latest'
         run: pnpm run build:desktop:tauri

@@ -169,6 +169,7 @@ The following Electron-era features are stubbed or deferred in Phase 0:
 - Native context menu item selection (currently returns `null`)
 - Requires a host `node` (>= 22) installation at runtime (Node is not bundled inside the Tauri installer yet)
 - Legacy Electron release/preview workflows (`release-desktop.yml`, `desktop-macos-preview*.yml`) are disabled in Phase 0; Tauri CI builds run in `.github/workflows/rs3code-tauri.yml` without an automated desktop GUI smoke test yet
+- Linux AppImage bundling in CI (`.github/workflows/rs3code-tauri.yml`) is deferred because `linuxdeploy` fails on Ubuntu 24.04 runners; Linux CI currently builds `deb` and `rpm` bundles only
 
 Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
 
