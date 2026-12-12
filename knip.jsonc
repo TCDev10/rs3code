@@ -154,6 +154,16 @@
       // These workspace packages are private to this monorepo.
       "includeEntryExports": true,
     },
+    "packages/shared": {
+      "includeEntryExports": true,
+      // Desktop OAuth callback helper retained for future Tauri auth flow.
+      "ignoreIssues": { "src/codexAuthCallback.ts": ["exports"] },
+    },
+    "packages/ssh": {
+      "includeEntryExports": true,
+      // Loopback SSH bridge helper retained for future Tauri SSH support.
+      "ignoreIssues": { "src/tunnel.ts": ["exports"] },
+    },
     "packages/effect-acp": {
       "includeEntryExports": true,
       "entry": ["test/fixtures/*.ts"],

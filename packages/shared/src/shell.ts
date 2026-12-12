@@ -171,7 +171,7 @@ function trimNonEmpty(value: string | null | undefined): string | undefined {
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function readUserLoginShell(): string | undefined {
+function readUserLoginShell(): string | undefined {
   try {
     return trimNonEmpty(NodeOS.userInfo().shell);
   } catch {
@@ -346,7 +346,7 @@ export function buildEnvironmentCaptureCommand(
 }
 
 // Process first so profile prepends win; User and Machine add dirs missing from the launch snapshot.
-export function windowsEnvironmentValueCommand(name: string): string {
+function windowsEnvironmentValueCommand(name: string): string {
   if (name === "PATH") {
     return (
       "$value = (@(" +
@@ -1500,7 +1500,7 @@ interface PathSetupInput {
  * PATH for new zsh, bash, or fish terminals, so it never shadows another `t3`. Undefined on Windows (writing PATH there would flatten the registry's
  * `%VAR%` entries), for other shells, macOS bash, or unsafe paths.
  */
-export function pathSetup(
+function pathSetup(
   input: PathSetupInput,
 ): { readonly file: string; readonly line: string } | undefined {
   // A relative folder on PATH would follow the working directory into any checkout.
