@@ -216,16 +216,16 @@ async fn run_codex(
     if let Some(model) = model {
         cmd.arg("-m").arg(model);
     }
-    match runtime_mode {
-        "full-access" => {
-            cmd.arg("-s").arg("danger-full-access");
-        }
-        "read-only" => {
-            cmd.arg("-s").arg("read-only");
-        }
-        _ => {
-            cmd.arg("-s").arg("workspace-write");
-        }
+    let sandbox = match runtime_mode {
+        "full-access" => "danger-full-access",
+        "read-only" => "read-only",
+        _ => "workspace-write",
+    };
+    if native.is_some() {
+        // codex exec resume does not accept -s; set the sandbox through config.
+        cmd.arg("-c").arg(format!("sandbox_mode=\"{sandbox}\""));
+    } else {
+        cmd.arg("-s").arg(sandbox);
     }
     cmd.arg(text);
     cmd.current_dir(cwd);
@@ -265,10 +265,17 @@ async fn run_codex(
             return Err(msg.to_string());
         }
     }
+    let mut stderr_text = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use tokio::io::AsyncReadExt;
+        let _ = err.read_to_string(&mut stderr_text).await;
+    }
     let status = child.wait().await.map_err(|e| e.to_string())?;
     if reply.is_empty() {
         if !status.success() {
-            return Err(format!("codex exited with {status}"));
+            let detail = stderr_text.trim();
+            let detail = if detail.len() > 400 { &detail[detail.len() - 400..] } else { detail };
+            return Err(if detail.is_empty() { format!("codex exited with {status}") } else { format!("codex exited with {status}: {detail}") });
         }
         reply = "(no reply)".to_string();
     }
