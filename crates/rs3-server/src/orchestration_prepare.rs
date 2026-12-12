@@ -55,6 +55,52 @@ pub(crate) fn item(
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn failure_item(
+    conn: &Connection,
+    run: &Value,
+    failure: Option<&Value>,
+    now: &str,
+    command: &str,
+) -> Result<(), String> {
+    let run_id = required(run, "id")?;
+    let thread = required(run, "threadId")?;
+    let id = format!("turn-item:rs3:prepare-error:{run_id}");
+    let sql = |error: rusqlite::Error| error.to_string();
+    let raw: Option<String> = conn.query_row(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND turn_item_id=?2",
+        params![thread,id], |row| row.get(0),
+    ).optional().map_err(sql)?;
+    let mut row: Value = match raw.as_deref() {
+        Some(raw) => serde_json::from_str(raw).map_err(|error| error.to_string())?,
+        None if failure.is_none() => return Ok(()),
+        None => json!({"id":id,"threadId":thread,"runId":run_id,"nodeId":run["rootNodeId"],
+            "ordinal":Database::next_turn_ordinal(conn,thread),"type":"error","title":"Workspace preparation failed",
+            "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"startedAt":now}),
+    };
+    if let Some(failure) = failure {
+        row["failure"] = failure.clone();
+    }
+    row["status"] = json!(if failure.is_some() {
+        "failed"
+    } else {
+        "cancelled"
+    });
+    row["completedAt"] = json!(now);
+    row["updatedAt"] = json!(now);
+    if raw.is_some() {
+        conn.execute(
+            "UPDATE orchestration_v2_projection_turn_items SET status=?3,updated_at=?4,payload_json=?5
+                WHERE thread_id=?1 AND turn_item_id=?2",
+            params![thread,id,row["status"].as_str(),now,row.to_string()],
+        ).map_err(sql)?;
+    } else {
+        crate::orchestration_runtime::add_item(conn, &row)?;
+    }
+    Database::append_thread_event(conn, thread, "turn-item.updated", command, now, &row)
+        .map_err(sql)?;
+    Ok(())
+}
+
 fn script<'a>(settings: &'a Value, project: &'a Value) -> Option<&'a Value> {
     let id = project["id"].as_str()?;
     let project_scripts = &project["scripts"];
@@ -144,12 +190,11 @@ fn stage(
     }
 }
 
-async fn run_command(
+fn spawn_command(
     project: &Value,
     path: &str,
     command: &str,
-    stop: &mut oneshot::Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(tokio::process::Child, crate::threads::TurnProcessTree), String> {
     let shell = if cfg!(windows) {
         "powershell.exe"
     } else {
@@ -172,11 +217,18 @@ async fn run_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     child.process_group(0);
-    let mut child = child
+    let child = child
         .spawn()
         .map_err(|_| "Could not start the project setup script")?;
     let tree = crate::threads::TurnProcessTree::attach(&child)
         .map_err(|_| "Could not manage the setup script process")?;
+    Ok((child, tree))
+}
+
+async fn wait_command(
+    (mut child, tree): (tokio::process::Child, crate::threads::TurnProcessTree),
+    stop: &mut oneshot::Receiver<()>,
+) -> Result<(), String> {
     let result = tokio::select! {
         result = child.wait() => match result {
             Ok(status) if status.success() => Ok(()),
@@ -275,6 +327,7 @@ pub(crate) fn start(state: &Arc<AppState>, thread: &str, run: &str, ticket: &str
             .await
             .unwrap_or_else(|_| Err("Workspace preparation could not finish".into()))
         };
+        let mut background = None;
         let result = async {
             let (project, path, action) = prepared?;
             if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -290,13 +343,16 @@ pub(crate) fn start(state: &Arc<AppState>, thread: &str, run: &str, ticket: &str
                     json!({"phase":"setup"}),
                 )?;
                 stage(&state, &thread, &run, &ticket, "script")?;
-                run_command(
+                let process = spawn_command(
                     &project,
                     path.as_str().ok_or("Workspace path is unavailable")?,
                     required(&action, "command")?,
-                    &mut stop,
-                )
-                .await?;
+                )?;
+                if action["async"] == false {
+                    wait_command(process, &mut stop).await?;
+                } else {
+                    background = Some(process);
+                }
             }
             stage(&state, &thread, &run, &ticket, "ready")?;
             command(
@@ -309,6 +365,15 @@ pub(crate) fn start(state: &Arc<AppState>, thread: &str, run: &str, ticket: &str
             )
         }
         .await;
+        if result.is_ok() {
+            if let Some(process) = background {
+                if let Err(message) = wait_command(process, &mut stop).await {
+                    if matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                        record_background_failure(&state, &thread, &run, &message);
+                    }
+                }
+            }
+        }
         {
             let mut jobs = state.turns.preparations.lock().unwrap();
             if jobs.get(&run).is_some_and(|(active, _)| active == &ticket) {
@@ -330,9 +395,79 @@ pub(crate) fn start(state: &Arc<AppState>, thread: &str, run: &str, ticket: &str
     });
 }
 
+fn record_background_failure(state: &AppState, thread: &str, run: &str, message: &str) {
+    let Some(projection) = state.db.thread_projection(thread) else {
+        return;
+    };
+    let Some(run) = list(&projection, "runs")
+        .iter()
+        .find(|row| row["id"] == run)
+    else {
+        return;
+    };
+    let failure = json!({"class":"unknown","code":"workspace_preparation_failed","message":message,"retryable":false});
+    let result = {
+        let mut conn = state.db.conn.lock().unwrap();
+        conn.transaction()
+            .map_err(|error| error.to_string())
+            .and_then(|tx| {
+                failure_item(&tx, run, Some(&failure), &crate::threads::now(), "")?;
+                let sequence = crate::orchestration_commands::sequence(&tx)
+                    .map_err(|error| error.to_string())?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(sequence)
+            })
+    };
+    if let Ok(sequence) = result {
+        crate::threads::publish_shell(state, thread, sequence);
+        crate::threads::publish_thread(state, thread);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_retires_the_failure_card_without_changing_its_position() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","runtimeMode":"full-access",
+            "interactionMode":"default","providerInstanceId":"codex","updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let (_, run) = db
+            .add_user_message(
+                "t",
+                "m",
+                &json!({"text":"Start"}),
+                "start",
+                "preparing",
+                now,
+            )
+            .unwrap();
+        let project = db.thread_projection("t").unwrap();
+        let record = &project["runs"][0];
+        let id = format!("turn-item:rs3:prepare-error:{run}");
+        let failure = json!({"class":"unknown","code":"workspace_preparation_failed","message":"setup failed","retryable":true});
+        failure_item(
+            &db.conn.lock().unwrap(),
+            record,
+            Some(&failure),
+            now,
+            "fail",
+        )
+        .unwrap();
+        let first = db.turn_item("t", &id).unwrap().unwrap();
+        assert_eq!(first["status"], "failed");
+        failure_item(&db.conn.lock().unwrap(), record, None, now, "retry").unwrap();
+        let second = db.turn_item("t", &id).unwrap().unwrap();
+        assert_eq!(second["status"], "cancelled");
+        assert_eq!(second["ordinal"], first["ordinal"]);
+    }
+
     #[test]
     fn setup_script_respects_project_settings() {
         let project = json!({"id":"p","scripts":[{"id":"local","runOnWorktreeCreate":true}]});

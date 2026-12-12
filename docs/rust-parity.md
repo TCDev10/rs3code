@@ -17,7 +17,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 18   | 13      | 15         | 228     |
 | HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 28   | 37      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 29   | 36      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
 | Feature areas                                          | 24    | 0    | 3       | 7          | 14      |
@@ -408,17 +408,17 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Command                                        | Rust status | Notes                                                                                                                       |
 | ---------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
 | checkpoint.rollback | partial | Restores scoped Git worktrees with guards and rewinds Codex history when native IDs are available. Other native rollback and legacy checkpoint recovery remain. |
-| defer_start | partial | Persists the workspace strategy and preparation card. Setup scripts run in the workspace; terminal integration and asynchronous setup parity remain. |
+| defer_start | partial | Persists the workspace strategy and preparation card and runs the configured setup script in synchronous or asynchronous mode. Setup terminal integration remains. |
 | delegated_task.completion-delivery.acknowledge | partial | Records observations idempotently and updates or cancels an outstanding notification for the cohort. Cross-environment delivery remains. |
 | delegated_task.completion-delivery.dispose | partial | Disposes the task result and removes it from the queued cohort notification. Cross-environment delivery remains. |
 | delegated_task.request | partial | Atomically creates child thread, task and first queued turn for Codex or Claude. Provider-wide delivery cohort coordination remains. |
 | delegated_task.wake-policy | partial | Reconciles pending results and combines them with the current queued cohort notification. Cross-environment delivery remains. |
 | message.dispatch | partial | Starts, queues, steers and restarts local Codex and Claude turns with stored attachments. Other provider runtimes and upload-ticket claim semantics remain. |
 | notification.delivery.accept | partial | Correlates acceptance by cohort generation and ignores obsolete delivery hosts. Full notification turn-item parity remains. |
-| prepared-run.fail | partial | Persists failure and completes the preparation card. The separate TypeScript failure card and repair hooks remain. |
+| prepared-run.fail | partial | Persists the failure, completes the preparation card and displays a separate error card. TypeScript workspace repair hooks remain. |
 | prepared-run.progress | done | Persists worktree and setup phases and updates the preparation card. |
-| prepared-run.release | partial | Releases a prepared run after its workspace and setup complete, respecting the held queue. Asynchronous setup remains. |
-| prepared-run.retry | partial | Retries a failed or stopped preparation on the same run with a new attempt guard. Setup terminal and worktree repair integration remain. |
+| prepared-run.release | done | Releases the run after workspace provisioning and synchronous setup, or when asynchronous setup starts. Preserves the held queue and keeps asynchronous setup cancellable. |
+| prepared-run.retry | partial | Retries the same failed or stopped run with a new attempt guard and retires the previous error card. Setup terminal and worktree repair integration remain. |
 | provider-session.detach | partial | Removes the binding, clears its owned resume ID and interrupts the matching local turn. Shared-session last-binding retirement remains. |
 | provider.switch | partial | Resumes provider-specific history and supplies transcript changes since that provider last ran. Provider account isolation and shared session retirement remain. |
 | queue.resume | partial | Persists queue release and recovers eligible queued runs after restart. Provider-account limits and cross-provider delivery remain. |
@@ -461,7 +461,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.pull-request.watch                      | partial     | Stores pull request watch state and its resume watermark; host monitoring and wake delivery remain                          |
 | thread.runtime-mode.set                        | done        | Updates the thread projection and indexed runtime mode                                                                      |
 | thread.settle                                  | done        | applied to the projection                                                                                                   |
-| thread.snooze                                  | partial     | Stores a future snooze and rejects blocked threads; lacks provider limit exceptions and scheduled wake behavior             |
+| thread.snooze | partial | Validates the wake time, blocks pending approvals and permits queued work held behind a recorded usage limit. Queue recovery handles expiry; provider-specific limit effects remain. |
 | thread.stop | partial | Holds the queue, interrupts the owned provider process, closes output and can cascade to app-owned child threads. Shared-session and other provider teardown remain. |
 | thread.tag.set                                 | done        | Adds or removes a tag idempotently without changing activity                                                                |
 | thread.title.regeneration.complete             | done        | Accepts matching regeneration results and stores their outcome and completion time                                          |

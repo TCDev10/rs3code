@@ -318,6 +318,13 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                             let failure = &cmd["failure"];
                             required(failure, "message")?;
                             required(failure, "class")?;
+                            crate::orchestration_prepare::failure_item(
+                                &tx,
+                                &record,
+                                Some(failure),
+                                &time,
+                                command,
+                            )?;
                             record["failure"] = failure.clone();
                             record["status"] = json!("failed");
                             record["completedAt"] = json!(time);
@@ -348,6 +355,9 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                             record["completedAt"] = Value::Null;
                             record["rs3PreparationStage"] = Value::Null;
                             record["rs3PreparationAttempt"] = json!(command);
+                            crate::orchestration_prepare::failure_item(
+                                &tx, &record, None, &time, command,
+                            )?;
                             record.as_object_mut().unwrap().remove("failure");
                             set_hold(&tx, thread, false).map_err(error)?;
                             update_run(&tx, &record, "preparing", &time).map_err(error)?;
@@ -1013,8 +1023,11 @@ fn spawn(
     let mut args =
         crate::threads::ProviderTurn::new(state, &projection["thread"], record, message, &context);
     if (args.native.is_none() || args.last_seen_run.is_some()) && record["freshContext"] != true {
-        let history = previous_conversation(&projection, record["ordinal"].as_u64().unwrap_or_default(),
-            args.last_seen_run.unwrap_or_default());
+        let history = previous_conversation(
+            &projection,
+            record["ordinal"].as_u64().unwrap_or_default(),
+            args.last_seen_run.unwrap_or_default(),
+        );
         if !history.is_empty() {
             args.text = format!(
                 "Prior conversation in this thread:\n\n{history}\n\n{}",
@@ -1263,23 +1276,28 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
         tx.commit().map_err(error)?;
         seq
     };
-    let signalled = if let Some(run) = run {
-        if let Some(stop) = run["id"]
+    let mut signalled = false;
+    let mut preparations = state.turns.preparations.lock().unwrap();
+    for record in list(&projection, "runs") {
+        if let Some(id) = record["id"]
             .as_str()
-            .and_then(|id| state.turns.preparations.lock().unwrap().remove(id))
+            .filter(|id| hold || requested == Some(*id))
         {
-            stop.1.send(()).is_ok()
-        } else if turns.get(thread).is_some_and(|turn| run["id"] == turn.run) {
-            turns
-                .get_mut(thread)
-                .and_then(|turn| turn.stop.take())
-                .is_some_and(|stop| stop.send(()).is_ok())
-        } else {
-            false
+            if let Some((_, stop)) = preparations.remove(id) {
+                signalled |= stop.send(()).is_ok();
+            }
         }
-    } else {
-        false
-    };
+    }
+    drop(preparations);
+    if let Some(run) = run {
+        if let Some(stop) = turns
+            .get_mut(thread)
+            .filter(|turn| run["id"] == turn.run)
+            .and_then(|turn| turn.stop.take())
+        {
+            signalled |= stop.send(()).is_ok();
+        }
+    }
     publish(state, thread, seq);
     if !hold && !signalled && !turns.contains_key(thread) {
         resume_next(state, thread, &mut turns, &time)?;

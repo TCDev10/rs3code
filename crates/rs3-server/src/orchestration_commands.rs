@@ -995,6 +995,9 @@ impl Database {
             if time <= current {
                 return Err("Snooze wake time must be in the future".into());
             }
+            if !thread["archivedAt"].is_null() {
+                return Err("Thread is archived".into());
+            }
             let blocked: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
                      WHERE thread_id=?1 AND status='pending' AND kind!='user_input')
@@ -1002,8 +1005,18 @@ impl Database {
                      JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId')
                      WHERE r.thread_id=?1 AND r.status='queued' AND json_extract(m.payload_json,'$.notification') IS NULL
                      AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL
-                     AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL)",
-                [id],|row| row.get(0),
+                     AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
+                     AND NOT (
+                        COALESCE(julianday(json_extract(?2,'$.resetAt')) > julianday(?3),0)
+                        AND EXISTS(SELECT 1 FROM (
+                            SELECT run_id,status,provider_instance_id FROM orchestration_v2_projection_runs
+                            WHERE thread_id=?1 AND json_extract(payload_json,'$.startedAt') IS NOT NULL
+                            ORDER BY ordinal DESC LIMIT 1
+                        ) latest WHERE latest.status='failed'
+                           AND latest.run_id=json_extract(?2,'$.runId')
+                           AND latest.provider_instance_id=r.provider_instance_id)
+                     ))",
+                params![id,thread["limitRecovery"].to_string(),now],|row| row.get(0),
             ).map_err(sql)?;
             if blocked {
                 return Err("Thread has a pending approval or queued run".into());
