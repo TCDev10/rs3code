@@ -20,6 +20,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
         while let Some(out) = rx.recv().await {
             match out {
                 Out::Text(text) => {
+                    eprintln!("[rs3-server] ws send {}", text.chars().take(400).collect::<String>());
                     if sink.send(Message::Text(text.into())).await.is_err() {
                         break;
                     }
