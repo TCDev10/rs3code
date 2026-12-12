@@ -20,6 +20,8 @@ pub struct AppState {
     pub shell_changes: tokio::sync::broadcast::Sender<Value>,
     /// Thread stream updates: (thread id, stream item).
     pub thread_changes: tokio::sync::broadcast::Sender<(String, Value)>,
+    /// Bumped when a client asks to refresh git status; VCS streams re-send.
+    pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     config_template: Value,
     environment_template: Value,
 }
@@ -72,6 +74,7 @@ impl AppState {
             environment_id,
             shell_changes: tokio::sync::broadcast::channel(256).0,
             thread_changes: tokio::sync::broadcast::channel(1024).0,
+            vcs_refresh: tokio::sync::broadcast::channel(16).0,
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }

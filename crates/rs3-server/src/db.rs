@@ -812,6 +812,23 @@ impl Database {
         Self::append_thread_event(&conn, &thread_id, kind, &command_id, now, cmd).map_err(err)
     }
 
+    /// Project roots and thread worktrees, used to bound which files asset URLs may serve.
+    pub fn asset_roots(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut roots = Vec::new();
+        for (sql, col) in [
+            ("SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL", 0),
+            ("SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads", 0),
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(it) = stmt.query_map([], |r| r.get::<_, Option<String>>(col)) {
+                    roots.extend(it.flatten().flatten().filter(|s| !s.is_empty()));
+                }
+            }
+        }
+        roots
+    }
+
     pub fn project_root(&self, project_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

@@ -309,9 +309,89 @@ fn handle_request(
         "server.getProviderRuntimeModeLimits" => {
             let _ = tx.send(success(&id, json!({ "limits": [] })));
         }
-        "subscribeTerminalMetadata" | "subscribeVcsStatus" | "subscribeHtmlPreviewTheme" => {
+        "subscribeTerminalMetadata" | "subscribeHtmlPreviewTheme" => {
             // Stay open without emitting until these areas are implemented.
+            if method == "subscribeTerminalMetadata" {
+                let _ = tx.send(chunk(&id, vec![json!({ "type": "snapshot", "terminals": [] })]));
+            }
             streams.insert(id, tokio::spawn(async {}));
+        }
+        "subscribeVcsStatus" => {
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
+            let omit = payload.get("omitWorkingTreeFiles").and_then(Value::as_bool).unwrap_or(false);
+            let (local, remote) = crate::vcs::status(&cwd, omit);
+            let _ = tx.send(chunk(&id, vec![json!({ "_tag": "snapshot", "local": local, "remote": remote })]));
+            let mut refresh = state.vcs_refresh.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                let mut last = (local, remote);
+                loop {
+                    match refresh.recv().await {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let next = crate::vcs::status(&cwd, omit);
+                            if next != last {
+                                let _ = tx2.send(chunk(&id2, vec![json!({ "_tag": "localUpdated", "local": next.0 })]));
+                                let _ = tx2.send(chunk(&id2, vec![json!({ "_tag": "remoteUpdated", "remote": next.1 })]));
+                                last = next;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                    if tx2.is_closed() {
+                        break;
+                    }
+                }
+            });
+            streams.insert(id, handle);
+        }
+        "subscribeVcsBranch" => {
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
+            let _ = tx.send(chunk(&id, vec![crate::vcs::branch(&cwd)]));
+            let mut refresh = state.vcs_refresh.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                let mut last = crate::vcs::branch(&cwd);
+                loop {
+                    match refresh.recv().await {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let next = crate::vcs::branch(&cwd);
+                            if next != last {
+                                if tx2.send(chunk(&id2, vec![next.clone()])).is_err() {
+                                    break;
+                                }
+                                last = next;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            streams.insert(id, handle);
+        }
+        "vcs.refreshStatus" => {
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".");
+            let _ = state.vcs_refresh.send(());
+            if payload.get("omitResult").and_then(Value::as_bool) == Some(true) {
+                let _ = tx.send(success(&id, json!({ "omitted": true })));
+            } else {
+                let _ = tx.send(success(&id, crate::vcs::full_status(cwd)));
+            }
+        }
+        "vcs.refreshBranch" => {
+            let _ = state.vcs_refresh.send(());
+            let _ = tx.send(success(&id, Value::Null));
+        }
+        "assets.createUrl" => {
+            match crate::assets::create_url(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
         }
         "orchestration.launchThread" => {
             match crate::threads::launch_thread(state, &payload) {
