@@ -24,6 +24,7 @@ pub struct AppState {
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub terminals: Arc<crate::terminal::Terminals>,
+    pub claude: crate::claude::Claude,
     config_template: Value,
     environment_template: Value,
 }
@@ -66,6 +67,9 @@ impl AppState {
         static_dir: Option<PathBuf>,
     ) -> Self {
         let environment_id = db.environment_id(&t3_home);
+        if db.claude_recover().is_err() {
+            eprintln!("[rs3-server] could not settle Claude runs from the previous process");
+        }
         Self {
             bootstrap,
             t3_home,
@@ -78,6 +82,7 @@ impl AppState {
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             terminals: Arc::new(crate::terminal::Terminals::new()),
+            claude: crate::claude::Claude::new(),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
@@ -188,6 +193,7 @@ impl AppState {
                 .unwrap_or_else(|| self.t3_home.join("logs"));
             obs.insert("logsDirectoryPath".into(), json!(Self::path_string(&logs)));
         }
+        self.claude.merge_config(&mut cfg);
         cfg
     }
 

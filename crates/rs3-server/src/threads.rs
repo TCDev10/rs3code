@@ -6,14 +6,12 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 pub fn now() -> String {
     iso(now_ms())
 }
 
-fn publish_shell(state: &AppState, thread_id: &str, sequence: i64) {
+pub(crate) fn publish_shell(state: &AppState, thread_id: &str, sequence: i64) {
     if let Some(shell) = state.db.thread_shell(thread_id) {
         let archived = shell.get("archivedAt").map(|v| !v.is_null()).unwrap_or(false);
         let _ = state.shell_changes.send(json!({
@@ -25,7 +23,7 @@ fn publish_shell(state: &AppState, thread_id: &str, sequence: i64) {
     }
 }
 
-fn publish_thread(state: &AppState, thread_id: &str) {
+pub(crate) fn publish_thread(state: &AppState, thread_id: &str) {
     if let Some(projection) = state.db.thread_projection(thread_id) {
         let sequence = state.db.max_sequence();
         let _ = state.thread_changes.send((
@@ -103,7 +101,7 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        start_turn(state, &thread_id, &message_id, &text, &command_id)?;
+        start_turn(state, &thread_id, message, &message_id, &text, &command_id)?;
         sequence = state.db.max_sequence();
     }
     publish_shell(state, &thread_id, sequence);
@@ -118,6 +116,7 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
 
 /// Handles orchestration.dispatchCommand.
 pub fn dispatch_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String> {
+    if let Some(result) = crate::claude::command(state, cmd) { return result; }
     let kind = cmd.get("type").and_then(Value::as_str).unwrap_or("");
     let now = now();
     if kind == "message.dispatch" {
@@ -129,7 +128,7 @@ pub fn dispatch_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, Str
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let command_id = cmd.get("commandId").and_then(Value::as_str).unwrap_or("").to_string();
-        let (sequence, _, _) = start_turn(state, &thread_id, &message_id, &text, &command_id)?;
+        let (sequence, _, _) = start_turn(state, &thread_id, cmd, &message_id, &text, &command_id)?;
         return Ok(json!({ "sequence": sequence }));
     }
     let thread_id = cmd.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
@@ -145,20 +144,22 @@ pub fn dispatch_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, Str
     Ok(json!({ "sequence": sequence }))
 }
 
-/// Records the user message and runs Codex in the background.
+/// Records the user message and starts the selected provider in the background.
 fn start_turn(
     state: &Arc<AppState>,
     thread_id: &str,
+    message: &Value,
     message_id: &str,
     text: &str,
     command_id: &str,
 ) -> Result<(i64, i64, String), String> {
-    let now = now();
-    let result = state.db.add_user_message(thread_id, message_id, text, command_id, &now)?;
-    publish_shell(state, thread_id, result.0);
-    publish_thread(state, thread_id);
     let thread = state.db.thread_payload(thread_id).ok_or("thread missing")?;
     let cwd = thread_cwd(state, &thread);
+    if let Some(result) = crate::claude::start_turn(state, &thread, cwd.clone(), message, message_id, text, command_id) { return result; }
+    let now = now();
+    let result = state.db.add_user_message(thread_id, message_id, text, command_id, &now, "codex", None)?;
+    publish_shell(state, thread_id, result.0);
+    publish_thread(state, thread_id);
     let model = thread
         .get("modelSelection")
         .and_then(|m| m.get("model"))

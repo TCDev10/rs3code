@@ -1,3 +1,7 @@
+#[path = "providers/claude/projection.rs"]
+mod claude_projection;
+pub(crate) use claude_projection::ClaudeRun;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -591,14 +595,14 @@ impl Database {
         text: &str,
         command_id: &str,
         now: &str,
+        driver: &str,
+        selection: Option<&Value>,
     ) -> Result<(i64, i64, String), String> {
         let thread = self.thread_payload(thread_id).unwrap_or(Value::Null);
-        let model_selection = thread
-            .get("modelSelection")
+        let model_selection = selection.or_else(|| thread.get("modelSelection"))
             .cloned()
             .unwrap_or_else(|| json!({ "instanceId": "codex", "model": "gpt-6-luna" }));
-        let provider_instance = thread
-            .get("providerInstanceId")
+        let provider_instance = selection.and_then(|m| m.get("instanceId")).or_else(|| thread.get("providerInstanceId"))
             .and_then(Value::as_str)
             .unwrap_or("codex")
             .to_string();
@@ -633,15 +637,18 @@ impl Database {
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
             params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
-        let run = json!({
+        let mut run = json!({
             "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
             "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
             "userMessageId": message_id, "rootNodeId": root_node, "status": "running", "queuePosition": null,
             "requestedAt": now, "startedAt": now, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
+        if driver == "claudeAgent" {
+            run["rs3ClaudeRun"] = json!(true);
+        }
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, 'codex', 'running', ?4, ?5, 'codex')",
-            params![run_id, thread_id, ordinal, now, run.to_string()],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, ?6, 'running', ?4, ?5, ?7)",
+            params![run_id, thread_id, ordinal, now, run.to_string(), driver, provider_instance],
         ).map_err(|e| e.to_string())?;
         let node = json!({
             "id": root_node, "threadId": thread_id, "runId": run_id, "parentNodeId": null, "rootNodeId": root_node,
@@ -803,6 +810,20 @@ impl Database {
             }
             "thread.unpin" => {
                 let _ = conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.pinnedAt', NULL) WHERE thread_id = ?1", params![thread_id]);
+            }
+            "thread.runtime-mode.set" | "thread.interaction-mode.set" | "thread.model-selection.set" => {
+                let (field, column) = match kind {
+                    "thread.runtime-mode.set" => ("runtimeMode", Some("runtime_mode")),
+                    "thread.interaction-mode.set" => ("interactionMode", Some("interaction_mode")),
+                    _ => ("modelSelection", None),
+                };
+                let value = cmd.get(field).ok_or("thread setting is required")?;
+                conn.execute("UPDATE orchestration_v2_projection_threads SET updated_at=?2,payload_json=json_set(payload_json,?3,json(?4),'$.updatedAt',?2) WHERE thread_id=?1",
+                    params![thread_id,now,format!("$.{field}"),value.to_string()]).map_err(err)?;
+                if let Some(column) = column {
+                    conn.execute(&format!("UPDATE orchestration_v2_projection_threads SET {column}=?2 WHERE thread_id=?1"),
+                        params![thread_id,value.as_str().ok_or("mode must be a string")?]).map_err(err)?;
+                }
             }
             "thread.stop" => {
                 let _ = conn.execute("UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE thread_id = ?1 AND status IN ('preparing','queued','starting','running','waiting')", params![thread_id]);

@@ -7,6 +7,8 @@
 mod assets;
 mod auth;
 mod bootstrap;
+#[path = "providers/claude.rs"]
+mod claude;
 mod db;
 mod discovered;
 mod http;
