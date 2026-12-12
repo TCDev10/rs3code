@@ -151,9 +151,8 @@ export function useThreadListShelfAnchor<
     const key = pendingShelf.current;
     if (key === null) return;
     pendingShelf.current = null;
-    const index = listItems.findIndex((item) => item.key === key);
-    if (index >= 0) {
-      void listRef.current?.scrollToIndex({ index, viewPosition: 0.2, animated: true });
+    if (listItems.some((item) => item.key === key)) {
+      void listRef.current?.scrollToKey({ key, viewPosition: 0.2, animated: true });
     }
   }, [listItems, listRef]);
 
