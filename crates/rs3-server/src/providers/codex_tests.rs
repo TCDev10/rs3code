@@ -246,6 +246,9 @@ async fn recorded_session_streams_waits_for_responses_and_controls_the_native_tu
         resumed.initialize().await;
         let native_resume=resumed.request("thread/resume").await;
         assert_eq!(native_resume["params"]["threadId"],native);
+        assert_eq!(native_resume["params"]["sandbox"],"read-only");
+        assert_eq!(native_resume["params"]["approvalPolicy"],"untrusted");
+        assert_eq!(native_resume["params"]["config"]["shell_environment_policy.set.T3CODE_THREAD_ID"],"thread-1");
         let mut resume_reply=recorded(RESUME,"thread/resume");
         resume_reply["result"]["thread"]["id"]=native.clone();
         resumed.reply(&native_resume,resume_reply).await;
@@ -344,4 +347,123 @@ fn restart_expires_live_requests_and_holds_queued_runs() {
         projection::saved_native(&state.db, "thread-1", "codex").as_deref(),
         Some("native")
     );
+}
+
+#[tokio::test]
+async fn prepared_run_waits_for_release_and_accepts_input_and_stop_during_startup() {
+    timeout(Duration::from_secs(8), async {
+        let home = TestHome::new();
+        let state = home.state();
+        let mut changes = state.thread_changes.subscribe();
+        let mut peer = Peer::install(&state);
+        crate::threads::launch_thread(&state, &json!({
+            "threadId":"thread-1", "projectId":"scratch", "commandId":"launch"
+        })).await.unwrap();
+        send(&state, "prepared", "Prepared turn", json!({
+            "type":"defer_start", "workspaceStrategy":{"type":"root"}
+        })).await;
+        let p = state.db.thread_projection("thread-1").unwrap();
+        let run = p["runs"][0]["id"].clone();
+        assert_eq!(p["runs"][0]["status"], "preparing");
+        assert!(p["providerSessions"].as_array().unwrap().is_empty());
+        dispatch(&state, &json!({
+            "type":"prepared-run.progress", "threadId":"thread-1", "commandId":"progress", "runId":run, "phase":"setup"
+        })).await.unwrap();
+        let p = state.db.thread_projection("thread-1").unwrap();
+        assert!(p["turnItems"].as_array().unwrap().iter().any(|item|item["title"]=="Starting setup script"));
+        dispatch(&state, &json!({
+            "type":"prepared-run.fail", "threadId":"thread-1", "commandId":"failed-preparation", "runId":run,
+            "failure":{"class":"validation_error","code":null,"message":"Setup failed","retryable":true}
+        })).await.unwrap();
+        assert_eq!(state.db.thread_projection("thread-1").unwrap()["runs"][0]["status"],"failed");
+        dispatch(&state, &json!({
+            "type":"prepared-run.retry", "threadId":"thread-1", "commandId":"retry-preparation", "runId":run
+        })).await.unwrap();
+        dispatch(&state, &json!({
+            "type":"prepared-run.release", "threadId":"thread-1", "commandId":"release", "runId":run
+        })).await.unwrap();
+        peer.initialize().await;
+        let open = peer.request("thread/start").await;
+        let reply = recorded(BASE,"thread/start");
+        let native = reply["result"]["thread"]["id"].clone();
+        peer.reply(&open,reply).await;
+        let start = peer.request("turn/start").await;
+        assert_eq!(start["params"]["input"][0]["text"],"Prepared turn");
+
+        send(&state, "queued-during-start", "Follow-up", json!({"type":"queue_after_active"})).await;
+        assert_eq!(state.db.thread_projection("thread-1").unwrap()["runs"][1]["status"],"queued");
+        let stop = state.codex.send(&state,"thread-1",json!({
+            "type":"run.interrupt", "threadId":"thread-1", "commandId":"early-stop", "runId":run, "holdQueue":true
+        }));
+        let reply = recorded(STOP,"turn/start");
+        let turn = reply["result"]["turn"]["id"].clone();
+        peer.reply(&start,reply).await;
+        let interrupt = peer.request("turn/interrupt").await;
+        assert_eq!(interrupt["params"],json!({"threadId":native,"turnId":turn}));
+        stop.await.unwrap().unwrap();
+        peer.reply(&interrupt,recorded(STOP,"turn/interrupt")).await;
+        peer.send(route(recorded(STOP,"turn/completed"),&native,&turn)).await;
+        let p=projection_after(&state,&mut changes,|p|p["runs"][0]["status"]=="interrupted").await;
+        assert_eq!(p["runs"][1]["queueHeld"],true);
+        assert!(p["turnItems"].as_array().unwrap().iter().any(|item|item["title"]=="Workspace ready" && item["status"]=="completed"));
+        state.codex.retire("thread-1");
+        assert!(peer.input.next_line().await.unwrap().is_none());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_routes_a_nested_subagent_approval_to_its_own_node() {
+    const NESTED: &str = include_str!("../../../../apps/server/src/orchestration-v2/testkit/fixtures/subagent_v2_nested_approval/codex_transcript.ndjson");
+    timeout(Duration::from_secs(8), async {
+        let home = TestHome::new();
+        let state = home.state();
+        let mut changes = state.thread_changes.subscribe();
+        let mut peer = Peer::install(&state);
+        crate::threads::launch_thread(&state, &json!({
+            "threadId":"thread-1", "projectId":"scratch", "commandId":"launch", "runtimeMode":"approval-required",
+            "initialMessage":{"text":"Review the fixture","messageId":"m0","attachments":[]}
+        })).await.unwrap();
+        peer.initialize().await;
+        let open=peer.request("thread/start").await;
+        let started=recorded(NESTED,"thread/start");
+        let native=started["result"]["thread"]["id"].clone();
+        peer.reply(&open,started).await;
+        let start=peer.request("turn/start").await;
+        peer.reply(&start,recorded(NESTED,"turn/start")).await;
+
+        let mut answered=false;
+        for entry in NESTED.lines().map(|line|serde_json::from_str::<Value>(line).unwrap()) {
+            if entry["type"]!="emit_inbound" {
+                continue;
+            }
+            let frame=&entry["frame"];
+            if frame["params"]["item"]["type"]=="subAgentActivity" {
+                peer.send(frame.clone()).await;
+            } else if frame["method"]=="item/commandExecution/requestApproval" {
+                peer.send(frame.clone()).await;
+                let p=projection_after(&state,&mut changes,|p|p["runtimeRequests"][0]["status"]=="pending").await;
+                let agents=p["subagents"].as_array().unwrap();
+                let relay=agents.iter().find(|agent|agent["title"]=="/root/relay").unwrap();
+                let writer=agents.iter().find(|agent|agent["title"]=="/root/relay/writer").unwrap();
+                assert_eq!(writer["parentNodeId"],relay["id"]);
+                let request = &p["runtimeRequests"][0];
+                let approval=p["nodes"].as_array().unwrap().iter().find(|node|node["id"]==request["nodeId"]).unwrap();
+                assert_eq!(approval["parentNodeId"],writer["id"]);
+                dispatch(&state,&json!({
+                    "type":"runtime-request.respond","threadId":"thread-1","commandId":"nested-decline",
+                    "requestId":request["id"],"decision":"decline"
+                })).await.unwrap();
+                assert_eq!(peer.read().await,json!({"id":frame["id"],"result":{"decision":"decline"}}));
+                answered=true;
+            } else if frame["method"]=="turn/completed" && frame["params"]["threadId"]==native {
+                peer.send(frame.clone()).await;
+            }
+        }
+        assert!(answered);
+        let p=projection_after(&state,&mut changes,|p|p["runs"][0]["status"]=="completed").await;
+        assert!(p["subagents"].as_array().unwrap().iter().all(|agent|agent["status"]=="completed"));
+        assert_eq!(p["runtimeRequests"][0]["status"],"resolved");
+        state.codex.retire("thread-1");
+        assert!(peer.input.next_line().await.unwrap().is_none());
+    }).await.unwrap();
 }

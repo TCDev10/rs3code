@@ -37,6 +37,21 @@ pub(super) fn enqueue(db: &Database, thread: &Value, cmd: &Value) -> Result<i64,
             "startedAt":null, "completedAt":null, "checkpointId":null, "contextHandoffId":null,
             "freshContext":cmd["freshContext"]==true
         });
+        let deferred = cmd["dispatchMode"]["type"] == "defer_start";
+        if deferred {
+            run["status"] = json!("preparing");
+            run["workspacePreparation"] = cmd["dispatchMode"]
+                .get("workspaceStrategy")
+                .cloned()
+                .unwrap_or(json!({"type":"root"}));
+            super::codex_app_server::preparation::start_projection(
+                conn,
+                &run,
+                timestamp,
+                field(cmd, "commandId"),
+                seq,
+            )?;
+        }
         for key in ["outputSchema", "sourcePlanRef", "explicitQueue"] {
             if let Some(value) = cmd.get(key) {
                 run[key] = value.clone();
@@ -260,6 +275,7 @@ pub(super) struct Turn {
     items: BTreeMap<String, Value>,
     requests: BTreeMap<String, Value>,
     agents: BTreeMap<String, String>,
+    child_source: Option<String>,
 }
 
 impl Turn {
@@ -330,6 +346,7 @@ impl Turn {
             items: BTreeMap::new(),
             requests: BTreeMap::new(),
             agents: BTreeMap::new(),
+            child_source: None,
         })
     }
 
@@ -353,6 +370,9 @@ impl Turn {
         let mut item = previous
             .cloned()
             .unwrap_or_else(|| item_base(&self.run, &id, &node_id, native, &now()));
+        if previous.is_none() {
+            self.set_parent_for_new_item(&mut item);
+        }
         item["providerTurnId"] = self.provider_turn["id"].clone();
         item["type"] = json!(kind);
         let required = match kind {
@@ -406,6 +426,22 @@ impl Turn {
         Ok(())
     }
 
+    pub fn set_child_source(&mut self, thread: Option<&str>) {
+        self.child_source = thread.and_then(|id| self.agents.get(id)).cloned();
+    }
+
+    fn set_parent_for_new_item(&self, item: &mut Value) {
+        if let Some(native) = &self.child_source {
+            let parent = format!(
+                "turn-item:{}:subagent:{native}",
+                field(&self.provider_turn, "id")
+            );
+            if item["id"] != parent {
+                item["parentItemId"] = json!(parent);
+            }
+        }
+    }
+
     pub fn has_native_item(&self, id: &str) -> bool {
         self.items.values().any(|item| {
             item["nativeItemRef"]["nativeId"] == id
@@ -429,7 +465,11 @@ impl Turn {
                 db,
                 &item,
                 "subagent",
-                json!({"result":agent["message"]}),
+                if agent["message"].is_string() {
+                    json!({"result":agent["message"]})
+                } else {
+                    json!({})
+                },
                 status,
                 None,
             )?;
@@ -455,8 +495,12 @@ impl Turn {
             }
             _ => "tool_call",
         };
+        let parent_node = item["parentItemId"]
+            .as_str()
+            .map(|id| json!(format!("node:{id}")))
+            .unwrap_or_else(|| self.root["id"].clone());
         let mut node = json!({
-            "id":item["nodeId"],"threadId":thread,"runId":item["runId"],"parentNodeId":self.root["id"],
+            "id":item["nodeId"],"threadId":thread,"runId":item["runId"],"parentNodeId":parent_node,
             "rootNodeId":self.root["id"],"kind":node_kind,"status":item["status"],"countsForRun":false,
             "providerThreadId":item["providerThreadId"],"providerTurnId":item["providerTurnId"],"nativeItemRef":item["nativeItemRef"],
             "runtimeRequestId":item["requestId"],"checkpointScopeId":null,"startedAt":item["startedAt"],"completedAt":item["completedAt"]
@@ -491,7 +535,7 @@ impl Turn {
         } else if kind == "subagent" {
             item["subagentId"] = item["nodeId"].clone();
             let mut agent = json!({
-                "id":item["subagentId"],"threadId":thread,"runId":item["runId"],"parentNodeId":self.root["id"],
+                "id":item["subagentId"],"threadId":thread,"runId":item["runId"],"parentNodeId":parent_node,
                 "origin":"provider_native","createdBy":"agent","driver":"codex","providerInstanceId":item["providerInstanceId"],
                 "providerThreadId":item["providerThreadId"],"childThreadId":null,"nativeTaskRef":item["nativeItemRef"],
                 "prompt":item["prompt"],"title":item["title"],"model":null,"status":item["status"],"result":item["result"],
@@ -514,6 +558,7 @@ impl Turn {
         let thread = field(&self.run, "threadId");
         let node = json!(format!("node:{id}"));
         let mut item = item_base(&self.run, &format!("turn-item:{id}"), &node, native, &now());
+        self.set_parent_for_new_item(&mut item);
         item["providerTurnId"] = self.provider_turn["id"].clone();
         item["requestId"] = json!(id);
         item["status"] = json!("waiting");

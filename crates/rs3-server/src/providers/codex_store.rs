@@ -213,7 +213,7 @@ pub(crate) fn enrich_shell(conn: &Connection, thread: &str, shell: &mut Map<Stri
         shell.insert("pendingRuntimeRequest".into(), request.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null));
     }
     if let Ok(Some(active)) = conn.query_row(
-        "SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('starting','running','waiting') ORDER BY ordinal DESC LIMIT 1",
+        "SELECT run_id,status FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('preparing','starting','running','waiting') ORDER BY ordinal DESC LIMIT 1",
         [thread], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?)),
     ).optional() {
         shell.insert("activeRunId".into(), json!(active.0));

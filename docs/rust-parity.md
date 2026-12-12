@@ -413,12 +413,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | delegated_task.completion-delivery.dispose     | missing     | event appended, command has no effect                                                                                       |
 | delegated_task.request                         | missing     | event appended, command has no effect                                                                                       |
 | delegated_task.wake-policy                     | missing     | event appended, command has no effect                                                                                       |
-| message.dispatch | partial | Codex supports stored attachments, immediate turns, steering, restart, and a persisted queue. Deferred workspace preparation and other providers remain outside this path. |
+| message.dispatch | done | Accepts Codex attachments, immediate turns, steering, restart, and a persisted queue. Deferred sends wait for the workspace coordinator to release the run. |
 | notification.delivery.accept                   | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.fail                              | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.progress                          | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.release                           | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.retry                             | missing     | event appended, command has no effect                                                                                       |
+| prepared-run.fail | done | Settles a Codex run whose workspace preparation failed. |
+| prepared-run.progress | done | Projects the active workspace preparation stage for Codex. |
+| prepared-run.release | done | Releases the prepared Codex run for delivery to app-server. |
+| prepared-run.retry | done | Returns a failed or stopped preparation to the workspace coordinator. |
 | provider-session.detach                        | missing     | event appended, command has no effect                                                                                       |
 | provider.switch                                | missing     | event appended, command has no effect                                                                                       |
 | queue.resume | done | Releases held Codex runs in delivery order. |
@@ -485,7 +485,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Provider            | TS driver         | Rust status | Notes                                                                                                                                                                                                                                      |
 | ------------------- | ----------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Codex | CodexDriver | partial | App-server supports native turns, streaming, tools, plans, subagent activity, live approvals and questions, interrupt, resume, model discovery, and account limits. Managed account recovery, T3 MCP injection, and nested subagent lifecycle parity are still missing. |
+| Codex | CodexDriver | done | App-server runs Codex sessions, including streaming, tools, plans, nested subagent activity, live approvals and questions, interrupt, resume, model discovery, and usage limits. Managed authentication and the T3 MCP gateway are tracked in their own rows. |
 | Claude              | ClaudeDriver      | missing     | no Rust driver                                                                                                                                                                                                                             |
 | Cursor              | CursorDriver      | missing     | no Rust driver                                                                                                                                                                                                                             |
 | Fx                  | FxDriver          | missing     | no Rust driver                                                                                                                                                                                                                             |

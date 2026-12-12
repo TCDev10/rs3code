@@ -6,6 +6,9 @@ mod input;
 #[path = "codex_wire.rs"]
 pub(crate) mod wire;
 
+#[path = "codex_preparation.rs"]
+pub(super) mod preparation;
+
 use crate::codex_catalog;
 use crate::codex_projection::{self as projection, Turn};
 use crate::codex_store::{field, persist, receipt, write, Record};
@@ -84,6 +87,10 @@ pub(super) fn handles(kind: &str) -> bool {
             | "queued-run.edit"
             | "queued-run.reorder"
             | "queued-run.start"
+            | "prepared-run.progress"
+            | "prepared-run.release"
+            | "prepared-run.fail"
+            | "prepared-run.retry"
             | "queue.resume"
             | "queued-message.promote-to-steer"
             | "thread.runtime-mode.set"
@@ -231,13 +238,17 @@ impl Actor {
     }
 
     fn next_run(&self) -> Option<Value> {
-        if self.turn.is_some() || self.queue_held() {
+        if self.turn.is_some()
+            || preparation::preparing(&self.state.db, &self.thread)
+                .ok()?
+                .is_some()
+        {
             return None;
         }
         projection::queued(&self.state.db, &self.thread)
             .ok()?
             .into_iter()
-            .next()
+            .find(|run| run["queueHeld"] != true)
     }
 
     fn publish(&self, sequence: i64) {
@@ -255,56 +266,108 @@ impl Actor {
             return;
         }
         self.publish_current();
-        match self.start_native(&run).await {
+        let state = self.state.clone();
+        let thread_id = self.thread.clone();
+        let mut live = self.live.take();
+        let mut pending_commands = Vec::new();
+        let mut accepting = true;
+        let result = {
+            let start = Self::start_native(&state, &thread_id, &mut live, &run);
+            tokio::pin!(start);
+            loop {
+                tokio::select! {
+                    result=&mut start=>break result,
+                    command=self.inbox.recv(), if accepting => {
+                        let Some(command)=command else {
+                            accepting=false;
+                            continue;
+                        };
+                        let body=&command.body;
+                        // Starting a native turn can wait on plugins. Queued
+                        // input can commit before Codex gives the turn its ID.
+                        let can_queue=field(body,"type")=="message.dispatch"
+                            && matches!(body["dispatchMode"]["type"].as_str(),None|Some("start_immediately"|"queue_after_active"))
+                            && pending_commands.is_empty();
+                        if can_queue {
+                            self.command(command).await;
+                        } else {
+                            pending_commands.push(command);
+                        }
+                    }
+                }
+            }
+        };
+        self.live = live;
+        match result {
             Ok(turn) => {
                 self.turn = Some(turn);
                 self.session_status("running");
                 self.publish_current();
             }
             Err(_) => {
-                if let Ok(sequence) =
-                    projection::update_run(&self.state.db, &mut run, "failed", None)
+                let interrupted =
+                    pending_commands
+                        .iter()
+                        .any(|cmd| match field(&cmd.body, "type") {
+                            "thread.stop" | "force-stop" => {
+                                cmd.body["runId"].is_null() || cmd.body["runId"] == run["id"]
+                            }
+                            "run.interrupt" => cmd.body["runId"] == run["id"],
+                            _ => false,
+                        });
+                let status = if interrupted { "interrupted" } else { "failed" };
+                if let Ok(sequence) = projection::update_run(&self.state.db, &mut run, status, None)
                 {
                     self.publish(sequence);
                 }
-                self.lose_provider("failed").await;
+                self.lose_provider(status).await;
                 let _ = self.set_hold(true, None);
                 self.publish_current();
             }
         }
+        for command in pending_commands {
+            self.command(command).await;
+        }
     }
 
-    async fn start_native(&mut self, run: &Value) -> Result<Turn, String> {
-        let thread = self
-            .state
+    async fn start_native(
+        state: &AppState,
+        thread_id: &str,
+        slot: &mut Option<Live>,
+        run: &Value,
+    ) -> Result<Turn, String> {
+        let thread = state
             .db
-            .thread_payload(&self.thread)
+            .thread_payload(thread_id)
             .ok_or("Thread is missing")?;
         let instance = field(run, "providerInstanceId");
-        let cwd = thread_cwd(&self.state, &thread);
+        let cwd = thread_cwd(state, &thread);
         let path = Path::new(&cwd);
         if !path.is_dir() {
-            if !path.starts_with(self.state.t3_home.join("scratch")) {
+            if !path.starts_with(state.t3_home.join("scratch")) {
                 return Err("Codex workspace is unavailable".into());
             }
             std::fs::create_dir_all(path).map_err(|_| "Cannot create Codex scratch workspace")?;
         }
-        let message = projection::user_message(&self.state.db, field(run, "userMessageId"))?;
-        let prompt = input::turn_input(&self.state.t3_home, &self.thread, &message)?;
+        let message = projection::user_message(&state.db, field(run, "userMessageId"))?;
+        let prompt = input::turn_input(&state.t3_home, thread_id, &message)?;
         let fresh = run["freshContext"] == true;
-        if self.live.as_ref().is_some_and(|live| {
+        if slot.as_ref().is_some_and(|live| {
             live.session["providerInstanceId"] != instance || live.session["cwd"] != cwd
         }) {
-            self.lose_provider("interrupted").await;
+            if let Some(mut live) = slot.take() {
+                live.wire.stop().await;
+                Self::persist_session(state, thread_id, &mut live, "stopped");
+            }
         }
-        if self.live.is_none() {
+        if slot.is_none() {
             #[cfg(test)]
-            let scripted = self.state.codex.test_wires.lock().unwrap().pop_front();
+            let scripted = state.codex.test_wires.lock().unwrap().pop_front();
             #[cfg(not(test))]
             let scripted: Option<Wire> = None;
             let mut wire = match scripted {
                 Some(wire) => wire,
-                None => Wire::spawn(&self.state, instance, path)?,
+                None => Wire::spawn(state, instance, path)?,
             };
             wire.initialize().await?;
             let timestamp = now();
@@ -312,31 +375,25 @@ impl Actor {
                 "driver":"codex","providerInstanceId":instance,"status":"ready","cwd":cwd,
                 "model":input::model(&run["modelSelection"]),"capabilities":capabilities(),
                 "extensionStatuses":[],"createdAt":timestamp,"updatedAt":timestamp,"lastError":null});
-            self.live = Some(Live {
+            *slot = Some(Live {
                 wire,
                 session,
                 native: None,
                 model: None,
             });
-            self.session_status("ready");
+            Self::persist_session(state, thread_id, slot.as_mut().unwrap(), "ready");
         }
-        let live = self.live.as_mut().unwrap();
+        let live = slot.as_mut().unwrap();
         if live.native.is_none() || fresh {
             let saved = (!fresh)
-                .then(|| projection::saved_native(&self.state.db, &self.thread, instance))
+                .then(|| projection::saved_native(&state.db, thread_id, instance))
                 .flatten();
-            let (method, params) = if let Some(native) = saved {
-                (
-                    "thread/resume",
-                    json!({"threadId":native,"excludeTurns":true}),
-                )
+            let method = if saved.is_some() {
+                "thread/resume"
             } else {
-                let mut params = json!({"cwd":cwd,"config":{"tools.update_plan.enabled":true}});
-                if let Some(model) = input::model(&run["modelSelection"]) {
-                    params["model"] = json!(model);
-                }
-                ("thread/start", params)
+                "thread/start"
             };
+            let params = input::load_params(&thread, run, &cwd, saved.as_deref());
             let response = live.wire.call(method, params).await?;
             live.native = Some(
                 response["thread"]["id"]
@@ -345,16 +402,25 @@ impl Actor {
                     .ok_or("Codex thread id is missing")?
                     .into(),
             );
-            live.model = response["model"].as_str().map(str::to_owned);
+            live.model = response["model"]
+                .as_str()
+                .or_else(|| response["thread"]["model"].as_str())
+                .map(str::to_owned);
         }
         let native = live.native.as_deref().unwrap();
         let mut params = input::turn_params(&thread, run, &cwd, native, prompt);
-        if !params["collaborationMode"].is_object() && thread["interactionMode"] == "plan" {
-            let model = live
-                .model
-                .as_deref()
-                .ok_or("Codex did not report its default model for planning")?;
-            params["collaborationMode"] = json!({"mode":"plan","settings":{"model":model}});
+        if !params["collaborationMode"].is_object() {
+            if let Some(model) = &live.model {
+                params["collaborationMode"] = json!({
+                    "mode":if thread["interactionMode"]=="plan" {"plan"} else {"default"},
+                    "settings":{"model":model}
+                });
+                if let Some(effort) = params.get("effort").cloned() {
+                    params["collaborationMode"]["settings"]["reasoning_effort"] = effort;
+                }
+            } else if thread["interactionMode"] == "plan" {
+                return Err("Codex did not report its default model for planning".into());
+            }
         }
         let reply = live.wire.call("turn/start", params).await?;
         let turn = reply["turn"]["id"]
@@ -362,7 +428,7 @@ impl Actor {
             .filter(|v| !v.is_empty())
             .ok_or("Codex turn id is missing")?;
         Turn::open(
-            &self.state.db,
+            &state.db,
             run.clone(),
             native,
             turn,
@@ -372,20 +438,24 @@ impl Actor {
 
     fn session_status(&mut self, status: &str) {
         if let Some(live) = &mut self.live {
-            let _ = write(&self.state.db, &self.thread, None, |conn, ts, seq| {
-                live.session["status"] = json!(status);
-                live.session["updatedAt"] = json!(ts);
-                persist(
-                    conn,
-                    &self.thread,
-                    Record::Session,
-                    &mut live.session,
-                    ts,
-                    "",
-                    seq,
-                )
-            });
+            Self::persist_session(&self.state, &self.thread, live, status);
         }
+    }
+
+    fn persist_session(state: &AppState, thread: &str, live: &mut Live, status: &str) {
+        let _ = write(&state.db, thread, None, |conn, ts, seq| {
+            live.session["status"] = json!(status);
+            live.session["updatedAt"] = json!(ts);
+            persist(
+                conn,
+                thread,
+                Record::Session,
+                &mut live.session,
+                ts,
+                "",
+                seq,
+            )
+        });
     }
 
     async fn lose_provider(&mut self, status: &str) {
@@ -481,17 +551,20 @@ impl Actor {
                     return;
                 }
                 let restart = mode == "restart_active";
-                if mode == "defer_start" {
-                    Err("Preparing a Codex run requires a workspace coordinator".into())
+                let deferred = mode == "defer_start";
+                if field(&cmd.body, "messageId").is_empty() {
+                    cmd.body["messageId"] = json!(uuid::Uuid::new_v4().to_string());
+                }
+                if restart {
+                    self.restart(&mut cmd.body).await
+                } else if deferred
+                    && (self.turn.is_some()
+                        || preparation::preparing(&self.state.db, &self.thread)
+                            .is_ok_and(|run| run.is_some()))
+                {
+                    Err("A Codex run is already active".into())
                 } else {
-                    if field(&cmd.body, "messageId").is_empty() {
-                        cmd.body["messageId"] = json!(uuid::Uuid::new_v4().to_string());
-                    }
-                    if restart {
-                        self.restart(&mut cmd.body).await
-                    } else {
-                        self.enqueue(&mut cmd.body)
-                    }
+                    self.enqueue(&mut cmd.body)
                 }
             }
             "runtime-request.respond" | "thread.user-input.dismiss" => {
@@ -501,6 +574,18 @@ impl Actor {
             "queued-run.cancel" | "queued-run.edit" | "queued-run.reorder" | "queued-run.start" => {
                 self.change_queue(&cmd.body)
             }
+            "prepared-run.retry" if self.turn.is_some() => {
+                Err("A Codex run is already active".into())
+            }
+            "prepared-run.progress"
+            | "prepared-run.release"
+            | "prepared-run.fail"
+            | "prepared-run.retry" => preparation::transition(
+                &self.state.db,
+                &self.thread,
+                &cmd.body,
+                field(&cmd.body, "runId"),
+            ),
             "queue.resume" => self.set_hold(false, Some(&cmd.body)),
             "thread.runtime-mode.set"
             | "thread.interaction-mode.set"
@@ -792,6 +877,15 @@ impl Actor {
     }
 
     async fn interrupt(&mut self, cmd: &Value) -> Result<i64, String> {
+        if self.turn.is_none() {
+            if let Some(run) = preparation::preparing(&self.state.db, &self.thread)? {
+                let run_id = field(&run, "id");
+                if cmd["type"] == "thread.stop" || cmd["runId"] == run_id {
+                    self.set_hold(true, None)?;
+                    return preparation::transition(&self.state.db, &self.thread, cmd, run_id);
+                }
+            }
+        }
         let hold = cmd["type"] == "thread.stop" || cmd["holdQueue"] == true;
         if let Some(turn) = &self.turn {
             if cmd["type"] == "run.interrupt" && turn.run["id"] != cmd["runId"] {
@@ -884,6 +978,13 @@ impl Actor {
             }
             return;
         }
+        if method == "thread/settings/updated"
+            && params["threadId"].as_str() == live.native.as_deref()
+        {
+            if let Some(model) = params["threadSettings"]["model"].as_str() {
+                live.model = Some(model.to_owned());
+            }
+        }
         let native_thread = live.native.as_deref().unwrap_or("");
         let matches_turn = self.turn.as_ref().is_some_and(|turn| {
             let thread = params
@@ -896,9 +997,15 @@ impl Actor {
             thread.is_none_or(|id| id == native_thread)
                 && native_turn.is_none_or(|id| id == turn.native)
         });
-        let child_frame = params["threadId"]
-            .as_str()
-            .is_some_and(|id| self.turn.as_ref().is_some_and(|turn| turn.knows_agent(id)));
+        let child_source = params
+            .get("threadId")
+            .or_else(|| params.get("conversationId"))
+            .and_then(Value::as_str)
+            .filter(|id| self.turn.as_ref().is_some_and(|turn| turn.knows_agent(id)));
+        let child_frame = child_source.is_some();
+        if let Some(turn) = &mut self.turn {
+            turn.set_child_source(child_source);
+        }
         if frame.get("id").is_some() {
             if matches_turn || child_frame {
                 if method == "mcpServer/elicitation/request" && !events::can_approve_mcp(params) {

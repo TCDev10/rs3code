@@ -203,14 +203,8 @@ fn thread_segment(thread: &str) -> String {
     }
 }
 
-pub(super) fn turn_params(
-    thread: &Value,
-    run: &Value,
-    cwd: &str,
-    native: &str,
-    input: Vec<Value>,
-) -> Value {
-    let (approval, reviewer, sandbox) = match field(thread, "runtimeMode") {
+fn runtime_policy(thread: &Value) -> (Value, &'static str, Value) {
+    match field(thread, "runtimeMode") {
         "auto-accept-edits" => (
             json!("on-request"),
             "user",
@@ -231,7 +225,55 @@ pub(super) fn turn_params(
             "user",
             json!({"type":"readOnly","networkAccess":false}),
         ),
+    }
+}
+
+fn effort(selection: &Value) -> Option<&str> {
+    selection["options"]
+        .as_array()?
+        .iter()
+        .find(|option| matches!(field(option, "id"), "reasoningEffort" | "thinking"))?["value"]
+        .as_str()
+        .filter(|value| {
+            matches!(
+                *value,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        })
+}
+
+pub(super) fn load_params(thread: &Value, run: &Value, cwd: &str, native: Option<&str>) -> Value {
+    let (approval, reviewer, sandbox) = runtime_policy(thread);
+    // A resumed native goal may run before turn/start applies the turn's settings.
+    let load_sandbox = if sandbox["type"] == "dangerFullAccess" {
+        "danger-full-access"
+    } else {
+        "read-only"
     };
+    let mut params = json!({"cwd":cwd,"approvalPolicy":approval,"approvalsReviewer":reviewer,"sandbox":load_sandbox,
+        "config":{"tools.update_plan.enabled":true,"shell_environment_policy.set.T3CODE_THREAD_ID":thread["id"]}});
+    if let Some(native) = native {
+        params["threadId"] = json!(native);
+        params["excludeTurns"] = json!(true);
+    }
+    let selection = &run["modelSelection"];
+    if let Some(model) = model(selection) {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = effort(selection) {
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
+    params
+}
+
+pub(super) fn turn_params(
+    thread: &Value,
+    run: &Value,
+    cwd: &str,
+    native: &str,
+    input: Vec<Value>,
+) -> Value {
+    let (approval, reviewer, sandbox) = runtime_policy(thread);
     let selection = &run["modelSelection"];
     let mut params = json!({"threadId":native,"input":input,"cwd":cwd,"approvalPolicy":approval,
         "approvalsReviewer":reviewer,"sandboxPolicy":sandbox,"summary":"auto",
@@ -240,25 +282,16 @@ pub(super) fn turn_params(
     if let Some(model) = model {
         params["model"] = json!(model);
     }
-    let options = selection["options"].as_array().into_iter().flatten();
-    let mut effort = None;
-    for option in options {
-        match field(option, "id") {
-            "reasoningEffort" | "thinking" => effort = option["value"].as_str(),
-            "serviceTier" if option["value"].is_string() => {
-                if option["value"] != "default" {
-                    params["serviceTier"] = option["value"].clone();
-                }
-            }
-            _ => {}
-        }
+    let service_tier = selection["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|option| field(option, "id") == "serviceTier")
+        .and_then(|option| option["value"].as_str());
+    if let Some(tier) = service_tier.filter(|tier| !tier.is_empty() && *tier != "default") {
+        params["serviceTier"] = json!(tier);
     }
-    if let Some(effort) = effort.filter(|v| {
-        matches!(
-            *v,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-        )
-    }) {
+    if let Some(effort) = effort(selection) {
         params["effort"] = json!(effort);
     }
     if let Some(model) = model {

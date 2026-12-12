@@ -15,10 +15,10 @@ fn nonempty(value: &Value, fallback: &str) -> String {
 
 pub(super) fn status(value: &str) -> &str {
     match value {
-        "completed" | "done" | "shutdown" => "completed",
+        "completed" | "done" => "completed",
         "interrupted" => "interrupted",
-        "failed" | "errored" | "declined" => "failed",
-        "cancelled" | "canceled" => "cancelled",
+        "failed" | "errored" | "declined" | "notFound" => "failed",
+        "cancelled" | "canceled" | "shutdown" => "cancelled",
         "pendingInit" | "pending" => "pending",
         _ => "running",
     }
@@ -212,13 +212,16 @@ pub(super) fn event(
                         return Ok(false);
                     }
                     match field(item, "kind") {
-                        "started" if !turn.knows_agent(child) => {
+                        "started" | "interacted"
+                            if !turn.knows_agent(child)
+                                && turn.provider_thread["nativeThreadRef"]["nativeId"] != child =>
+                        {
                             let mut data = agent_data(turn, item, &Value::Null);
                             data["title"] = json!(nonempty(&item["agentPath"], "Subagent"));
                             turn.agent(db, child, child, data, "running")?;
                         }
-                        "completed" if turn.knows_agent(child) => {
-                            turn.agent_status(db, child, &Value::Null, "completed")?;
+                        terminal @ ("completed" | "interrupted") if turn.knows_agent(child) => {
+                            turn.agent_status(db, child, &Value::Null, terminal)?;
                         }
                         _ => return Ok(false),
                     }
