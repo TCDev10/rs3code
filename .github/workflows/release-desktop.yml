@@ -872,10 +872,9 @@ jobs:
           if-no-files-found: error
 
   verify:
-    if: false
+    if: false && inputs.verify_runner != ''
     name: Verify
     needs: [build]
-    if: inputs.verify_runner != ''
     runs-on: ${{ inputs.verify_runner }}
     timeout-minutes: 15
     steps:

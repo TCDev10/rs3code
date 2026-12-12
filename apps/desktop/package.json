@@ -5,15 +5,16 @@
   "type": "module",
   "scripts": {
     "prepare:sidecar": "node scripts/prepare-sidecar.mjs",
-    "build": "node scripts/prepare-sidecar.mjs && cargo tauri build --manifest-path src-tauri/Cargo.toml",
+    "build": "node scripts/prepare-sidecar.mjs && node scripts/run-tauri.mjs build",
     "build:sidecar": "node scripts/prepare-sidecar.mjs",
-    "build:tauri": "cargo tauri build --manifest-path src-tauri/Cargo.toml",
+    "build:tauri": "node scripts/run-tauri.mjs build",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml",
-    "start": "cargo tauri dev --manifest-path src-tauri/Cargo.toml",
+    "start": "node scripts/run-tauri.mjs dev",
     "test": "vp test run --passWithNoTests"
   },
   "dependencies": {},
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
   },

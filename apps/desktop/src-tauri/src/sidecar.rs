@@ -1,7 +1,7 @@
 use rand::RngCore;
 use serde::Serialize;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ struct DesktopBackendBootstrap {
 pub struct SidecarState {
     pub port: u16,
     pub bootstrap_token: String,
-    pub log_path: PathBuf,
+    pub _log_path: PathBuf,
     child: Option<Child>,
 }
 
@@ -184,7 +184,7 @@ pub fn start_sidecar(app: &AppHandle, app_data_dir: &Path) -> Result<SidecarStat
     let mut state = SidecarState {
         port,
         bootstrap_token,
-        log_path: log_path.clone(),
+        _log_path: log_path.clone(),
         child: Some(child),
     };
 

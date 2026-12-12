@@ -101,13 +101,44 @@ NodeFS.writeFileSync(NodePath.join(stageDir, "pnpm-workspace.yaml"), "nodeLinker
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node build script
 const isWindows = process.platform === "win32";
-const pnpmCmd = isWindows ? "pnpm.cmd" : "pnpm";
-const installArgs = ["install", "--prod", "--no-lockfile", "--ignore-scripts"];
-const installResult = NodeChildProcess.spawnSync(pnpmCmd, installArgs, {
-  cwd: stageDir,
-  stdio: "inherit",
-  shell: isWindows,
-});
+
+function runPackageManager(command, args, options = {}) {
+  if (isWindows) {
+    return NodeChildProcess.spawnSync(
+      "cmd.exe",
+      ["/d", "/s", "/c", [command, ...args].join(" ")],
+      options,
+    );
+  }
+  return NodeChildProcess.spawnSync(command, args, options);
+}
+
+function hasCommand(command) {
+  const probe = runPackageManager(command, ["--version"], { stdio: "ignore" });
+  return probe.status === 0;
+}
+
+const pnpmInstallArgs = ["install", "--prod", "--no-lockfile", "--ignore-scripts"];
+let installResult;
+if (hasCommand("pnpm")) {
+  installResult = runPackageManager("pnpm", pnpmInstallArgs, { cwd: stageDir, stdio: "inherit" });
+} else if (hasCommand("corepack")) {
+  installResult = runPackageManager("corepack", ["pnpm", ...pnpmInstallArgs], {
+    cwd: stageDir,
+    stdio: "inherit",
+  });
+} else if (hasCommand("npm")) {
+  installResult = runPackageManager(
+    "npm",
+    ["install", "--omit=dev", "--no-package-lock", "--ignore-scripts"],
+    { cwd: stageDir, stdio: "inherit" },
+  );
+} else {
+  console.error(
+    "Failed to install sidecar runtime dependencies: pnpm, corepack, and npm are unavailable.",
+  );
+  process.exit(1);
+}
 
 if (installResult.status !== 0) {
   console.error("Failed to install sidecar runtime dependencies.");
