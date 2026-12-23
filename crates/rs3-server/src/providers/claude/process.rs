@@ -244,7 +244,10 @@ impl Instance {
     }
 
     pub async fn auth_status(&self) -> Option<Value> {
-        let (_, output) = self.output(&["auth", "status", "--json"]).await.ok()?;
+        let (ok, output) = self.output(&["auth", "status", "--json"]).await.ok()?;
+        if !ok {
+            return None;
+        }
         let value: Value = serde_json::from_slice(&output).ok()?;
         value["loggedIn"].is_boolean().then_some(value)
     }

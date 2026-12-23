@@ -56,7 +56,7 @@ pub(super) fn merge_config(claude: &super::Claude, config: &mut Value) {
         }
         provider["continuation"] = json!({"groupKey":instance.group()});
         provider["enabled"] = json!(instance.enabled);
-        provider["reportsContextWindow"] = json!(false);
+        provider["reportsContextWindow"] = json!(true);
         provider["setup"]["canInstall"] = json!(instance.binary() == Path::new("claude"));
         if let Some(snapshot) = snapshots
             .get(&instance.id)
@@ -79,10 +79,10 @@ pub(super) fn merge_config(claude: &super::Claude, config: &mut Value) {
                 for model in custom {
                     if let Some(slug) = string(model, "slug") {
                         if !models.iter().any(|m| m["slug"] == slug) {
-                            models.push(
-                                json!({"slug":slug,"name":string(model,"name").unwrap_or(slug),
-                                "isCustom":true,"capabilities":{"optionDescriptors":[]}}),
-                            );
+                            models.push(json!({"slug":slug,"name":string(model,"name").unwrap_or(slug),
+                                "isCustom":true,"capabilities":{"optionDescriptors":[
+                                    {"id":"ultracode","label":"Ultracode","type":"boolean"}
+                                ]}}));
                         }
                     }
                 }
@@ -121,6 +121,63 @@ pub(super) fn current(state: &AppState, instance: &Instance) -> Value {
         .unwrap_or_default()
 }
 
+fn slash_commands(commands: Option<&Vec<Value>>) -> Vec<Value> {
+    let mut items = vec![json!({
+        "name":"compact",
+        "description":"Summarize the conversation and reduce context usage"
+    })];
+    let mut seen = HashSet::from(["compact".to_owned()]);
+    for command in commands.into_iter().flatten() {
+        let Some(name) = string(command, "name").map(|name| name.trim_start_matches('/')) else {
+            continue;
+        };
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let mut item = json!({"name": name});
+        if let Some(description) = string(command, "description") {
+            item["description"] = json!(description);
+        }
+        if let Some(hint) = string(command, "argumentHint") {
+            item["input"] = json!({"hint":hint});
+        }
+        items.push(item);
+    }
+    items
+}
+
+fn ultracode(options: Vec<Value>) -> Vec<Value> {
+    let Some(index) = options.iter().position(|option| {
+        option["id"] == "effort"
+            && option["type"] == "select"
+            && option["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|level| level["id"] == "ultracode")
+    }) else {
+        return options;
+    };
+    let mut options = options;
+    let effort = &mut options[index];
+    let has_xhigh = effort["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|level| level["id"] == "xhigh");
+    if let Some(levels) = effort["options"].as_array_mut() {
+        levels.retain(|level| level["id"] != "ultracode");
+        if !has_xhigh {
+            levels.push(json!({"id":"xhigh","label":"xhigh"}));
+        }
+    }
+    options.insert(
+        index + 1,
+        json!({"id":"ultracode","label":"Ultracode","type":"boolean"}),
+    );
+    options
+}
+
 fn catalog(models: &Value) -> (Vec<Value>, HashMap<String, String>) {
     let mut routes = HashMap::new();
     let mut entries = Vec::new();
@@ -155,7 +212,7 @@ fn catalog(models: &Value) -> (Vec<Value>, HashMap<String, String>) {
             options.push(json!({"id":"fastMode","label":"Fast Mode","type":"boolean"}));
         }
         let mut entry = json!({"slug":slug,"name":string(model,"displayName").unwrap_or(slug),
-            "isCustom":false,"capabilities":{"optionDescriptors":options}});
+            "isCustom":false,"capabilities":{"optionDescriptors":ultracode(options)}});
         if slug != value {
             entry["aliases"] = json!([value]);
         }
@@ -235,7 +292,7 @@ fn window(id: &str, scoped: Option<&str>, percent: f64, reset: Option<String>) -
             (
                 format!("seven_day_{key}"),
                 "weekly",
-                format!("Weekly Ãƒâ€šÃ‚Â· {name}"),
+                format!("Weekly · {name}"),
                 10080,
             )
         }
@@ -397,6 +454,11 @@ async fn inspect(instance: Instance, cwd: Option<&str>) -> Snapshot {
         snapshot.fields["message"] = json!("Claude is disabled in T3 Code settings.");
         return snapshot;
     }
+    snapshot.fields["skills"] = json!(super::skills::discover(
+        instance,
+        cwd.map(Path::new).filter(|path| path.is_dir()),
+    ));
+    snapshot.fields["slashCommands"] = json!(slash_commands(None));
     let version = instance.output(&["--version"]).await;
     let Ok((true, version)) = version else {
         snapshot.fields["status"] = json!("error");
@@ -427,26 +489,16 @@ async fn inspect(instance: Instance, cwd: Option<&str>) -> Snapshot {
         snapshot.fields["message"] = json!("Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again.");
     }
     snapshot.fields["auth"] = auth;
+    snapshot.fields["skills"] = json!(super::skills::discover(
+        instance,
+        cwd.map(Path::new).filter(|path| path.is_dir()),
+    ));
     let (models, routes) = catalog(&init["models"]);
     if !models.is_empty() {
         snapshot.fields["models"] = json!(models);
         snapshot.routes = routes;
     }
-    if let Some(commands) = init["commands"].as_array() {
-        snapshot.fields["slashCommands"] = json!(commands
-            .iter()
-            .filter_map(|command| {
-                let mut item = json!({"name":string(command,"name")?.trim_start_matches('/')});
-                if let Some(description) = string(command, "description") {
-                    item["description"] = json!(description);
-                }
-                if let Some(hint) = string(command, "argumentHint") {
-                    item["input"] = json!({"hint":hint});
-                }
-                Some(item)
-            })
-            .collect::<Vec<_>>());
-    }
+    snapshot.fields["slashCommands"] = json!(slash_commands(init["commands"].as_array()));
     let (mut limits, overage) = usage(reported_usage.as_ref());
     let account = &init["account"];
     let saved_oauth = string(account, "subscriptionType").is_some()
@@ -646,6 +698,13 @@ mod tests {
             models[0]["capabilities"]["optionDescriptors"][0]["options"][1]["id"],
             "high"
         );
+        let (ultracode, _) = catalog(&json!([
+            {"value":"opus","resolvedModel":"claude-opus","supportedEffortLevels":["high","ultracode"]}
+        ]));
+        let descriptors = ultracode[0]["capabilities"]["optionDescriptors"].as_array().unwrap();
+        assert_eq!(descriptors[0]["options"].as_array().unwrap().len(), 2);
+        assert_eq!(descriptors[1]["id"], "ultracode");
+        assert_eq!(slash_commands(None)[0]["name"], "compact");
     }
 
     #[test]

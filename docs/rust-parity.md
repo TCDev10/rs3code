@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 18   | 21      | 14         | 221     |
-| HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
+| RPC methods and streams                                | 274   | 21   | 22      | 14         | 217     |
+| HTTP endpoints                                         | 94    | 10   | 1       | 0          | 83      |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 8    | 6       | 0          | 51      |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 0    | 2       | 0          | 8       |
-| Feature areas                                          | 24    | 0    | 5       | 7          | 12      |
-| **Total**                                              | 470   | 38   | 35      | 21         | 376     |
+| Providers                                              | 10    | 1    | 1       | 0          | 8       |
+| Feature areas                                          | 24    | 1    | 5       | 7          | 11      |
+| **Total**                                              | 470   | 44   | 35      | 21         | 370     |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -36,17 +36,17 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | server.refreshProviders                     | request | partial     | Refreshes Claude version, auth, models and usage from the CLI, including usage-only refresh and workspace probes. Other providers still use cached statuses. |
 | server.getProviderRuntimeModeLimits         | request | partial     | Checks Claude Auto mode restrictions in settings. Other drivers have no Rust mode limits. |
 | server.updateProvider                       | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| provider.consumeResetCredit                 | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
+| provider.consumeResetCredit                 | request | partial     | Claude can inspect and consume usage reset credits. Other drivers have no Rust reset-credit flow. |
 | provider.auth.start                         | request | partial     | Claude starts CLI login with subscription, Console and SSO methods. Other drivers have no Rust controller here. |
 | provider.auth.respond                       | request | partial     | Claude browser interactions need no in-band response and return a typed setup error for one. Other drivers have no Rust controller here. |
 | provider.auth.complete                      | request | partial     | Claude passes the one-time code to the CLI over stdin and verifies sign-in. Other drivers have no Rust controller here. |
 | provider.chatgpt.reconnect-profile          | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | provider.chatgpt.import-profile             | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | provider.chatgpt.handoff.subscribe          | stream  | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| provider.auth.cancel                        | request | partial     | Claude cancels the callerÃ¢â‚¬â„¢s CLI login flow. Other drivers have no Rust controller here. |
+| provider.auth.cancel                        | request | partial     | Claude cancels the caller's CLI login flow. Other drivers have no Rust controller here. |
 | provider.auth.removeMethod                  | request | partial     | Claude returns a typed error because the CLI owns its sign-in methods. Other drivers have no Rust controller here. |
 | provider.auth.logout                        | request | partial     | Claude stops sessions sharing the credential directory and runs CLI logout. Other drivers have no Rust controller here. |
-| provider.auth.subscribe                     | stream  | partial     | Claude streams the authenticated client sessionÃ¢â‚¬â„¢s flow state. Other drivers have no Rust controller here. |
+| provider.auth.subscribe                     | stream  | partial     | Claude streams the authenticated client session's flow state. Other drivers have no Rust controller here. |
 | provider.install.start                      | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | provider.install.cancel                     | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | provider.install.subscribe                  | stream  | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
@@ -190,9 +190,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | agentSessions.scan                          | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | agentSessions.import                        | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | assets.createUrl                            | request | done        | signed asset URLs served by /api/assets                                                                                                                                                                                                                     |
-| assets.persistChatAttachments               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| attachments.createUploadUrl                 | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| attachments.delete                          | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
+| assets.persistChatAttachments               | request | done        | Persists pasted chat images under stable attachment ids |
+| attachments.createUploadUrl                 | request | done        | Issues a signed upload URL for image and file attachments |
+| attachments.delete                          | request | done        | Deletes a pending attachment upload |
 | mcpApps.callTool                            | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | mcpApps.toolInfo                            | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | mcpApps.updateModelContext                  | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
@@ -380,7 +380,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | GET    | /.well-known/t3/desktop-readiness               | missing     | not routed (404)                                                             |
 | POST   | /api/observability/v1/traces                    | missing     | not routed (404)                                                             |
 | GET    | /api/assets/*                                   | done        | signed asset files                                                           |
-| POST   | /api/attachments/upload/*                       | missing     | not routed (404)                                                             |
+| POST   | /api/attachments/upload/*                       | done        | stores a signed attachment upload                                            |
 | GET    | /ws                                             | done        | Effect RPC over WebSocket                                                    |
 | GET    | /ws/voice                                       | missing     | not routed (404)                                                             |
 | GET    | /api/voice/synthesis/audio                      | missing     | not routed (404)                                                             |
@@ -413,7 +413,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | delegated_task.completion-delivery.dispose     | missing     | event appended, command has no effect                                                                                       |
 | delegated_task.request                         | missing     | event appended, command has no effect                                                                                       |
 | delegated_task.wake-policy                     | missing     | event appended, command has no effect                                                                                       |
-| message.dispatch                               | partial     | Starts or resumes Claude and Codex turns. Claude streams replies and handles approvals. Attachments, steering and queueing remain. |
+| message.dispatch                               | partial     | Starts or resumes Claude and Codex turns. Claude streams replies, handles approvals, attachments, steering and queued turns. Codex still uses exec. |
 | notification.delivery.accept                   | missing     | event appended, command has no effect                                                                                       |
 | prepared-run.fail                              | missing     | event appended, command has no effect                                                                                       |
 | prepared-run.progress                          | missing     | event appended, command has no effect                                                                                       |
@@ -486,7 +486,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Provider            | TS driver         | Rust status | Notes                                                                                                                                                                                                                                      |
 | ------------------- | ----------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Codex               | CodexDriver       | partial     | runs `codex exec --json` and `codex exec resume`; no app-server protocol, so no approvals, runtime requests, user-input questions, interrupts that kill the process, streaming tool items, plans, subagents, model catalog or usage limits |
-| Claude              | ClaudeDriver      | partial     | Runs Claude Code over stream-json with persisted native resume, text and reasoning streaming, tool activity, permission callbacks, questions, interrupt, live catalogs, usage and auth. Attachments, queued/steered turns, background subagent continuation, streamed command output, and usage reset credits remain. |
+| Claude              | ClaudeDriver      | done        | Runs Claude Code over stream-json: sessions, streaming, approvals, questions, MCP elicitation, resume, interrupt, queueing, steering, attachments, models, skills, usage limits, reset credits and CLI auth. |
 | Cursor              | CursorDriver      | missing     | no Rust driver                                                                                                                                                                                                                             |
 | Fx                  | FxDriver          | missing     | no Rust driver                                                                                                                                                                                                                             |
 | OpenCode            | OpenCodeDriver    | missing     | no Rust driver                                                                                                                                                                                                                             |
@@ -502,7 +502,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ---------------------------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------- |
 | Provider status checks (installed, auth, models)                                               | partial     | Probes Claude installation, sign-in and model catalog live. Other drivers use TS status caches. |
 | Provider auth / install flows (provider.auth._, provider.install._)                            | partial     | Claude CLI sign-in and logout work. Other driversÃ¢â‚¬â„¢ sign-in and provider installs remain. |
-| Approvals and runtime requests (runtime-request.respond)                                       | partial     | Claude tool permission and structured question callbacks are live. Codex exec never asks for approvals. |
+| Approvals and runtime requests (runtime-request.respond)                                       | partial     | Claude tool permission, structured question and MCP elicitation callbacks are live. Codex exec never asks for approvals. |
 | Interrupt / stop running turn                                                                  | partial     | Claude sends a native interrupt and terminates an unresponsive CLI. Other providers lack process interruption. |
 | Checkpoints and turn diffs (orchestration.getTurnDiff, getFullThreadDiff, checkpoint.rollback) | missing     |                                                                                        |
 | Scheduled tasks / automations                                                                  | empty stub  | scheduledTasks.subscribe returns no tasks; upsert/run/delete missing                   |
@@ -512,7 +512,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Device state / simulators / device hub                                                         | empty stub  |                                                                                        |
 | Git actions (pull, refs, switch, create ref, init, stacked actions)                            | missing     | status and branch reads exist                                                          |
 | Pull requests and issues                                                                       | missing     |                                                                                        |
-| Attachments upload and persistence                                                             | missing     | POST /api/attachments/upload/* not routed                                              |
+| Attachments upload and persistence                                                             | done        | Signed uploads, chat image persistence, pending delete and asset download |
 | Preview sessions and preview tunnel                                                            | empty stub  | preview.list empty                                                                     |
 | HTML render / html preview theme                                                               | empty stub  |                                                                                        |
 | Voice / dictation / read aloud (/ws/voice, /api/voice/*)                                       | missing     |                                                                                        |

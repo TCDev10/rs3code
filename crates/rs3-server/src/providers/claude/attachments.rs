@@ -505,3 +505,77 @@ pub(crate) async fn download(state: &AppState, uri: &str) -> Option<Response> {
     }
     Some(response)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::Auth, bootstrap::Bootstrap, db::Database, settings::SettingsStore};
+
+    fn state() -> (tempfile::TempDir, AppState) {
+        let temp = tempfile::tempdir().unwrap();
+        let bootstrap = serde_json::from_value::<Bootstrap>(json!({"t3Home":temp.path()})).unwrap();
+        let auth = Auth::load(temp.path(), None).unwrap();
+        let settings = SettingsStore::load(temp.path()).unwrap();
+        let t3_home = temp.path().to_path_buf();
+        (
+            temp,
+            AppState::new(
+                bootstrap,
+                t3_home,
+                Database::open_in_memory(),
+                auth,
+                settings,
+                None,
+            ),
+        )
+    }
+
+    #[test]
+    fn claims_pending_uploads_into_the_thread_and_builds_claude_image_content() {
+        let (_temp, state) = state();
+        let png = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+        let issued = issue(
+            &state,
+            &json!({"name":"dot.png","mimeType":"image/png","type":"image","sizeBytes":png.len()}),
+        )
+        .unwrap();
+        let id = issued["attachmentId"].as_str().unwrap();
+        std::fs::create_dir_all(dir(&state)).unwrap();
+        std::fs::write(dir(&state).join(format!("{id}.png")), &png).unwrap();
+        let claimed = claim(
+            &state,
+            "thread-1",
+            &json!([{"id":id,"type":"image","mimeType":"image/png","sizeBytes":png.len(),"name":"dot.png"}]),
+        )
+        .unwrap();
+        assert!(claimed[0]["id"].as_str().unwrap().starts_with("thread-1-"));
+        let content = prompt(&state, "look at this", &claimed).unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert!(claim(&state, "other-thread", &claimed).is_err());
+    }
+
+    #[test]
+    fn persists_chat_images_under_stable_ids() {
+        let (_temp, state) = state();
+        let png = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+        let data = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+        let first = persist(
+            &state,
+            &json!({"threadId":"thread-1","messageId":"m1","attachments":[{
+                "type":"image","name":"dot.png","mimeType":"image/png","sizeBytes":png.len(),"dataUrl":data
+            }]}),
+        )
+        .unwrap();
+        let second = persist(
+            &state,
+            &json!({"threadId":"thread-1","messageId":"m1","attachments":[{
+                "type":"image","name":"dot.png","mimeType":"image/png","sizeBytes":png.len(),"dataUrl":data
+            }]}),
+        )
+        .unwrap();
+        assert_eq!(first["attachments"][0]["id"], second["attachments"][0]["id"]);
+        assert!(path(&state, first["attachments"][0]["id"].as_str().unwrap()).is_some());
+    }
+}

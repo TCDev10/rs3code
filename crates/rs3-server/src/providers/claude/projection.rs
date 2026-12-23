@@ -40,7 +40,7 @@ impl ClaudeRun {
 
 fn capabilities() -> Value {
     json!({
-        "sessions":{"supportsMultipleProviderThreadsPerSession":false,"supportsModelSwitchInSession":false,
+        "sessions":{"supportsMultipleProviderThreadsPerSession":false,"supportsModelSwitchInSession":true,
           "supportsProviderSwitchingViaHandoff":false,"supportsRuntimeModeSwitchInSession":false,"pendingRequestsSurviveRestart":false},
         "threads":{"canCreateEmptyThread":false,"canReadThreadSnapshot":false,"canRollbackThread":false,"canForkThread":false,
           "canForkFromTurn":false,"canForkFromSubagentThread":false,"exposesNativeThreadId":true},
@@ -52,7 +52,7 @@ fn capabilities() -> Value {
           "supportsMcpTools":true,"supportsDynamicToolCallbacks":false},
         "approvals":{"supportsCommandApproval":true,"supportsFileReadApproval":true,"supportsFileChangeApproval":true,
           "supportsApplyPatchApproval":false,"approvalsHaveNativeRequestIds":true,"approvalCallbacksAreLiveOnly":true,"approvalsCanOriginateFromSubagents":true},
-        "planning":{"emitsPlanUpdated":true,"emitsTodoList":false,"emitsProposedPlan":true,"supportsStructuredQuestions":true,"planDeltasHaveItemIds":false},
+        "planning":{"emitsPlanUpdated":true,"emitsTodoList":true,"emitsProposedPlan":true,"supportsStructuredQuestions":true,"planDeltasHaveItemIds":false},
         "subagents":{"supportsSubagents":true,"exposesSubagentThreadIds":false,"emitsSubagentLifecycle":true,
           "canWaitForSubagents":true,"canCloseSubagents":true,"canForkSubagentThread":false},
         "context":{"acceptsSystemContext":false,"acceptsDeveloperContext":false,"acceptsSyntheticUserContext":false,

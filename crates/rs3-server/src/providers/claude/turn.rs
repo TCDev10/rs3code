@@ -21,10 +21,11 @@ pub(super) struct ActiveTurn {
     pending: Arc<Mutex<HashMap<String, RequestKind>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RequestKind {
     Approval { remember: bool },
     Question,
+    Elicitation { content: Value },
 }
 
 pub(crate) async fn stop_group(state: &AppState, group: &str) {
@@ -88,22 +89,26 @@ pub(crate) fn command(state: &Arc<AppState>, command: &Value) -> Option<Result<V
         kind,
         "thread.stop" | "run.interrupt" | "provider-session.detach"
     ) {
-        if let Some(active) = active {
-            let targeted = match kind {
-                "provider-session.detach" => command["providerSessionId"] == active.session,
-                "run.interrupt" => command["runId"] == active.run,
-                _ => true,
-            };
-            if targeted {
-                if kind != "provider-session.detach"
-                    && command["holdQueue"] != false
-                    && !queued.work.is_empty()
-                {
-                    queued.held = true;
-                    let _ = state
-                        .db
-                        .claude_queue_positions(thread_id, &queued.ids(), true);
-                }
+        let targeted = match (kind, active) {
+            ("provider-session.detach", Some(active)) => {
+                command["providerSessionId"] == active.session
+            }
+            ("run.interrupt", Some(active)) => command["runId"] == active.run,
+            (_, Some(_)) => true,
+            _ => active.is_none(),
+        };
+        if targeted
+            && kind != "provider-session.detach"
+            && command["holdQueue"] != false
+            && !queued.work.is_empty()
+        {
+            queued.held = true;
+            let _ = state
+                .db
+                .claude_queue_positions(thread_id, &queued.ids(), true);
+        }
+        if targeted {
+            if let Some(active) = active {
                 active.stop.send_replace(true);
             }
         }
@@ -140,6 +145,9 @@ pub(crate) fn command(state: &Arc<AppState>, command: &Value) -> Option<Result<V
         },
         RequestKind::Question => {
             kind == "thread.user-input.dismiss" || command["answers"].is_object()
+        }
+        RequestKind::Elicitation { .. } => {
+            matches!(decision, Some("accept" | "acceptForSession" | "decline" | "cancel"))
         }
     };
     if !valid {
@@ -647,7 +655,7 @@ impl Outcome {
             };
         }
         if contains("not logged in") || contains("invalid api key") || contains("authentication") {
-            return Self::failure("Claude could not authenticate. Check this providerÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢s sign-in or configured credentials.");
+            return Self::failure("Claude could not authenticate. Check this provider's sign-in or configured credentials.");
         }
         if frame["terminal_reason"] == "interrupted" || contains("interrupt") {
             return Self::status("interrupted");
@@ -676,7 +684,7 @@ async fn run_turn(
     }
     let cwd_path = Path::new(cwd);
     if !cwd_path.is_dir() {
-        return Outcome::failure("ClaudeÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢s workspace directory is unavailable.");
+        return Outcome::failure("Claude's workspace directory is unavailable.");
     }
     let mode = permission_mode(thread, instance.auto_limit(cwd_path).is_some());
     let output_root = tempfile::Builder::new()
@@ -870,6 +878,13 @@ async fn run_turn(
                             break Outcome::failure("Claude Code closed the approval channel.");
                         }
                         pending.settle(state,run,"resolved",Some(&answer));
+                        if matches!(pending.kind, RequestKind::Elicitation { .. })
+                            && answer["decision"] == "acceptForSession"
+                        {
+                            if let Some(key) = elicitation_key(run, &pending.tool) {
+                                state.claude.elicitation_grants.lock().unwrap().insert(key);
+                            }
+                        }
                     }
                 }
             }
@@ -921,6 +936,10 @@ async fn run_turn(
                     }
                     Some("rate_limit_event") => status::rate_event(state,instance,&frame["rate_limit_info"]),
                     Some("control_request") => {
+                        if let Some(response) = elicitation_auto(state, run, &frame) {
+                            let _ = timeout(Duration::from_secs(2), wire.send(&response)).await;
+                            continue;
+                        }
                         if let Some(pending) = Pending::new(run,output.native.as_deref(),&frame) {
                             if requested_stop {
                                 let _ = timeout(Duration::from_secs(2),wire.send(&pending.answer(&json!({"decision":"cancel"})))).await;
@@ -928,7 +947,7 @@ async fn run_turn(
                                 if state.db.claude_request(run,&pending.request,pending.card.clone()).is_err() {
                                     break Outcome::failure("Could not save the Claude approval request.");
                                 }
-                                requests.lock().unwrap().insert(pending.id.clone(),pending.kind);
+                                requests.lock().unwrap().insert(pending.id.clone(),pending.kind.clone());
                                 output.pending.insert(pending.id.clone(),pending);
                                 publish_shell(state,&run.thread,state.db.max_sequence());
                                 publish_thread(state,&run.thread);
@@ -1131,6 +1150,22 @@ impl Output {
                 json!({"planId":format!("claude-plan:{}:{id}",run.run),"markdown":input["plan"],"streaming":false}),
             ),
             "AskUserQuestion" => return,
+            "TodoWrite" => {
+                let steps = todo_steps(input);
+                let _ = state.db.claude_item(
+                    run,
+                    run.item(
+                        &format!("claude-todo:{}:{id}", run.run),
+                        self.native.as_deref(),
+                        "completed",
+                        json!({"type":"todo_list","planId":format!("claude-plan:{}:{id}", run.run),"steps":steps}),
+                    ),
+                );
+                (
+                    "system_notice",
+                    json!({"message":"Claude updated the todo list."}),
+                )
+            }
             _ => (
                 "system_notice",
                 json!({"message":format!("Claude tool: {name}")}),
@@ -1274,10 +1309,13 @@ struct Pending {
 impl Pending {
     fn new(run: &ClaudeRun, native: Option<&str>, frame: &Value) -> Option<Self> {
         let tool = &frame["request"];
+        let native_id = string(frame, "request_id")?;
+        if tool["subtype"] == "elicitation" {
+            return elicitation(run, native, native_id, tool);
+        }
         if tool["subtype"] != "can_use_tool" {
             return None;
         }
-        let native_id = string(frame, "request_id")?;
         let name = string(tool, "tool_name")?;
         let id = format!("claude-request:{}:{native_id}", run.run);
         let suggestions = session_permissions(tool);
@@ -1341,6 +1379,14 @@ impl Pending {
     fn answer(&self, answer: &Value) -> Value {
         let decision = answer["decision"].as_str();
         let tool_id = &self.tool["tool_use_id"];
+        if let RequestKind::Elicitation { content } = &self.kind {
+            let response = match decision {
+                Some("accept" | "acceptForSession") => json!({"action":"accept","content":content}),
+                Some("decline") => json!({"action":"decline"}),
+                _ => json!({"action":"cancel"}),
+            };
+            return json!({"type":"control_response","response":{"subtype":"success","request_id":self.native,"response":response}});
+        }
         let mut response = if matches!(self.kind, RequestKind::Question)
             && answer["answers"].is_object()
         {
@@ -1408,6 +1454,112 @@ impl Pending {
         publish_shell(state, &run.thread, state.db.max_sequence());
         publish_thread(state, &run.thread);
     }
+}
+
+fn todo_steps(input: &Value) -> Vec<Value> {
+    input["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, todo)| {
+            let text = string(todo, "content")?;
+            let status = match todo["status"].as_str() {
+                Some("completed") => "completed",
+                Some("in_progress") => "running",
+                _ => "pending",
+            };
+            Some(json!({"id":format!("todo-{index}"),"text":text,"status":status}))
+        })
+        .collect()
+}
+
+fn elicitation_key(run: &ClaudeRun, request: &Value) -> Option<String> {
+    Some(format!(
+        "{}\0{}\0{}",
+        run.thread,
+        string(request, "mcp_server_name")?,
+        string(request, "message")?
+    ))
+}
+
+fn elicitation_content(request: &Value) -> Option<Value> {
+    if request["mode"] == "url" {
+        return None;
+    }
+    let schema = request.get("requested_schema")?;
+    if schema["type"] != "object" && !schema["properties"].is_object() {
+        return None;
+    }
+    let properties = schema["properties"].as_object();
+    let required: HashSet<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut content = serde_json::Map::new();
+    for (name, field) in properties.into_iter().flatten() {
+        if let Some(default) = field.get("default") {
+            content.insert(name.clone(), default.clone());
+        } else if required.contains(name.as_str()) {
+            return None;
+        }
+    }
+    Some(Value::Object(content))
+}
+
+fn elicitation_response(id: &str, action: &str, content: Option<&Value>) -> Value {
+    let mut response = json!({"action": action});
+    if let Some(content) = content {
+        response["content"] = content.clone();
+    }
+    json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})
+}
+
+fn elicitation_auto(state: &AppState, run: &ClaudeRun, frame: &Value) -> Option<Value> {
+    let request = &frame["request"];
+    if request["subtype"] != "elicitation" {
+        return None;
+    }
+    let id = string(frame, "request_id")?;
+    let Some(content) = elicitation_content(request) else {
+        return Some(elicitation_response(id, "cancel", None));
+    };
+    elicitation_key(run, request)
+        .filter(|key| state.claude.elicitation_grants.lock().unwrap().contains(key))
+        .map(|_| elicitation_response(id, "accept", Some(&content)))
+}
+
+fn elicitation(run: &ClaudeRun, native: Option<&str>, native_id: &str, request: &Value) -> Option<Pending> {
+    let content = elicitation_content(request)?;
+    let id = format!("claude-request:{}:{native_id}", run.run);
+    let prompt = string(request, "message").unwrap_or("An MCP server needs your approval.");
+    let app = string(request, "display_name")
+        .or_else(|| string(request, "title"))
+        .or_else(|| string(request, "mcp_server_name"));
+    let mut fields = json!({"type":"approval_request","requestId":id,"requestKind":"mcp-elicitation",
+        "title":string(request,"title").unwrap_or("MCP request"),"prompt":prompt,
+        "options":[
+            {"decision":"cancel","label":"Cancel"},
+            {"decision":"decline","label":"Decline"},
+            {"decision":"acceptForSession","label":"Always allow this session"},
+            {"decision":"accept","label":"Approve"}
+        ]});
+    if let Some(app) = app {
+        fields["appName"] = json!(app);
+    }
+    Some(Pending {
+        id: id.clone(),
+        native: native_id.into(),
+        tool: request.clone(),
+        kind: RequestKind::Elicitation { content },
+        request: json!({"id":id,"nodeId":run.node,"providerTurnId":native.map(|_| &run.turn),
+            "nativeRequestRef":{"driver":DRIVER,"nativeId":native_id,"strength":"strong"},
+            "kind":"mcp-elicitation","status":"pending","createdAt":now(),"resolvedAt":null,
+            "responseCapability":{"type":"live","providerSessionId":run.session}}),
+        card: run.item(&format!("item:{id}"), native, "waiting", fields),
+    })
 }
 
 fn session_permissions(tool: &Value) -> Vec<Value> {
@@ -1633,5 +1785,123 @@ mod tests {
         let outcome = Outcome::result(&frame);
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.class, Some("usage_limit"));
+    }
+
+    #[test]
+    fn todo_write_and_elicitation_become_live_thread_items() {
+        let (_temp, state, run) = fixture();
+        let mut output = Output::default();
+        output.tool_started(
+            &state,
+            &run,
+            &json!({"id":"todo-1","name":"TodoWrite","input":{"todos":[
+                {"content":"Write tests","status":"in_progress"},
+                {"content":"Ship","status":"pending"}
+            ]}}),
+        );
+        let items = state.db.thread_projection("thread").unwrap()["turnItems"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let todo = items.iter().find(|item| item["type"] == "todo_list").unwrap();
+        assert_eq!(todo["steps"][0]["status"], "running");
+        assert_eq!(todo["steps"][1]["text"], "Ship");
+
+        let frame = json!({"type":"control_request","request_id":"elicit-1","request":{
+            "subtype":"elicitation","mcp_server_name":"deploys","message":"Deploy web to production?",
+            "mode":"form","requested_schema":{"type":"object","properties":{}},"display_name":"Deploy"
+        }});
+        let pending = Pending::new(&run, None, &frame).unwrap();
+        assert_eq!(pending.request["kind"], "mcp-elicitation");
+        assert_eq!(pending.card["appName"], "Deploy");
+        let accepted = pending.answer(&json!({"decision":"accept"}));
+        assert_eq!(accepted["response"]["response"]["action"], "accept");
+        assert_eq!(accepted["response"]["response"]["content"], json!({}));
+        let cancelled = Pending::new(
+            &run,
+            None,
+            &json!({"request_id":"elicit-2","request":{"subtype":"elicitation","mode":"url","mcp_server_name":"auth","message":"Sign in"}}),
+        );
+        assert!(cancelled.is_none());
+        assert_eq!(
+            elicitation_auto(
+                &state,
+                &run,
+                &json!({"request_id":"elicit-2","request":{"subtype":"elicitation","mode":"url","mcp_server_name":"auth","message":"Sign in"}})
+            )
+            .unwrap()["response"]["response"]["action"],
+            "cancel"
+        );
+    }
+
+    #[test]
+    fn queued_claude_turns_can_be_reordered_and_cancelled() {
+        let (_temp, state, _run) = fixture();
+        let state = std::sync::Arc::new(state);
+        let first = state
+            .db
+            .add_user_message(
+                "thread",
+                "queued-1",
+                "later",
+                "q1",
+                &now(),
+                DRIVER,
+                None,
+                None,
+                Some(1),
+            )
+            .unwrap();
+        let second = state
+            .db
+            .add_user_message(
+                "thread",
+                "queued-2",
+                "sooner",
+                "q2",
+                &now(),
+                DRIVER,
+                None,
+                None,
+                Some(2),
+            )
+            .unwrap();
+        command(&state, &json!({"type":"thread.stop","threadId":"thread"}))
+            .unwrap()
+            .unwrap();
+        command(
+            &state,
+            &json!({"type":"queued-run.reorder","threadId":"thread","runId":second.2,"beforeRunId":first.2}),
+        )
+        .unwrap()
+        .unwrap();
+        let queued = state.db.claude_queued("thread");
+        assert_eq!(queued[0].0["id"], second.2);
+        command(
+            &state,
+            &json!({"type":"queued-run.cancel","threadId":"thread","runId":first.2}),
+        )
+        .unwrap()
+        .unwrap();
+        let remaining = state.db.claude_queued("thread");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0["id"], second.2);
+        assert_eq!(
+            state.db.thread_projection("thread").unwrap()["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|run| run["id"] == first.2)
+                .unwrap()["status"],
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn maps_runtime_modes_onto_claude_permission_modes() {
+        assert_eq!(permission_mode(&json!({"runtimeMode":"full-access"}), false), "bypassPermissions");
+        assert_eq!(permission_mode(&json!({"runtimeMode":"auto"}), true), "default");
+        assert_eq!(permission_mode(&json!({"interactionMode":"plan","runtimeMode":"auto"}), false), "plan");
+        assert_eq!(permission_mode(&json!({"runtimeMode":"read-only"}), false), "dontAsk");
     }
 }

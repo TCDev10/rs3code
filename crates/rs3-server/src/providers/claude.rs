@@ -6,6 +6,8 @@ mod auth;
 mod credits;
 #[path = "claude/process.rs"]
 mod process;
+#[path = "claude/skills.rs"]
+mod skills;
 #[path = "claude/status.rs"]
 mod status;
 #[path = "claude/tasks.rs"]
@@ -36,6 +38,7 @@ pub(crate) struct Claude {
     auth: auth::AuthFlows,
     claims: credits::Claims,
     snapshots: Mutex<HashMap<String, status::Snapshot>>,
+    elicitation_grants: Mutex<std::collections::HashSet<String>>,
     provider_changes: broadcast::Sender<()>,
     initial_probe: std::sync::atomic::AtomicBool,
 }
@@ -48,6 +51,7 @@ impl Claude {
             auth: auth::AuthFlows::new(),
             claims: credits::Claims::default(),
             snapshots: Mutex::default(),
+            elicitation_grants: Mutex::default(),
             provider_changes: broadcast::channel(32).0,
             initial_probe: false.into(),
         }
