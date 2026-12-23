@@ -109,6 +109,18 @@ pub(super) fn model_route(state: &AppState, instance: &Instance, model: &str) ->
         .unwrap_or_else(|| model.to_owned())
 }
 
+pub(super) fn current(state: &AppState, instance: &Instance) -> Value {
+    state
+        .claude
+        .snapshots
+        .lock()
+        .unwrap()
+        .get(&instance.id)
+        .filter(|s| &s.instance == instance)
+        .map(|s| s.fields.clone())
+        .unwrap_or_default()
+}
+
 fn catalog(models: &Value) -> (Vec<Value>, HashMap<String, String>) {
     let mut routes = HashMap::new();
     let mut entries = Vec::new();
@@ -435,7 +447,23 @@ async fn inspect(instance: Instance, cwd: Option<&str>) -> Snapshot {
             })
             .collect::<Vec<_>>());
     }
-    let (limits, overage) = usage(reported_usage.as_ref());
+    let (mut limits, overage) = usage(reported_usage.as_ref());
+    let account = &init["account"];
+    let saved_oauth = string(account, "subscriptionType").is_some()
+        && !string(account, "apiKeySource").is_some_and(|source| source != "none")
+        && !instance.explicit_oauth();
+    if saved_oauth && instance.usage_access {
+        if let Some(id) = super::credits::account_id(instance).await {
+            snapshot.fields["auth"]["workspaceId"] = json!(id);
+        }
+        if limits["unavailable"].is_null() {
+            if let Some(version) = string(&snapshot.fields, "version") {
+                if let Some(credits) = super::credits::inspect(instance, version).await {
+                    limits["resetCredits"] = credits;
+                }
+            }
+        }
+    }
     snapshot.fields["usageLimits"] = limits;
     snapshot.overage = overage;
     snapshot

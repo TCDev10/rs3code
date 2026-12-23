@@ -24,11 +24,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .route("/api/attachments/upload/{token}", post(crate::claude::attachment_upload))
         .fallback(static_or_not_found)
         .with_state(state)
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     let mut res = (status, body.to_string()).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -348,6 +349,7 @@ async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap,
 
 async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = percent_decode(uri.path());
+    if let Some(response) = crate::claude::attachment_download(&state, &path).await { return response; }
     if let Some((status, mime, bytes)) = crate::assets::serve(&state, &path) {
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         return (code, [(header::CONTENT_TYPE, mime)], bytes).into_response();

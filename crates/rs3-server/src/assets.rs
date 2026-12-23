@@ -65,6 +65,7 @@ fn percent_encode_name(name: &str) -> String {
 fn resolve_resource(state: &AppState, resource: &Value) -> Option<PathBuf> {
     let kind = resource.get("_tag").and_then(Value::as_str)?;
     match kind {
+        "attachment" => crate::claude::attachment_path(state, resource["attachmentId"].as_str()?),
         "project-favicon" => {
             let cwd = resource.get("cwd").and_then(Value::as_str)?;
             if let Some(p) = resource.get("path").and_then(Value::as_str) {
@@ -118,12 +119,16 @@ pub fn create_url(state: &AppState, payload: &Value) -> Result<Value, String> {
         return Err("asset not found".to_string());
     }
     let expires_at = now_ms() + ASSET_TTL_MS;
-    let claims = json!({
+    let mut claims = json!({
         "version": 1,
         "kind": "rs3-file",
         "filePath": path.to_string_lossy(),
         "expiresAt": expires_at,
     });
+    if resource["_tag"] == "attachment" {
+        claims = json!({"kind":"rs3-attachment-file","attachmentId":resource["attachmentId"],
+            "name":resource["fileName"],"disposition":resource["disposition"],"expiresAt":expires_at});
+    }
     let token = state.auth.issue_token(&claims);
     let name = file_name_of(&path, "asset");
     let mut result = json!({

@@ -14,6 +14,7 @@ use tokio::time::{timeout, Instant};
 
 pub(super) struct ActiveTurn {
     group: String,
+    run: String,
     session: String,
     stop: watch::Sender<bool>,
     responses: mpsc::UnboundedSender<Value>,
@@ -44,7 +45,7 @@ pub(crate) async fn stop_group(state: &AppState, group: &str) {
     }
 }
 
-pub(crate) fn command(state: &AppState, command: &Value) -> Option<Result<Value, String>> {
+pub(crate) fn command(state: &Arc<AppState>, command: &Value) -> Option<Result<Value, String>> {
     let kind = string(command, "type")?;
     if !matches!(
         kind,
@@ -52,27 +53,73 @@ pub(crate) fn command(state: &AppState, command: &Value) -> Option<Result<Value,
             | "runtime-request.respond"
             | "thread.user-input.dismiss"
             | "provider-session.detach"
+            | "run.interrupt"
+            | "queue.resume"
+            | "queued-run.start"
+            | "queued-run.cancel"
+            | "queued-run.reorder"
+            | "queued-run.edit"
+            | "queued-message.promote-to-steer"
+            | "subagent.stop"
+            | "prepared-run.release"
     ) {
         return None;
     }
     let thread_id = string(command, "threadId")?;
-    let turns = state.claude.turns.lock().unwrap();
+    let mut turns = state.claude.turns.lock().unwrap();
+    let mut queues = state.claude.queues.lock().unwrap();
+    let queued = queues
+        .entry(thread_id.to_owned())
+        .or_insert_with(|| load_queue(state, thread_id));
     let active = turns.get(thread_id);
-    if active.is_none() {
+    if active.is_none() && queued.work.is_empty() {
         let thread = state.db.thread_payload(thread_id)?;
         Instance::from_settings(
             &state.settings.current(),
-            string(&thread, "providerInstanceId")?,
+            string(&thread["modelSelection"], "instanceId")
+                .or_else(|| string(&thread, "providerInstanceId"))?,
         )?;
     }
+    if kind.starts_with("queued-") || matches!(kind, "queue.resume" | "prepared-run.release") {
+        return Some(queue_command(state, command, thread_id, &mut turns, queued));
+    }
     let reply = || json!({"sequence":state.db.max_sequence()});
-    if matches!(kind, "thread.stop" | "provider-session.detach") {
+    if matches!(
+        kind,
+        "thread.stop" | "run.interrupt" | "provider-session.detach"
+    ) {
         if let Some(active) = active {
-            if kind == "thread.stop" || command["providerSessionId"] == active.session {
+            let targeted = match kind {
+                "provider-session.detach" => command["providerSessionId"] == active.session,
+                "run.interrupt" => command["runId"] == active.run,
+                _ => true,
+            };
+            if targeted {
+                if kind != "provider-session.detach"
+                    && command["holdQueue"] != false
+                    && !queued.work.is_empty()
+                {
+                    queued.held = true;
+                    let _ = state
+                        .db
+                        .claude_queue_positions(thread_id, &queued.ids(), true);
+                }
                 active.stop.send_replace(true);
             }
         }
         return Some(Ok(reply()));
+    }
+    if kind == "subagent.stop" {
+        return Some(
+            active
+                .ok_or_else(|| "This Claude session has stopped.".to_owned())
+                .and_then(|a| {
+                    a.responses
+                        .send(command.clone())
+                        .map_err(|_| "This Claude session has stopped.".to_owned())
+                })
+                .map(|_| reply()),
+        );
     }
     let Some(active) = active else {
         return Some(Err("This Claude request has expired.".into()));
@@ -140,6 +187,75 @@ pub(crate) fn start_turn(
     ))
 }
 
+#[derive(Default)]
+pub(super) struct Queue {
+    held: bool,
+    work: std::collections::VecDeque<Work>,
+}
+
+impl Queue {
+    fn ids(&self) -> Vec<&str> {
+        self.work
+            .iter()
+            .map(|work| work.result.2.as_str())
+            .collect()
+    }
+}
+
+pub(super) fn restore_queues(state: &Arc<AppState>) {
+    let mut turns = state.claude.turns.lock().unwrap();
+    let mut queues = state.claude.queues.lock().unwrap();
+    for thread in state.db.claude_queued_threads() {
+        let queue = queues
+            .entry(thread.clone())
+            .or_insert_with(|| load_queue(state, &thread));
+        advance(state, &thread, &mut turns, queue);
+    }
+}
+
+fn load_queue(state: &AppState, id: &str) -> Queue {
+    let Some(thread) = state.db.thread_payload(id) else {
+        return Queue::default();
+    };
+    let cwd = crate::threads::thread_cwd(state, &thread);
+    let held = thread["queueHeld"] == true;
+    let settings = state.settings.current();
+    let work = state
+        .db
+        .claude_queued(id)
+        .into_iter()
+        .filter_map(|(run, message)| {
+            let mut thread = thread.clone();
+            let instance = Instance::from_settings(&settings, string(&run, "providerInstanceId")?)?;
+            thread["modelSelection"] = run["modelSelection"].clone();
+            Some(Work {
+                thread,
+                instance,
+                cwd: cwd.clone(),
+                text: message["text"].as_str()?.into(),
+                attachments: message["attachments"].clone(),
+                fresh: run["freshContext"] == true,
+                result: (
+                    state.db.max_sequence(),
+                    run["ordinal"].as_i64()?,
+                    string(&run, "id")?.into(),
+                ),
+            })
+        })
+        .collect();
+    Queue { held, work }
+}
+
+struct Work {
+    thread: Value,
+    instance: Instance,
+    cwd: String,
+    text: String,
+    attachments: Value,
+    fresh: bool,
+    result: (i64, i64, String),
+}
+
 fn start(
     state: &Arc<AppState>,
     instance: Instance,
@@ -154,53 +270,254 @@ fn start(
         return Err("Claude is disabled in T3 Code settings.".into());
     }
     let thread_id = string(thread, "id").ok_or("thread id is required")?;
-    if message["attachments"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Err("Claude attachments require the TypeScript server.".into());
-    }
-    let group = instance.group();
     let signing_out = state.claude.auth.logging_out.lock().unwrap();
-    if signing_out.contains(&group) {
+    if signing_out.contains(&instance.group()) {
         return Err("Claude Code sign-out is in progress.".into());
     }
     let mut turns = state.claude.turns.lock().unwrap();
     if let Some(previous) = state.db.claude_message_run(thread_id, message_id) {
         return Ok(previous);
     }
-    if turns.contains_key(thread_id) {
-        return Err("Claude is already running a turn in this thread.".into());
+    let attachments = super::attachments::claim(state, thread_id, &message["attachments"])?;
+    let mut queues = state.claude.queues.lock().unwrap();
+    let queue = queues
+        .entry(thread_id.into())
+        .or_insert_with(|| load_queue(state, thread_id));
+    let mode = string(&message["dispatchMode"], "type").unwrap_or("start_immediately");
+    let active = turns.get(thread_id);
+    if mode == "steer_active" {
+        let active = active
+            .filter(|a| message["dispatchMode"]["targetRunId"] == a.run)
+            .ok_or("The Claude turn is no longer active.")?;
+        return steer(
+            state,
+            active,
+            thread_id,
+            message_id,
+            text,
+            &attachments,
+            command_id,
+        );
     }
-    let opened_at = now();
+    let restart = mode == "restart_active"
+        && active.is_some_and(|a| message["dispatchMode"]["targetRunId"] == a.run);
+    let queued = active.is_some() || queue.held || !queue.work.is_empty() || mode == "defer_start";
+    if mode == "defer_start" {
+        queue.held = true;
+    }
+    let position = queued.then_some(queue.work.len() + 1);
     let result = state.db.add_user_message(
         thread_id,
         message_id,
         text,
         command_id,
-        &opened_at,
+        &now(),
         DRIVER,
         Some(&thread["modelSelection"]),
+        Some(&attachments),
+        position,
     )?;
+    let work = Work {
+        thread: thread.clone(),
+        instance,
+        cwd,
+        text: text.into(),
+        attachments,
+        fresh: message["freshContext"] == true,
+        result: result.clone(),
+    };
+    if queued {
+        if restart {
+            queue.work.push_front(work);
+            queue.held = false;
+            active.unwrap().stop.send_replace(true);
+        } else {
+            queue.work.push_back(work);
+        }
+        state
+            .db
+            .claude_queue_positions(thread_id, &queue.ids(), queue.held)
+            .map_err(|e| e.to_string())?;
+        advance(state, thread_id, &mut turns, queue);
+    } else {
+        spawn(state, thread_id, &mut turns, work);
+    }
+    publish_shell(state, thread_id, state.db.max_sequence());
+    publish_thread(state, thread_id);
+    Ok(result)
+}
+
+fn steer(
+    state: &AppState,
+    active: &ActiveTurn,
+    thread: &str,
+    id: &str,
+    text: &str,
+    attachments: &Value,
+    command: &str,
+) -> Result<(i64, i64, String), String> {
+    let content = super::attachments::prompt(state, text, attachments)?;
+    let result = state
+        .db
+        .claude_steer(thread, &active.run, id, text, attachments, command)
+        .map_err(|e| e.to_string())?;
+    active.responses.send(json!({"type":"claude-steer","uuid":uuid::Uuid::new_v4().to_string(),"content":content}))
+        .map_err(|_|"The Claude turn is no longer active.".to_owned())?;
+    publish_thread(state, thread);
+    Ok(result)
+}
+
+fn queue_command(
+    state: &Arc<AppState>,
+    command: &Value,
+    thread: &str,
+    turns: &mut HashMap<String, ActiveTurn>,
+    queue: &mut Queue,
+) -> Result<Value, String> {
+    let kind = command["type"].as_str().unwrap_or_default();
+    let id = string(command, "runId").or_else(|| string(command, "queuedRunId"));
+    if kind == "queue.resume" {
+        queue.held = false;
+    } else {
+        let index = queue
+            .work
+            .iter()
+            .position(|w| Some(w.result.2.as_str()) == id)
+            .ok_or("The queued Claude turn is no longer available.")?;
+        let work = &mut queue.work[index];
+        match kind {
+            "queued-run.start" | "prepared-run.release" => {
+                let work = queue.work.remove(index).unwrap();
+                queue.work.push_front(work);
+                queue.held = false;
+            }
+            "queued-run.cancel" => {
+                state
+                    .db
+                    .claude_queue_status(thread, &work.result.2, "cancelled")
+                    .map_err(|e| e.to_string())?;
+                queue.work.remove(index);
+            }
+            "queued-run.reorder" => {
+                let work = queue.work.remove(index).unwrap();
+                let before = string(command, "beforeRunId");
+                let target = queue
+                    .work
+                    .iter()
+                    .position(|w| Some(w.result.2.as_str()) == before)
+                    .unwrap_or(queue.work.len());
+                queue.work.insert(target, work);
+            }
+            "queued-run.edit" => {
+                let text = command["text"]
+                    .as_str()
+                    .ok_or("Message text is required.")?;
+                let attachments = match command.get("attachments") {
+                    Some(value) => super::attachments::claim(state, thread, value)?,
+                    None => work.attachments.clone(),
+                };
+                if let Some(model) = command.get("modelSelection") {
+                    let id = string(model, "instanceId").ok_or("Model provider is required.")?;
+                    let instance = Instance::from_settings(&state.settings.current(), id)
+                        .filter(|i| i.enabled)
+                        .ok_or("Choose an enabled Claude provider for this turn.")?;
+                    work.thread["modelSelection"] = model.clone();
+                    work.instance = instance;
+                }
+                state
+                    .db
+                    .claude_queue_edit(
+                        thread,
+                        &work.result.2,
+                        text,
+                        &attachments,
+                        &work.thread["modelSelection"],
+                    )
+                    .map_err(|e| e.to_string())?;
+                work.text = text.into();
+                work.attachments = attachments;
+            }
+            "queued-message.promote-to-steer" => {
+                let active = turns
+                    .get(thread)
+                    .filter(|a| command["targetRunId"] == a.run)
+                    .ok_or("The Claude turn is no longer active.")?;
+                let work = queue.work.remove(index).unwrap();
+                let (message, text, attachments) = state
+                    .db
+                    .claude_promote(thread, &work.result.2, &active.run)
+                    .map_err(|e| e.to_string())?;
+                let content = super::attachments::prompt(state, &text, &attachments)?;
+                active
+                    .responses
+                    .send(json!({"type":"claude-steer","uuid":message,"content":content}))
+                    .map_err(|_| "The Claude turn is no longer active.")?;
+            }
+            _ => return Err("Unknown queue command.".into()),
+        }
+    }
+    state
+        .db
+        .claude_queue_positions(thread, &queue.ids(), queue.held)
+        .map_err(|e| e.to_string())?;
+    advance(state, thread, turns, queue);
+    publish_shell(state, thread, state.db.max_sequence());
+    publish_thread(state, thread);
+    Ok(json!({"sequence":state.db.max_sequence()}))
+}
+
+fn advance(
+    state: &Arc<AppState>,
+    thread: &str,
+    turns: &mut HashMap<String, ActiveTurn>,
+    queue: &mut Queue,
+) {
+    if queue.held
+        || turns.contains_key(thread)
+        || queue.work.front().is_some_and(|job| !job.instance.enabled)
+    {
+        return;
+    }
+    if let Some(work) = queue.work.pop_front() {
+        if state
+            .db
+            .claude_queue_status(thread, &work.result.2, "running")
+            .is_ok()
+        {
+            let _ = state
+                .db
+                .claude_queue_positions(thread, &queue.ids(), queue.held);
+            spawn(state, thread, turns, work);
+        }
+    }
+}
+
+fn spawn(
+    state: &Arc<AppState>,
+    thread_id: &str,
+    turns: &mut HashMap<String, ActiveTurn>,
+    work: Work,
+) {
     let run = ClaudeRun {
         thread: thread_id.into(),
-        run: result.2.clone(),
-        ordinal: result.1,
+        run: work.result.2.clone(),
+        ordinal: work.result.1,
         node: format!(
             "node:run:run%3Athread%3A{thread_id}%3Aordinal%3A{}:root",
-            result.1
+            work.result.1
         ),
-        provider: instance.id.clone(),
+        provider: work.instance.id.clone(),
         session: format!("claude-session:{}", uuid::Uuid::new_v4()),
-        turn: format!("claude-turn:{}", result.2),
-        opened_at,
+        turn: format!("claude-turn:{}", work.result.2),
+        opened_at: now(),
     };
+    let group = work.instance.group();
     let fingerprint = format!("rs3:{:x}", Sha256::digest(group.as_bytes()));
-    let resume = (message["freshContext"] != true)
+    let resume = (!work.fresh)
         .then(|| {
             state
                 .db
-                .claude_resume(thread_id, &instance.id, &fingerprint)
+                .claude_resume(thread_id, &work.instance.id, &fingerprint)
         })
         .flatten();
     let (stop, mut stopping) = watch::channel(false);
@@ -210,26 +527,24 @@ fn start(
         thread_id.into(),
         ActiveTurn {
             group,
+            run: run.run.clone(),
             session: run.session.clone(),
             stop,
             responses,
             pending: pending.clone(),
         },
     );
-    drop(turns);
-    drop(signing_out);
-    publish_shell(state, thread_id, result.0);
-    publish_thread(state, thread_id);
-    let (state, thread, prompt) = (state.clone(), thread.clone(), text.to_owned());
+    let state = state.clone();
     tokio::spawn(async move {
         let mut output = Output::default();
         let outcome = run_turn(
             &state,
-            &instance,
+            &work.instance,
             &run,
-            &thread,
-            &cwd,
-            &prompt,
+            &work.thread,
+            &work.cwd,
+            &work.text,
+            &work.attachments,
             resume.as_deref(),
             &fingerprint,
             &mut output,
@@ -248,11 +563,15 @@ fn start(
         let _ = state
             .db
             .claude_finish(&run, outcome.status, outcome.detail, outcome.class, forget);
-        state.claude.turns.lock().unwrap().remove(&run.thread);
+        let mut turns = state.claude.turns.lock().unwrap();
+        turns.remove(&run.thread);
+        if let Some(queue) = state.claude.queues.lock().unwrap().get_mut(&run.thread) {
+            advance(&state, &run.thread, &mut turns, queue);
+        }
+        drop(turns);
         publish_shell(&state, &run.thread, state.db.max_sequence());
         publish_thread(&state, &run.thread);
     });
-    Ok(result)
 }
 
 fn permission_mode(thread: &Value, auto_disabled: bool) -> &'static str {
@@ -328,7 +647,7 @@ impl Outcome {
             };
         }
         if contains("not logged in") || contains("invalid api key") || contains("authentication") {
-            return Self::failure("Claude could not authenticate. Check this providerÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s sign-in or configured credentials.");
+            return Self::failure("Claude could not authenticate. Check this providerÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢s sign-in or configured credentials.");
         }
         if frame["terminal_reason"] == "interrupted" || contains("interrupt") {
             return Self::status("interrupted");
@@ -344,6 +663,7 @@ async fn run_turn(
     thread: &Value,
     cwd: &str,
     prompt: &str,
+    attachments: &Value,
     resume: Option<&str>,
     fingerprint: &str,
     output: &mut Output,
@@ -356,10 +676,17 @@ async fn run_turn(
     }
     let cwd_path = Path::new(cwd);
     if !cwd_path.is_dir() {
-        return Outcome::failure("ClaudeÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s workspace directory is unavailable.");
+        return Outcome::failure("ClaudeÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢s workspace directory is unavailable.");
     }
     let mode = permission_mode(thread, instance.auto_limit(cwd_path).is_some());
+    let output_root = tempfile::Builder::new()
+        .prefix("rs3-claude-output-")
+        .tempdir()
+        .ok();
     let mut command = instance.command(cwd_path);
+    if let Some(root) = &output_root {
+        command.env("CLAUDE_CODE_TMPDIR", root.path());
+    }
     command.args([
         "--permission-mode",
         mode,
@@ -459,8 +786,12 @@ async fn run_turn(
     } else {
         prompt.into()
     };
+    let content = match super::attachments::prompt(state, &prompt, attachments) {
+        Ok(content) => content,
+        Err(error) => return Outcome::failure(error),
+    };
     let frame = json!({"type":"user","session_id":"","parent_tool_use_id":null,
-        "message":{"role":"user","content":[{"type":"text","text":prompt}]}});
+        "message":{"role":"user","content":content}});
     if !matches!(
         timeout(Duration::from_secs(5), wire.send(&frame)).await,
         Ok(Ok(()))
@@ -475,6 +806,10 @@ async fn run_turn(
         interrupt_at = Some(Instant::now() + Duration::from_secs(4));
     }
     let mut dirty = false;
+    let mut tasks = super::tasks::Tasks::default();
+    let mut primary = None;
+    let mut awaiting_wake = None;
+    let mut tail_tick = tokio::time::interval(Duration::from_millis(200));
     let mut flush = tokio::time::interval(Duration::from_millis(50));
     let outcome = loop {
         if requested_stop && output.acknowledged && !interrupt_sent {
@@ -495,12 +830,37 @@ async fn run_turn(
                 let _ = wire.child.kill().await;
                 break Outcome::status("interrupted");
             }
+            _ = async { if let Some(at)=awaiting_wake { tokio::time::sleep_until(at).await; }
+                else { std::future::pending::<()>().await; } }, if !requested_stop && !tasks.pending() => {
+                break primary.take().unwrap_or_else(||Outcome::status("completed"));
+            }
+            _ = tail_tick.tick(), if tasks.has_tail() && output_root.is_some() && output.native.is_some() => {
+                if let (Some(root),Some(native))=(&output_root,&output.native) {
+                    let chunks=tasks.read_outputs(root.path(),native,false).await;
+                    output.command_chunks(state,run,chunks);
+                }
+            }
             _ = flush.tick(), if dirty => {
                 output.flush(state,run);
                 dirty = false;
             }
             answer = responses.recv() => {
                 let Some(answer) = answer else { continue };
+                if answer["type"]=="subagent.stop" {
+                    if let Some(id)=string(&answer,"subagentId").and_then(|id|tasks.stop_id(id)) {
+                        let request=format!("stop-task:{}",uuid::Uuid::new_v4());
+                        let _=timeout(Duration::from_secs(2),wire.request(&request,json!({"subtype":"stop_task","task_id":id}))).await;
+                    }
+                    continue;
+                }
+                if answer["type"]=="claude-steer" {
+                    let msg=json!({"type":"user","uuid":answer["uuid"],"session_id":"","parent_tool_use_id":null,
+                        "message":{"role":"user","content":answer["content"]}});
+                    if !matches!(timeout(Duration::from_secs(5),wire.send(&msg)).await,Ok(Ok(()))) {
+                        break Outcome::failure("Claude Code could not receive the steering message.");
+                    }
+                    continue;
+                }
                 if let Some(id) = string(&answer,"requestId") {
                     if let Some(mut pending) = output.pending.remove(id) {
                         let response = pending.answer(&answer);
@@ -515,9 +875,22 @@ async fn run_turn(
             }
             line = wire.lines.next_line() => {
                 let Ok(Some(line)) = line else {
-                    break if requested_stop { Outcome::status("interrupted") } else { Outcome::failure("Claude Code exited before reporting a turn result.") };
+                    break if requested_stop { Outcome::status("interrupted") } else { primary.take().unwrap_or_else(||Outcome::failure("Claude Code exited before reporting a turn result.")) };
                 };
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
+                if tasks.event(state,run,output.native.as_deref(),&frame) {
+                    if primary.is_some() && !tasks.pending() {
+                        awaiting_wake=Some(Instant::now()+Duration::from_secs(30));
+                    }
+                    if frame["subtype"]=="task_notification" {
+                        if let (Some(root),Some(native))=(&output_root,&output.native) {
+                            let chunks=tasks.read_outputs(root.path(),native,true).await;
+                            output.command_chunks(state,run,chunks);
+                        }
+                    }
+                    continue;
+                }
+                dirty |= tasks.child_frame(state,run,output.native.as_deref(),&frame);
                 match frame["type"].as_str() {
                     Some("system") if frame["subtype"] == "init" => {
                         if let Some(native) = string(&frame,"session_id").filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
@@ -537,7 +910,14 @@ async fn run_turn(
                                 output.text.entry(("result".into(),0)).or_default().set_snapshot(reply);
                             }
                         }
-                        break if requested_stop { Outcome::status("interrupted") } else { Outcome::result(&frame) };
+                        if requested_stop { break Outcome::status("interrupted"); }
+                        let result=Outcome::result(&frame);
+                        if !tasks.pending() || result.status!="completed" { break result; }
+                        primary=Some(result);
+                        output.flush(state,run);
+                        let _=state.db.claude_wait_background(run);
+                        publish_shell(state,&run.thread,state.db.max_sequence());
+                        publish_thread(state,&run.thread);
                     }
                     Some("rate_limit_event") => status::rate_event(state,instance,&frame["rate_limit_info"]),
                     Some("control_request") => {
@@ -570,6 +950,11 @@ async fn run_turn(
             }
         }
     };
+    if let (Some(root), Some(native)) = (&output_root, &output.native) {
+        let chunks = tasks.read_outputs(root.path(), native, true).await;
+        output.command_chunks(state, run, chunks);
+    }
+    tasks.settle(state, run, output.native.as_deref(), outcome.status);
     drop(wire.stdin);
     let _ = timeout(Duration::from_secs(2), wire.child.wait()).await;
     outcome
@@ -756,6 +1141,37 @@ impl Output {
         tool.fields["title"] = json!(name);
         self.tool_item(state, run, id, &tool, "running");
         self.tools.insert(id.into(), tool);
+    }
+
+    fn command_chunks(&mut self, state: &AppState, run: &ClaudeRun, chunks: Vec<(String, String)>) {
+        let mut changed = false;
+        for (id, chunk) in chunks {
+            if let Some(tool) = self
+                .tools
+                .get_mut(&id)
+                .filter(|tool| tool.kind == "command_execution")
+            {
+                let mut text = tool.fields["output"].as_str().unwrap_or("").to_owned();
+                text.push_str(&chunk);
+                if text.len() > 256 * 1024 {
+                    let offset = text.ceil_char_boundary(text.len() - 256 * 1024);
+                    text.drain(..offset);
+                }
+                tool.fields["output"] = json!(text);
+                let mut item = run.item(
+                    &format!("claude-tool:{}:{id}", run.run),
+                    self.native.as_deref(),
+                    "running",
+                    tool.fields.clone(),
+                );
+                item["nativeItemRef"] = json!({"driver":DRIVER,"nativeId":id,"strength":"strong"});
+                let _ = state.db.claude_item(run, item);
+                changed = true;
+            }
+        }
+        if changed {
+            publish_thread(state, &run.thread);
+        }
     }
 
     fn tool_item(&self, state: &AppState, run: &ClaudeRun, id: &str, tool: &Tool, status: &str) {
@@ -1032,7 +1448,9 @@ mod tests {
         db.create_thread(&json!({"id":"thread","projectId":"project","providerInstanceId":DRIVER,
             "modelSelection":{"instanceId":DRIVER,"model":"default"},"runtimeMode":"approval-required"}),"create",&time).unwrap();
         let (_, ordinal, run) = db
-            .add_user_message("thread", "prompt", "hello", "dispatch", &time, DRIVER, None)
+            .add_user_message(
+                "thread", "prompt", "hello", "dispatch", &time, DRIVER, None, None, None,
+            )
             .unwrap();
         let run = ClaudeRun {
             node: format!("node:run:run%3Athread%3Athread%3Aordinal%3A{ordinal}:root"),

@@ -33,7 +33,7 @@ pub(crate) fn publish_thread(state: &AppState, thread_id: &str) {
     }
 }
 
-fn thread_cwd(state: &AppState, thread: &Value) -> String {
+pub(crate) fn thread_cwd(state: &AppState, thread: &Value) -> String {
     if let Some(w) = thread.get("worktreePath").and_then(Value::as_str) {
         return w.to_string();
     }
@@ -157,7 +157,7 @@ fn start_turn(
     let cwd = thread_cwd(state, &thread);
     if let Some(result) = crate::claude::start_turn(state, &thread, cwd.clone(), message, message_id, text, command_id) { return result; }
     let now = now();
-    let result = state.db.add_user_message(thread_id, message_id, text, command_id, &now, "codex", None)?;
+    let result = state.db.add_user_message(thread_id, message_id, text, command_id, &now, "codex", None, None, None)?;
     publish_shell(state, thread_id, result.0);
     publish_thread(state, thread_id);
     let model = thread

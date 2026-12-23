@@ -45,16 +45,16 @@ fn capabilities() -> Value {
         "threads":{"canCreateEmptyThread":false,"canReadThreadSnapshot":false,"canRollbackThread":false,"canForkThread":false,
           "canForkFromTurn":false,"canForkFromSubagentThread":false,"exposesNativeThreadId":true},
         "turns":{"exposesNativeTurnId":false,"emitsTurnStarted":true,"emitsTurnCompleted":true,"supportsInterrupt":true,
-          "supportsActiveSteering":false,"supportsSteeringByInterruptRestart":false,"supportsQueuedMessages":false,"terminalStatusQuality":"strong"},
-        "streaming":{"streamsAssistantText":true,"streamsReasoning":true,"streamsToolOutput":false,
+          "supportsActiveSteering":true,"supportsSteeringByInterruptRestart":true,"supportsQueuedMessages":true,"terminalStatusQuality":"strong"},
+        "streaming":{"streamsAssistantText":true,"streamsReasoning":true,"streamsToolOutput":true,
           "streamsPlanText":false,"emitsMessageCompleted":true},
         "tools":{"exposesToolItemIds":true,"emitsToolStarted":true,"emitsToolCompleted":true,"emitsToolOutput":true,
           "supportsMcpTools":true,"supportsDynamicToolCallbacks":false},
         "approvals":{"supportsCommandApproval":true,"supportsFileReadApproval":true,"supportsFileChangeApproval":true,
           "supportsApplyPatchApproval":false,"approvalsHaveNativeRequestIds":true,"approvalCallbacksAreLiveOnly":true,"approvalsCanOriginateFromSubagents":true},
         "planning":{"emitsPlanUpdated":true,"emitsTodoList":false,"emitsProposedPlan":true,"supportsStructuredQuestions":true,"planDeltasHaveItemIds":false},
-        "subagents":{"supportsSubagents":false,"exposesSubagentThreadIds":false,"emitsSubagentLifecycle":false,
-          "canWaitForSubagents":false,"canCloseSubagents":false,"canForkSubagentThread":false},
+        "subagents":{"supportsSubagents":true,"exposesSubagentThreadIds":false,"emitsSubagentLifecycle":true,
+          "canWaitForSubagents":true,"canCloseSubagents":true,"canForkSubagentThread":false},
         "context":{"acceptsSystemContext":false,"acceptsDeveloperContext":false,"acceptsSyntheticUserContext":false,
           "canGenerateSummaries":false,"canConsumeHandoffSummaries":false,"supportsDeltaHandoff":false,
           "supportsFullThreadHandoff":false,"maxRecommendedHandoffChars":null},
@@ -133,7 +133,7 @@ impl Database {
         ] {
             tx.execute(&format!("UPDATE orchestration_v2_projection_{table}
              SET status='interrupted',completed_at=?1,payload_json=json_set(payload_json,'$.status','interrupted','$.completedAt',?1)
-             WHERE status IN ('running','waiting','starting','preparing','queued') AND ({condition})"),[&now])?;
+             WHERE status IN ('running','waiting','starting','preparing') AND ({condition})"),[&now])?;
         }
         tx.execute(
             "UPDATE orchestration_v2_projection_provider_threads SET status='idle',updated_at=?1,provider_session_id=NULL,
@@ -372,5 +372,305 @@ impl Database {
             Self::append_thread_event(&tx, &run.thread, "run.updated", "", &now, &value)?;
         }
         tx.commit()
+    }
+}
+
+impl Database {
+    pub(crate) fn claude_queue_positions(
+        &self,
+        thread: &str,
+        ids: &[&str],
+        held: bool,
+    ) -> Result<()> {
+        let now = crate::threads::now();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (index, id) in ids.iter().enumerate() {
+            tx.execute("UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.queuePosition',?3,'$.queueHeld',json(?4))
+                WHERE thread_id=?1 AND run_id=?2 AND status='queued'",params![thread,id,index+1,if held {"true"} else {"false"}])?;
+        }
+        tx.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.queueHeld',json(?2))
+            WHERE thread_id=?1",params![thread,if held {"true"} else {"false"}])?;
+        Self::append_thread_event(
+            &tx,
+            thread,
+            "thread.queue-updated",
+            "",
+            &now,
+            &json!({"held":held,"runIds":ids}),
+        )?;
+        tx.commit()
+    }
+
+    pub(crate) fn claude_queue_status(&self, thread: &str, run: &str, status: &str) -> Result<()> {
+        let now = crate::threads::now();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let running = status == "running";
+        let changed=tx.execute("UPDATE orchestration_v2_projection_runs SET status=?3,completed_at=?4,
+            payload_json=json_set(payload_json,'$.status',?3,'$.queuePosition',NULL,'$.queueHeld',json('false'),'$.completedAt',?4,'$.startedAt',?5)
+            WHERE thread_id=?1 AND run_id=?2 AND status='queued'",
+            params![thread,run,status,(!running).then_some(&now),running.then_some(&now)])?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "UPDATE orchestration_v2_projection_nodes SET status=?3,started_at=?5,completed_at=?4,
+            payload_json=json_set(payload_json,'$.status',?3,'$.completedAt',?4,'$.startedAt',?5)
+            WHERE thread_id=?1 AND run_id=?2",
+            params![
+                thread,
+                run,
+                status,
+                (!running).then_some(&now),
+                running.then_some(&now)
+            ],
+        )?;
+        let payload = tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+            [run],
+            |r| r.get::<_, String>(0),
+        )?;
+        let value = serde_json::from_str(&payload).unwrap_or_default();
+        Self::append_thread_event(&tx, thread, "run.updated", "", &now, &value)?;
+        tx.commit()
+    }
+
+    pub(crate) fn claude_queue_edit(
+        &self,
+        thread: &str,
+        run: &str,
+        text: &str,
+        attachments: &Value,
+        model: &Value,
+    ) -> Result<()> {
+        let now = crate::threads::now();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed=tx.execute("UPDATE orchestration_v2_projection_runs SET provider_instance_id=?3,
+            payload_json=json_set(payload_json,'$.modelSelection',json(?4),'$.providerInstanceId',?3)
+            WHERE thread_id=?1 AND run_id=?2 AND status='queued'",params![thread,run,model["instanceId"].as_str(),model.to_string()])?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        for (table, condition) in [
+            ("messages", "role='user'"),
+            ("turn_items", "type='user_message'"),
+        ] {
+            tx.execute(&format!("UPDATE orchestration_v2_projection_{table} SET updated_at=?3,
+                payload_json=json_set(payload_json,'$.updatedAt',?3,'$.text',?4,'$.attachments',json(?5))
+                WHERE thread_id=?1 AND run_id=?2 AND {condition}"),params![thread,run,now,text,attachments.to_string()])?;
+        }
+        let payload=tx.query_row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE run_id=?1 AND role='user'",[run],|r|r.get::<_,String>(0))?;
+        Self::append_thread_event(
+            &tx,
+            thread,
+            "message.updated",
+            "",
+            &now,
+            &serde_json::from_str(&payload).unwrap_or_default(),
+        )?;
+        tx.commit()
+    }
+
+    pub(crate) fn claude_steer(
+        &self,
+        thread: &str,
+        run: &str,
+        id: &str,
+        text: &str,
+        attachments: &Value,
+        command: &str,
+    ) -> Result<(i64, i64, String)> {
+        let now = crate::threads::now();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (node,ordinal,provider,provider_thread):(String,i64,String,Option<String>)=tx.query_row(
+            "SELECT json_extract(payload_json,'$.rootNodeId'),ordinal,provider_instance_id,json_extract(payload_json,'$.providerThreadId')
+            FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?2 AND status IN ('running','waiting')",
+            params![thread,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let message = json!({"id":id,"threadId":thread,"runId":run,"nodeId":node,"role":"user","createdBy":"user",
+            "creationSource":"web","text":text,"attachments":attachments,"streaming":false,"createdAt":now,"updatedAt":now});
+        tx.execute("INSERT INTO orchestration_v2_projection_messages (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+            VALUES (?1,?2,?3,?4,'user',0,?5,?5,?6)",params![id,thread,run,node,now,message.to_string()])?;
+        let context = ClaudeRun {
+            thread: thread.into(),
+            run: run.into(),
+            ordinal,
+            node,
+            provider,
+            session: String::new(),
+            turn: format!("claude-turn:{run}"),
+            opened_at: now.clone(),
+        };
+        let mut card=context.item(&format!("turn-item:message:{id}"),None,"completed",json!({"type":"user_message","messageId":id,
+            "inputIntent":"steer","text":text,"attachments":attachments,"createdBy":"user","creationSource":"web"}));
+        card["providerThreadId"] = json!(provider_thread);
+        item(&tx, &context, &mut card)?;
+        let sequence =
+            Self::append_thread_event(&tx, thread, "message.updated", command, &now, &message)?;
+        tx.commit()?;
+        Ok((sequence, ordinal, run.into()))
+    }
+
+    pub(crate) fn claude_promote(
+        &self,
+        thread: &str,
+        run: &str,
+        target: &str,
+    ) -> Result<(String, String, Value)> {
+        let now = crate::threads::now();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (id,text,attachments):(String,String,String)=tx.query_row(
+            "SELECT message_id,json_extract(payload_json,'$.text'),json_extract(payload_json,'$.attachments')
+            FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND run_id=?2 AND role='user'",
+            params![thread,run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let node:String=tx.query_row(
+            "SELECT json_extract(payload_json,'$.rootNodeId') FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?2 AND status IN ('running','waiting')",
+            params![thread,target],|r|r.get(0))?;
+        for table in ["messages", "turn_items"] {
+            let item_edit = if table == "turn_items" {
+                ",'$.inputIntent','promoted_queued_to_steer'"
+            } else {
+                ""
+            };
+            tx.execute(&format!("UPDATE orchestration_v2_projection_{table} SET run_id=?3,node_id=?4,updated_at=?5,
+                payload_json=json_set(payload_json,'$.runId',?3,'$.nodeId',?4,'$.updatedAt',?5{item_edit}) WHERE thread_id=?1 AND run_id=?2"),
+                params![thread,run,target,node,now])?;
+        }
+        tx.execute("UPDATE orchestration_v2_projection_runs SET status='cancelled',completed_at=?3,
+            payload_json=json_set(payload_json,'$.status','cancelled','$.completedAt',?3,'$.queuePosition',NULL) WHERE thread_id=?1 AND run_id=?2 AND status='queued'",
+            params![thread,run,now])?;
+        tx.execute("UPDATE orchestration_v2_projection_nodes SET status='cancelled',completed_at=?3,
+            payload_json=json_set(payload_json,'$.status','cancelled','$.completedAt',?3) WHERE thread_id=?1 AND run_id=?2",
+            params![thread,run,now])?;
+        let payload = tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?1",
+            [&id],
+            |r| r.get::<_, String>(0),
+        )?;
+        Self::append_thread_event(
+            &tx,
+            thread,
+            "message.updated",
+            "",
+            &now,
+            &serde_json::from_str(&payload).unwrap_or_default(),
+        )?;
+        tx.commit()?;
+        Ok((
+            uuid::Uuid::new_v4().to_string(),
+            text,
+            serde_json::from_str(&attachments).unwrap_or_default(),
+        ))
+    }
+}
+
+impl Database {
+    pub(crate) fn claude_background(
+        &self,
+        run: &ClaudeRun,
+        native: &str,
+        tasks: &Value,
+    ) -> Result<()> {
+        let now = crate::threads::now();
+        let id = run.provider_thread(native);
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json=json_set(payload_json,'$.pendingBackgroundTasks',json(?2),'$.updatedAt',?3)
+            WHERE provider_thread_id=?1",params![id,tasks.to_string(),now])?;
+        conn.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.pendingBackgroundTasks',json(?2))
+            WHERE thread_id=?1",params![run.thread,tasks.to_string()])?;
+        Self::append_thread_event(
+            &conn,
+            &run.thread,
+            "provider-thread.background-tasks-updated",
+            "",
+            &now,
+            tasks,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn claude_wait_background(&self, run: &ClaudeRun) -> Result<()> {
+        let now = crate::threads::now();
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE orchestration_v2_projection_runs SET status='waiting',payload_json=json_set(payload_json,'$.status','waiting')
+            WHERE run_id=?1 AND status='running'",[&run.run])?;
+        let payload = conn.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id=?1",
+            [&run.run],
+            |r| r.get::<_, String>(0),
+        )?;
+        Self::append_thread_event(
+            &conn,
+            &run.thread,
+            "run.updated",
+            "",
+            &now,
+            &serde_json::from_str(&payload).unwrap_or_default(),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn claude_subagent(
+        &self,
+        run: &ClaudeRun,
+        native: Option<&str>,
+        task: &Value,
+    ) -> Result<()> {
+        let id = task["id"].as_str().unwrap_or_default();
+        let now = task["updatedAt"].as_str().unwrap_or_default();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO orchestration_v2_projection_subagents
+            (subagent_id,thread_id,run_id,parent_node_id,provider,provider_thread_id,origin,status,started_at,completed_at,updated_at,payload_json,driver,provider_instance_id)
+            VALUES (?1,?2,?3,?4,?5,?6,'provider_native',?7,?8,?9,?10,?11,?5,?12)
+            ON CONFLICT(subagent_id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at,updated_at=excluded.updated_at,payload_json=excluded.payload_json",
+            params![id,run.thread,run.run,task["parentNodeId"].as_str(),DRIVER,task["providerThreadId"].as_str(),task["status"].as_str(),
+                task["startedAt"].as_str(),task["completedAt"].as_str(),now,task.to_string(),run.provider])?;
+        let mut card=run.item(&format!("item:{id}"),native,task["status"].as_str().unwrap_or("running"),
+            json!({"type":"subagent","subagentId":id,"origin":"provider_native","driver":DRIVER,
+                "providerInstanceId":run.provider,"childThreadId":null,"prompt":task["prompt"],"title":task["title"],"result":task["result"]}));
+        if let Some(progress) = task["progress"].as_str() {
+            card["progress"] = json!(progress);
+        }
+        item(&tx, run, &mut card)?;
+        Self::append_thread_event(&tx, &run.thread, "subagent.updated", "", now, task)?;
+        tx.commit()
+    }
+}
+
+impl Database {
+    pub(crate) fn claude_queued_threads(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut statement)=conn.prepare(
+            "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs WHERE status='queued' AND json_extract(payload_json,'$.rs3ClaudeRun')=1") else { return Vec::new() };
+        statement
+            .query_map([], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn claude_queued(&self, thread: &str) -> Vec<(Value, Value)> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut statement)=conn.prepare(
+            "SELECT r.payload_json,m.payload_json FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_messages m ON m.run_id=r.run_id AND m.role='user'
+            WHERE r.thread_id=?1 AND r.status='queued' AND json_extract(r.payload_json,'$.rs3ClaudeRun')=1
+            ORDER BY json_extract(r.payload_json,'$.queuePosition'),r.ordinal") else {return Vec::new();};
+        let Ok(rows) = statement.query_map([thread], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter_map(|(run, message)| {
+                Some((
+                    serde_json::from_str(&run).ok()?,
+                    serde_json::from_str(&message).ok()?,
+                ))
+            })
+            .collect()
     }
 }

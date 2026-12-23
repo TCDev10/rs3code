@@ -115,7 +115,7 @@ pub(crate) fn failure(id: &ReqId, error: Value) -> Out {
         "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]}}).to_string())
 }
 
-fn defect(id: &ReqId, message: String) -> Out {
+pub(crate) fn defect(id: &ReqId, message: String) -> Out {
     Out::Text(
         json!({
             "_tag": "Exit",
@@ -183,7 +183,9 @@ fn handle_request(
             let handle = crate::claude::config_stream(state, tx, id.clone());
             streams.insert(id, handle);
         }
+        "attachments.createUploadUrl" | "attachments.delete" | "assets.persistChatAttachments" => crate::claude::attachment_rpc(state, tx, id, method, payload),
         "server.refreshProviders" => crate::claude::refresh_rpc(state, tx, id, payload),
+        "provider.consumeResetCredit" => crate::claude::reset_credit_rpc(state, tx, id, payload),
         method if method.starts_with("provider.auth.") => {
             if let Some(handle) = crate::claude::auth_rpc(state, tx, id.clone(), owner, &method["provider.auth.".len()..], payload) {
                 streams.insert(id, handle);

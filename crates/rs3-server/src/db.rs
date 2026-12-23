@@ -597,6 +597,8 @@ impl Database {
         now: &str,
         driver: &str,
         selection: Option<&Value>,
+        attachments: Option<&Value>,
+        queue_position: Option<usize>,
     ) -> Result<(i64, i64, String), String> {
         let thread = self.thread_payload(thread_id).unwrap_or(Value::Null);
         let model_selection = selection.or_else(|| thread.get("modelSelection"))
@@ -606,7 +608,9 @@ impl Database {
             .and_then(Value::as_str)
             .unwrap_or("codex")
             .to_string();
-        let conn = self.conn.lock().unwrap();
+        let mut lock = self.conn.lock().unwrap();
+        let conn = lock.transaction().map_err(|e| e.to_string())?;
+        let attachments = attachments.cloned().unwrap_or_else(|| json!([]));
         let ordinal: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
@@ -618,7 +622,7 @@ impl Database {
         let root_node = format!("node:run:run%3Athread%3A{thread_id}%3Aordinal%3A{ordinal}:root");
         let message = json!({
             "createdBy": "user", "creationSource": "web", "id": message_id, "threadId": thread_id,
-            "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": [],
+            "runId": run_id, "nodeId": root_node, "role": "user", "text": text, "attachments": attachments,
             "streaming": false, "createdAt": now, "updatedAt": now,
         });
         conn.execute(
@@ -631,39 +635,42 @@ impl Database {
             "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
             "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
             "createdBy": "user", "creationSource": "web", "type": "user_message", "messageId": message_id,
-            "inputIntent": "turn_start", "text": text, "attachments": [],
+            "inputIntent": if queue_position.is_some() {"queued_turn"} else {"turn_start"}, "text": text, "attachments": attachments,
         });
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
             params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
+        let run_status = if queue_position.is_some() { "queued" } else { "running" };
+        let started_at = queue_position.is_none().then_some(now);
         let mut run = json!({
             "id": run_id, "threadId": thread_id, "ordinal": ordinal, "providerInstanceId": provider_instance,
             "modelSelection": model_selection, "providerThreadId": null, "activeAttemptId": null,
-            "userMessageId": message_id, "rootNodeId": root_node, "status": "running", "queuePosition": null,
-            "requestedAt": now, "startedAt": now, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
+            "userMessageId": message_id, "rootNodeId": root_node, "status": run_status, "queuePosition": queue_position,
+            "requestedAt": now, "startedAt": started_at, "completedAt": null, "checkpointId": null, "contextHandoffId": null,
         });
         if driver == "claudeAgent" {
             run["rs3ClaudeRun"] = json!(true);
         }
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, ?6, 'running', ?4, ?5, ?7)",
-            params![run_id, thread_id, ordinal, now, run.to_string(), driver, provider_instance],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id) VALUES (?1, ?2, ?3, ?6, ?8, ?4, ?5, ?7)",
+            params![run_id, thread_id, ordinal, now, run.to_string(), driver, provider_instance, run_status],
         ).map_err(|e| e.to_string())?;
         let node = json!({
             "id": root_node, "threadId": thread_id, "runId": run_id, "parentNodeId": null, "rootNodeId": root_node,
-            "kind": "root_turn", "status": "running", "countsForRun": true, "providerThreadId": null, "providerTurnId": null,
-            "nativeItemRef": null, "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": now, "completedAt": null,
+            "kind": "root_turn", "status": if queue_position.is_some() {"pending"} else {"running"}, "countsForRun": true, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "runtimeRequestId": null, "checkpointScopeId": null, "startedAt": started_at, "completedAt": null,
         });
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, started_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?1, 'root_turn', 'running', ?4, ?5)",
-            params![root_node, thread_id, run_id, now, node.to_string()],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, started_at, payload_json) VALUES (?1, ?2, ?3, NULL, ?1, 'root_turn', ?6, ?4, ?5)",
+            params![root_node, thread_id, run_id, started_at, node.to_string(), node["status"].as_str()],
         );
         let _ = conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
             params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
         );
         let seq = Self::append_thread_event(&conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
         Ok((seq, ordinal, run_id))
     }
 

@@ -54,6 +54,7 @@ pub(super) struct Instance {
     pub id: String,
     pub config: Value,
     pub enabled: bool,
+    pub usage_access: bool,
     pub label: String,
     pub accent: Option<String>,
     env: HashMap<String, Option<String>>,
@@ -96,6 +97,7 @@ impl Instance {
             id: id.into(),
             config,
             enabled,
+            usage_access: entry["usageAccess"] == "allowed",
             env,
             label: string(entry, "displayName").unwrap_or("Claude").into(),
             accent: string(entry, "accentColor").map(str::to_owned),
@@ -123,6 +125,16 @@ impl Instance {
             .unwrap_or_else(|| std::env::var_os(key))
     }
 
+    pub fn has_custom_home(&self) -> bool {
+        string(&self.config, "homePath").is_some()
+            || self
+                .env_value("CLAUDE_CONFIG_DIR")
+                .is_some_and(|v| !v.is_empty())
+    }
+    pub fn explicit_oauth(&self) -> bool {
+        self.env_value("CLAUDE_CODE_OAUTH_TOKEN")
+            .is_some_and(|v| !v.is_empty())
+    }
     pub fn config_dir(&self) -> PathBuf {
         let dir = string(&self.config, "homePath")
             .map(expand_path)

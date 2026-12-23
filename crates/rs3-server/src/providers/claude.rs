@@ -1,13 +1,24 @@
+#[path = "claude/attachments.rs"]
+mod attachments;
 #[path = "claude/auth.rs"]
 mod auth;
+#[path = "claude/credits.rs"]
+mod credits;
 #[path = "claude/process.rs"]
 mod process;
 #[path = "claude/status.rs"]
 mod status;
+#[path = "claude/tasks.rs"]
+mod tasks;
 #[path = "claude/turn.rs"]
 mod turn;
 
+pub(crate) use attachments::{
+    download as attachment_download, path as attachment_path, rpc as attachment_rpc,
+    upload as attachment_upload,
+};
 pub(crate) use auth::ticket_owner;
+pub(crate) use credits::rpc as reset_credit_rpc;
 pub(crate) use status::{config_stream, refresh_rpc};
 pub(crate) use turn::{command, start_turn};
 
@@ -21,7 +32,9 @@ use tokio::sync::broadcast;
 
 pub(crate) struct Claude {
     turns: Mutex<HashMap<String, turn::ActiveTurn>>,
+    queues: Mutex<HashMap<String, turn::Queue>>,
     auth: auth::AuthFlows,
+    claims: credits::Claims,
     snapshots: Mutex<HashMap<String, status::Snapshot>>,
     provider_changes: broadcast::Sender<()>,
     initial_probe: std::sync::atomic::AtomicBool,
@@ -31,7 +44,9 @@ impl Claude {
     pub fn new() -> Self {
         Self {
             turns: Mutex::default(),
+            queues: Mutex::default(),
             auth: auth::AuthFlows::new(),
+            claims: credits::Claims::default(),
             snapshots: Mutex::default(),
             provider_changes: broadcast::channel(32).0,
             initial_probe: false.into(),
@@ -48,6 +63,7 @@ impl Claude {
             .initial_probe
             .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
+            turn::restore_queues(state);
             let mut changes = state.settings.changes.subscribe();
             let state = Arc::downgrade(state);
             tokio::spawn(async move {
