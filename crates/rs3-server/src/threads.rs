@@ -157,6 +157,7 @@ fn start_turn(
     let result = state.db.add_user_message(thread_id, message_id, text, command_id, &now)?;
     publish_shell(state, thread_id, result.0);
     publish_thread(state, thread_id);
+    state.prompt_suggestions.clear(thread_id);
     let thread = state.db.thread_payload(thread_id).ok_or("thread missing")?;
     let cwd = thread_cwd(state, &thread);
     let model = thread
@@ -198,6 +199,18 @@ fn start_turn(
             .unwrap_or_else(|_| state2.db.max_sequence());
         publish_shell(&state2, &thread_id2, seq);
         publish_thread(&state2, &thread_id2);
+        if status == "completed" {
+            crate::prompt_suggestions::sample_after_turn(
+                state2.clone(),
+                thread_id2,
+                run_id,
+                text,
+                reply,
+                cwd,
+                model,
+            )
+            .await;
+        }
     });
     Ok(result)
 }
@@ -246,6 +259,7 @@ async fn run_codex(
     }
     cmd.arg(text);
     cmd.current_dir(cwd);
+    cmd.env("T3CODE_THREAD_ID", thread_id);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
