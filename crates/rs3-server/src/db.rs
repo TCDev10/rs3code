@@ -472,6 +472,11 @@ impl Database {
 
     /// Full thread projection assembled from the stored payload rows.
     pub fn thread_projection(&self, thread_id: &str) -> Option<Value> {
+        self.thread_projection_window(thread_id, None)
+    }
+
+    /// Recent turn items only, for bounded and history pages.
+    pub fn thread_projection_window(&self, thread_id: &str, recent: Option<usize>) -> Option<Value> {
         let thread = self.thread_payload(thread_id)?;
         let conn = self.conn.lock().unwrap();
         let rows = |table: &str, order: &str| {
@@ -481,7 +486,21 @@ impl Database {
                 thread_id,
             )
         };
-        let turn_items = rows("turn_items", "AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE status = 'rolled_back' AND thread_id = ?1)) ORDER BY ordinal ASC");
+        let turn_items = if let Some(limit) = recent {
+            let mut items = Self::payload_rows(
+                &conn,
+                &format!(
+                    "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1
+                     AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE status = 'rolled_back' AND thread_id = ?1))
+                     ORDER BY ordinal DESC LIMIT {limit}"
+                ),
+                thread_id,
+            );
+            items.reverse();
+            items
+        } else {
+            rows("turn_items", "AND (run_id IS NULL OR run_id NOT IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE status = 'rolled_back' AND thread_id = ?1)) ORDER BY ordinal ASC")
+        };
         let positions: std::collections::HashMap<String, i64> = {
             let mut m = std::collections::HashMap::new();
             if let Ok(mut stmt) = conn.prepare(
@@ -1014,5 +1033,38 @@ mod tests {
         db.insert_session("s1", "browser-session-cookie", "a", "b").unwrap();
         assert!(db.session_active("s1"));
         assert!(db.session_active("unknown"));
+    }
+
+    #[test]
+    fn windowed_projection_keeps_the_latest_turn_items() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"thread","projectId":"project","title":"Test",
+            "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+            "createdAt":now,"updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        for index in 0..4 {
+            db.add_user_message(
+                "thread",
+                &format!("message-{index}"),
+                &json!({"text":format!("Turn {index}")}),
+                &format!("dispatch-{index}"),
+                "queued",
+                now,
+            )
+            .unwrap();
+        }
+        let full = db.thread_projection("thread").unwrap();
+        let windowed = db.thread_projection_window("thread", Some(2)).unwrap();
+        assert_eq!(full["turnItems"].as_array().unwrap().len(), 4);
+        assert_eq!(windowed["turnItems"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            windowed["turnItems"][1]["text"],
+            full["turnItems"][3]["text"]
+        );
     }
 }

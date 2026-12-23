@@ -87,7 +87,8 @@ fn read_script(root: &Path, path: &Path) -> Result<Value, &'static str> {
 }
 
 pub(crate) fn output_frame(item: &Value, previous: Option<&Value>) -> Value {
-    let output = item["output"].as_str().unwrap_or_default();
+    let raw = item["output"].as_str().unwrap_or_default();
+    let (output, normalized) = crate::orchestration_terminal::normalize(raw);
     let running = matches!(
         item["status"].as_str(),
         Some("pending" | "running" | "waiting")
@@ -98,16 +99,20 @@ pub(crate) fn output_frame(item: &Value, previous: Option<&Value>) -> Value {
     }
     let tail = &output[start..];
     if start == 0 && running {
-        if let Some(append) = previous
+        if let Some((previous_text, _)) = previous
             .and_then(|previous| previous["output"].as_str())
-            .filter(|text| !text.is_empty())
-            .and_then(|text| tail.strip_prefix(text))
-            .filter(|text| text.len() <= 16 * 1024)
+            .map(crate::orchestration_terminal::normalize)
         {
-            return json!({"kind":"append", "text":append, "truncated":false, "running":true});
+            if let Some(append) = (!previous_text.is_empty())
+                .then(|| tail.strip_prefix(&previous_text))
+                .flatten()
+                .filter(|text| text.len() <= 16 * 1024)
+            {
+                return json!({"kind":"append", "text":append, "truncated":false, "running":true});
+            }
         }
     }
-    json!({"kind":"replace", "text":tail, "truncated":start > 0, "running":running})
+    json!({"kind":"replace", "text":tail, "truncated":normalized || start > 0, "running":running})
 }
 
 pub(crate) fn output(state: &AppState, input: &Value) -> Result<Value, String> {

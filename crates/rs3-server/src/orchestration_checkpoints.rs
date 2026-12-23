@@ -243,7 +243,8 @@ fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<St
         &format!("--max-age={timestamp}"),
         "--format=%H %gs",
     ]);
-    let remote = git_text(remote)?;
+    // Without readable reflogs every recent commit stays attributed, as before.
+    let remote = git_text(remote).unwrap_or_default();
     let proves_fetch = remote
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -275,7 +276,7 @@ fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<St
         &format!("--max-age={timestamp}"),
         &format!("{start}..{end}"),
     ]);
-    let recent = git_text(ancestry)?;
+    let recent = git_text(ancestry).unwrap_or_default();
     let commits: Vec<_> = recent.lines().collect();
     if commits.len() > 512 || fetched_roots.len() > 64 {
         return Ok(None);

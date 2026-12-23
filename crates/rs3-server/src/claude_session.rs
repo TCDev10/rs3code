@@ -375,6 +375,33 @@ async fn execute(
     result
 }
 
+pub(crate) async fn title(cwd: &str, model: &str, prompt: &str) -> Result<String, String> {
+    std::fs::create_dir_all(cwd).map_err(|error| error.to_string())?;
+    let mut command = tokio::process::Command::new(binary());
+    command.args([
+        "--print",
+        "--permission-mode",
+        "plan",
+        "--no-session-persistence",
+        "--model",
+        model,
+        prompt,
+    ]);
+    command
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(45), command.output())
+        .await
+        .map_err(|_| "Title generation timed out".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Title generation failed".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

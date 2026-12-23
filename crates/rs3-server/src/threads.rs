@@ -47,7 +47,7 @@ pub(crate) fn thread_cwd(state: &AppState, thread: &Value) -> String {
 
 /// Handles orchestration.launchThread. Returns the RPC result.
 pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, String> {
-    use crate::orchestration::required;
+    use crate::orchestration::{list, required};
     use crate::orchestration_commands::lookup_receipt;
     use sha2::{Digest, Sha256};
 
@@ -78,8 +78,9 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         }
         None => format!("thread:rs3:{:x}", Sha256::digest(command.as_bytes())),
     };
-    let initial = input.get("initialMessage").map(|message| {
+    let mut initial = input.get("initialMessage").map(|message| {
         let mut dispatch = message.clone();
+        dispatch["type"] = json!("message.dispatch");
         dispatch["threadId"] = json!(thread_id);
         dispatch["commandId"] = json!(format!("{command}:initial-message"));
         if dispatch["messageId"].is_null() {
@@ -88,6 +89,19 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         dispatch["dispatchMode"] = json!({"type":"queue_after_active"});
         dispatch
     });
+    if initial.as_ref().is_some_and(|message| {
+        list(message, "attachments")
+            .iter()
+            .any(|file| file["id"].as_str().is_some_and(|id| id.starts_with("pending-")))
+    }) && input["threadId"].as_str().is_none()
+    {
+        return Err("Uploaded attachments need a thread id at launch.".into());
+    }
+    let claims = if let Some(dispatch) = initial.as_mut() {
+        crate::orchestration_attachments::command(state, dispatch)?
+    } else {
+        Default::default()
+    };
     let kind = if input["reuseExistingThread"] == true {
         "thread.metadata.update"
     } else {
@@ -157,10 +171,13 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
     };
     if let Some(dispatch) = initial {
         sequence = crate::orchestration_runs::dispatch_message(state, &dispatch)?;
+        claims.keep();
         crate::orchestration_runs::activate_queued(state, &thread_id)?;
         if input["generateTitle"] == true && prior.is_none() && !reused {
             crate::orchestration_title::generate(state, &thread_id, command, Some(&dispatch));
         }
+    } else {
+        claims.keep();
     }
     publish_shell(state, &thread_id, sequence);
     let projection = state

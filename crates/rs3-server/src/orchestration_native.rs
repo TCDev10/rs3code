@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 const RECORD_LIMIT: u64 = 1_048_576;
 const MAX_BATCH: usize = 16;
 
+fn prompts_overlap(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left.map(str::trim), right.map(str::trim)) {
+        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
+            left == right || left.starts_with(right) || right.starts_with(left)
+        }
+        _ => false,
+    }
+}
+
 fn native_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -341,7 +350,8 @@ fn lookup(
                     return Ok(None);
                 }
                 claimed.extend(ids);
-            } else if (sibling["title"] == task["title"] && sibling["prompt"] == task["prompt"])
+            } else if (sibling["title"] == task["title"]
+                && prompts_overlap(sibling["prompt"].as_str(), task["prompt"].as_str()))
                 || sibling["title"] == "Antigravity subagent batch"
             {
                 return Ok(None);
@@ -382,7 +392,7 @@ fn lookup(
                 continue;
             }
             let (title, prompt) = launch_text(&children);
-            if task["title"] == title && task["prompt"] == prompt {
+            if task["title"] == title && prompts_overlap(task["prompt"].as_str(), Some(&prompt)) {
                 if matched.is_some() {
                     return Ok(None);
                 }
@@ -560,5 +570,14 @@ mod tests {
         assert_eq!(field(&[10, 2, b'o', b'k'], 1), Some(b"ok".as_slice()));
         assert!(fields(&[10, 3, b'o', b'k']).is_none());
         assert!(fields(&[0xff; 10]).is_none());
+    }
+
+    #[test]
+    fn truncated_launch_prompts_still_associate() {
+        assert!(prompts_overlap(
+            Some("write a long research note"),
+            Some("write a long research note about rust")
+        ));
+        assert!(!prompts_overlap(Some("alpha"), Some("beta")));
     }
 }

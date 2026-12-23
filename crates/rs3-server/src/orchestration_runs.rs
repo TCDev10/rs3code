@@ -45,6 +45,15 @@ fn active_run(projection: &Value) -> Option<&Value> {
         .find(|run| active(&run["status"]))
 }
 
+fn force_stop_target(projection: &Value) -> Option<&Value> {
+    active_run(projection).or_else(|| {
+        list(projection, "runs")
+            .iter()
+            .rev()
+            .find(|run| run["status"] != "queued")
+    })
+}
+
 fn queued_runs(projection: &Value) -> Vec<&Value> {
     let mut queued: Vec<_> = list(projection, "runs")
         .iter()
@@ -1369,15 +1378,11 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
     }
     let projection = run_projection(state, thread)?;
     let requested = cmd["runId"].as_str();
-    if force
-        && requested.is_some()
-        && list(&projection, "runs")
-            .iter()
-            .last()
-            .and_then(|run| run["id"].as_str())
-            != requested
-    {
-        return Err("A new turn started, so nothing was force stopped.".into());
+    if force {
+        let target = force_stop_target(&projection);
+        if requested.is_some() && requested != target.and_then(|run| run["id"].as_str()) {
+            return Err("A new turn started, so nothing was force stopped.".into());
+        }
     }
     let run = active_run(&projection)
         .filter(|run| requested.is_none() || run["id"].as_str() == requested)
@@ -1386,7 +1391,8 @@ fn stop(state: &Arc<AppState>, cmd: &Value, force: bool) -> Result<(i64, bool), 
                 run["status"] == "preparing"
                     && (requested.is_none() || run["id"].as_str() == requested)
             })
-        });
+        })
+        .or_else(|| force.then(|| force_stop_target(&projection)).flatten());
     let hold = kind == "thread.stop" || cmd["holdQueue"] == true || force;
     let time = now();
     let seq = {
@@ -1549,13 +1555,43 @@ fn stop_children(state: &Arc<AppState>, root: &str, command: &str) {
 }
 
 pub(crate) fn force_stop(state: &Arc<AppState>, input: &Value) -> Result<Value, String> {
+    let thread = required(input, "threadId")?;
+    let shared = shared_session_threads(state, thread);
     let mut cmd = input.clone();
     cmd["type"] = json!("thread.stop");
     cmd["commandId"] = json!(uuid::Uuid::new_v4().to_string());
     let (_, signalled) = stop(state, &cmd, true)?;
-    Ok(
-        json!({"outcome":if signalled { "releasing" } else { "released" }, "sharedWithThreadIds":[]}),
-    )
+    let outcome = if !shared.is_empty() {
+        "shared"
+    } else if signalled {
+        "releasing"
+    } else {
+        "released"
+    };
+    Ok(json!({
+        "outcome": outcome,
+        "sharedWithThreadIds": shared,
+    }))
+}
+
+fn shared_session_threads(state: &AppState, thread: &str) -> Vec<String> {
+    let conn = state.db.conn.lock().unwrap();
+    let Ok(mut statement) = conn.prepare(
+        "SELECT DISTINCT other.thread_id FROM orchestration_v2_projection_provider_session_bindings mine
+         JOIN orchestration_v2_projection_provider_session_bindings other
+           ON other.provider_session_id = mine.provider_session_id
+         WHERE mine.thread_id = ?1 AND other.thread_id != ?1
+         ORDER BY other.thread_id",
+    ) else {
+        return Vec::new();
+    };
+    statement
+        .query_map([thread], |row| row.get(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1669,5 +1705,22 @@ mod tests {
         let projection = db.thread_projection("t").unwrap();
         assert_eq!(list(&projection, "runs")[0]["status"], "interrupted");
         assert_eq!(list(&projection, "messages").len(), 1);
+        let projection = json!({"runs":[
+            {"id":"run-done","status":"completed","ordinal":1},
+            {"id":"run-live","status":"running","ordinal":2},
+            {"id":"run-queued","status":"queued","ordinal":3}
+        ]});
+        assert_eq!(
+            force_stop_target(&projection).and_then(|run| run["id"].as_str()),
+            Some("run-live")
+        );
+        let settled = json!({"runs":[
+            {"id":"run-done","status":"completed","ordinal":1},
+            {"id":"run-queued","status":"queued","ordinal":2}
+        ]});
+        assert_eq!(
+            force_stop_target(&settled).and_then(|run| run["id"].as_str()),
+            Some("run-done")
+        );
     }
 }

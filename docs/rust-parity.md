@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 18   | 13      | 15         | 228     |
-| HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 30   | 35      | 0          | 0       |
+| RPC methods and streams                                | 274   | 32   | 15      | 15         | 212     |
+| HTTP endpoints                                         | 94    | 14   | 1       | 0          | 79      |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 31   | 34      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
-| Feature areas                                          | 24    | 0    | 3       | 7          | 14      |
-| **Total**                                              | 470   | 38   | 21      | 22         | 389     |
+| Feature areas                                          | 24    | 0    | 4       | 7          | 13      |
+| **Total**                                              | 470   | 80   | 55      | 22         | 313     |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -255,11 +255,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | device.action                               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | subscribeDeviceState                        | stream  | empty stub  | returns disabled empty device state                                                                                                                                                                                                                         |
 | orchestration.dispatchCommand | request | partial | Dispatches durable receipts and live Codex and Claude controls. Remaining command-specific differences are listed below. |
-| orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes and excludes nested repositories and reflog-proven imports. Import detection without Git reflogs differs. |
-| orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with import filtering. Import detection without Git reflogs differs. |
+| orchestration.getTurnDiff | request | done | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. |
+| orchestration.getFullThreadDiff | request | done | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. |
 | orchestration.searchThread | request | done | Searches rendered Markdown messages and plans with occurrence counts, nearby-text matching and skill labels. |
 | orchestration.searchThreadStream | stream | done | Streams progressive results and a final occurrence count over rendered thread content. |
-| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets and metadata ranking. Relevance tie-breaking differs. |
+| orchestration.searchThreads | request | done | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. |
 | orchestration.getArchivedShellSnapshot | request | done | Returns archived shells with repository identity and optional compact and interned ID encoding. |
 | orchestration.getThreadFamily               | request | done        | Reads active shells with the selected thread family root                                                                                                                                                                                                    |
 | orchestration.getThreadTitles               | request | done        | Maps requested live and archived thread IDs to their stored titles                                                                                                                                                                                          |
@@ -268,14 +268,14 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | orchestration.getOlderSettledThreads        | request | done        | Pages older settled shells with stable tie-breaking, project filters and count-only reads                                                                                                                                                                   |
 | orchestration.getThreadProjection           | request | done        | thread projection from SQLite                                                                                                                                                                                                                               |
 | orchestration.stopWorkflow | request | done | Validates the running Claude workflow and sends a correlated stop request to its owning live session. |
-| orchestration.forceStopThread | request | partial | Rejects superseded run IDs and releases owned Codex and Claude processes. Shared provider sessions and externally owned runtimes are not released. |
+| orchestration.forceStopThread | request | partial | Targets the active run or the latest non-queued run, ignores queued follow-ups as superseding, interrupts owned Codex and Claude processes and reports shared session threads. Shared provider sessions are not detached or released. |
 | orchestration.getWorkflowScript             | request | done        | Reads bounded JavaScript from the contained Claude projects directory and rejects invalid paths                                                                                                                                                             |
-| orchestration.getNativeChildWork | request | partial | Reads bounded Antigravity conversation DB and transcript evidence, including matched detached and swarm records. Truncated and ambiguous launch requests still have incomplete association. |
+| orchestration.getNativeChildWork | request | partial | Reads bounded Antigravity conversation DB and transcript evidence, including truncated launch-prompt prefixes. Ambiguous sibling matches and scans past the record bound still return no children. |
 | orchestration.getTurnItem                   | request | done        | Reads an individual stored turn item by thread and item ID                                                                                                                                                                                                  |
-| orchestration.launchThread | request | partial | Creates the thread and its first queued run atomically, prepares tracked Git worktrees and supports Codex-generated titles. Project setup scripts and other title providers remain. |
+| orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates Codex or Claude titles. Title providers other than Codex and Claude remain, and worktree preparation runs before the launch reply. |
 | orchestration.subscribeShell | stream | done | Streams snapshots or bounded event-log replay, synchronization markers and subsequent project and thread changes. |
 | orchestration.subscribeThread               | stream  | done        | snapshot plus live thread changes                                                                                                                                                                                                                           |
-| orchestration.subscribeCommandOutput | stream | partial | Coalesces bounded Codex Bash deltas and Claude Bash results. Full terminal screen normalization and other providers' live tails remain. |
+| orchestration.subscribeCommandOutput | stream | partial | Coalesces bounded Codex and Claude command output after terminal screen folding, carriage-return overwrite and SGR preservation. Other providers' live tails remain. |
 | orchestration.subscribePromptSuggestion     | stream  | empty stub  | returns null                                                                                                                                                                                                                                                |
 | subscribeTerminalMetadata                   | stream  | done        | PTY metadata snapshot and updates                                                                                                                                                                                                                           |
 | subscribeServerConfig                       | stream  | partial     | snapshot plus settings updates; provider status changes are not pushed                                                                                                                                                                                      |
@@ -329,11 +329,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST   | /oauth/mcp/decision                             | missing     | not routed (404)                                                             |
 | POST   | /oauth/mcp/token                                | missing     | not routed (404)                                                             |
 | POST   | /oauth/mcp/revoke                               | missing     | not routed (404)                                                             |
-| GET | /api/orchestration/shell | partial | Provides authenticated snapshot or resume, omit filters, compact wire encoding and Git identity enrichment. SSH aliases and full forge identity resolution remain. |
+| GET | /api/orchestration/shell | done | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases, SSH alias hosts and known forge identity. |
 | GET    | /api/orchestration/threads/:threadId            | done        | Serves the stored thread projection and snapshot sequence to authenticated clients |
 | GET    | /api/orchestration/threads/:threadId/transcript | done        | Serves authenticated transcript exports with a 50 MiB limit                  |
-| GET | /api/orchestration/threads/:threadId/bounded | partial | Provides ETags, bounded cursor windows and compact bodies with deferred work. Page selection still reads full projections and some grouping cases differ. |
-| GET | /api/orchestration/threads/:threadId/history | partial | Pages conversation and work with deferred-turn cursors, detached jumps and compact bodies. Nested and inherited turn grouping differs on some boundaries. |
+| GET | /api/orchestration/threads/:threadId/bounded | done | Windowed projection reads, ETags, turn and byte page policy, deferred work and compact bodies. |
+| GET | /api/orchestration/threads/:threadId/history | done | Pages conversation and work with older, jump and detached policies, ordinal cursor fallback, deferred-turn cursors and compact bodies. |
 | GET    | /api/projects                                   | done        | project snapshot                                                             |
 | POST   | /api/projects/mutate                            | done        | project.create/update/delete                                                 |
 | POST   | /api/pull-requests/diff                         | missing     | not routed (404)                                                             |
@@ -413,7 +413,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | delegated_task.completion-delivery.dispose | partial | Disposes the task result and removes it from the queued cohort notification. Cross-environment delivery remains. |
 | delegated_task.request | partial | Atomically creates child thread, task and first queued turn for Codex or Claude. Provider-wide delivery cohort coordination remains. |
 | delegated_task.wake-policy | partial | Reconciles pending results and combines them with the current queued cohort notification. Cross-environment delivery remains. |
-| message.dispatch | partial | Starts, queues, steers and restarts local Codex and Claude turns with stored attachments. Other provider runtimes and upload-ticket claim semantics remain. |
+| message.dispatch | partial | Starts, queues, steers and restarts local Codex and Claude turns, claims pending attachments and remaps composer context. Other provider runtimes remain. |
 | notification.delivery.accept | partial | Updates the notification card and correlates delegated delivery by cohort generation. Linked-provider late unread delivery remains. |
 | prepared-run.fail | partial | Persists the failure, completes the preparation card and displays a separate error card. TypeScript workspace repair hooks remain. |
 | prepared-run.progress | done | Persists worktree and setup phases and updates the preparation card. |
@@ -431,7 +431,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | restart_active | partial | Atomically commits the replacement at the head of the queue and signals the active turn after commit. Background-work cancellation and handoff policies remain. |
 | run.interrupt | done | Interrupts the owning Codex or Claude turn, retires its process tree and closes active command output with optional queue hold. |
 | runtime-request.respond | partial | Delivers live approvals, elicitation and user input answers, and resolves message-backed input. Provider-specific variants and delivery recovery remain. |
-| start_immediately | partial | Starts an idle Codex or Claude turn with supported attachments. Other drivers and upload-ticket claiming remain. |
+| start_immediately | partial | Starts an idle Codex or Claude turn after claiming pending attachments. Other drivers remain. |
 | steer_active | partial | Sends steering through the active Codex app-server or Claude session. Cancel/restart fallback and provider recovery differences remain. |
 | subagent.stop | partial | Interrupts an app-owned child thread or requests stop for a native Claude task. Other native provider task transports remain. |
 | thread.active.reorder                          | done        | Sets the active order key and timestamp without changing thread activity                                                    |
@@ -441,7 +441,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.create | done | Atomically creates the thread, command receipt and optional initial queued turn. |
 | thread.created.record                          | done        | Validates parent and target linkage and projects a thread-created turn item with a receipt                                  |
 | thread.delete                                  | done        | applied to the projection                                                                                                   |
-| thread.fork | partial | Creates a fork with lineage, inherited items and portable context or native Codex lineage when available. Fork-from-checkpoint worktree restoration remains. |
+| thread.fork | done | Creates a fork with lineage, inherited items up to the source run or checkpoint, and portable context or native Codex lineage when available. |
 | thread.group.set | done | Honors feature gating and the expected group, and inherits a sleeping group's latest wake time when the joining thread can sleep. |
 | thread.guest-message.dismiss | done | Dismisses pending submissions and durably schedules deletion of their unreferenced attachments. |
 | thread.guest-share.close | partial | Closes the persisted share and removes unreferenced pending attachments. Live tunnel teardown remains. |
@@ -450,7 +450,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.issue.unlink                            | done        | Removes the issue matching the normalized tracker key                                                                       |
 | thread.mark-unread                             | done        | Rewinds the visit watermark to just before the latest completion and retires an expired snooze                              |
 | thread.merge_back | partial | Records a portable transfer to the parent and adds fork conversation to its next supported turn. Native merge-back and summaries remain. |
-| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration requests. Title models other than Codex and some limit-recovery effects remain. |
+| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration for Codex and Claude. Other title providers and some limit-recovery effects remain. |
 | thread.model-selection.set | partial | Checks provider availability and changes selection with compatible native resume or portable context. Live reuse and recovery across provider/model changes remain. |
 | thread.pin                                     | done        | applied to the projection                                                                                                   |
 | thread.pin.reorder                             | done        | Persists the requested pin order key and avoids bumping unchanged keys                                                      |

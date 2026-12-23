@@ -210,12 +210,12 @@ async fn thread_view(
     if crate::http::authenticate(&state, &headers).is_none() {
         return unauthorized(&headers);
     }
-    let Some(projection) = state.db.thread_projection(&thread) else {
-        return missing_thread();
-    };
     let sequence = state.db.max_sequence();
     match view.as_str() {
         "transcript" => {
+            let Some(projection) = state.db.thread_projection(&thread) else {
+                return missing_thread();
+            };
             let body = json!({
                 "threadId":thread, "title":projection["thread"]["title"],
                 "updatedAt":projection["updatedAt"], "items":projection["visibleTurnItems"],
@@ -229,15 +229,32 @@ async fn thread_view(
             }
             Json(body).into_response()
         }
-        "bounded" => bounded(projection, sequence, &headers, &query),
-        "history" => match history(&projection, sequence, &query) {
-            Ok(page) => Json(page).into_response(),
-            Err(()) => error(
-                StatusCode::BAD_REQUEST,
-                "EnvironmentRequestInvalidError",
-                "invalid_history_cursor",
-            ),
-        },
+        "bounded" => {
+            let Some(projection) = state.db.thread_projection_window(&thread, Some(502)) else {
+                return missing_thread();
+            };
+            bounded(projection, sequence, &headers, &query)
+        }
+        "history" => {
+            let windowed = state.db.thread_projection_window(&thread, Some(1202));
+            let Some(mut projection) = windowed.or_else(|| state.db.thread_projection(&thread))
+            else {
+                return missing_thread();
+            };
+            if history_needs_full(&projection, &query) {
+                if let Some(full) = state.db.thread_projection(&thread) {
+                    projection = full;
+                }
+            }
+            match history(&projection, sequence, &query) {
+                Ok(page) => Json(page).into_response(),
+                Err(()) => error(
+                    StatusCode::BAD_REQUEST,
+                    "EnvironmentRequestInvalidError",
+                    "invalid_history_cursor",
+                ),
+            }
+        }
         _ => missing_thread(),
     }
 }
@@ -434,39 +451,105 @@ fn compact_bodies(result: &mut Value, query: &Options, projection: bool) {
     }
 }
 
+fn user_turn(item: &Value) -> bool {
+    item["type"] == "user_message"
+        && matches!(
+            item["inputIntent"].as_str(),
+            Some("turn_start" | "queued_turn")
+        )
+        && item["createdBy"].as_str().unwrap_or("user") == "user"
+}
+
+fn turn_start(item: &Value, started: &mut std::collections::HashSet<String>) -> bool {
+    if item["type"] != "user_message" && item["type"] != "notification" {
+        return false;
+    }
+    let first = item["runId"]
+        .as_str()
+        .is_some_and(|run| started.insert(run.to_owned()));
+    if item["type"] == "notification" {
+        first
+    } else {
+        user_turn(item) || item["inputIntent"] == "turn_start" || item["inputIntent"] == "queued_turn"
+    }
+}
+
 fn row_window(
     items: &[Value],
     max_items: usize,
     max_with_turn: usize,
     max_turns: usize,
+    max_raw_turns: usize,
+    trim_unmatched: bool,
     bytes: usize,
 ) -> usize {
     let mut size = 0;
     let mut turns = 0;
+    let mut raw_turns = 0;
+    let mut started = std::collections::HashSet::new();
+    let starts: Vec<_> = items
+        .iter()
+        .map(|row| turn_start(&row["item"], &mut started))
+        .collect();
+    let has_user = items.iter().any(|row| user_turn(&row["item"]));
+    let max_items = if has_user { max_with_turn } else { max_items };
     let mut start = items.len();
-    for row in items.iter().rev().take(max_with_turn) {
-        if row["item"]["type"] == "user_message" && row["item"]["inputIntent"] != "steer" {
-            if turns == max_turns {
-                break;
-            }
-            turns += 1;
-        }
-        size += row.to_string().len();
-        if size > bytes && start < items.len() {
+    for (index, row) in items.iter().enumerate().rev() {
+        if start < items.len()
+            && (items.len() - start >= max_items
+                || (has_user && (turns >= max_turns || raw_turns >= max_raw_turns)))
+        {
             break;
         }
-        start -= 1;
+        size += row.to_string().len();
+        if start < items.len() && size > bytes {
+            break;
+        }
+        start = index;
+        if user_turn(&row["item"]) {
+            turns += 1;
+        }
+        if starts[index] {
+            raw_turns += 1;
+        }
     }
-    if turns == 0 {
-        start.max(items.len().saturating_sub(max_items))
-    } else {
-        start
+    if !has_user && trim_unmatched {
+        start = start.max(items.len().saturating_sub(max_items.min(items.len())));
     }
+    start
+}
+
+fn history_needs_full(projection: &Value, query: &Options) -> bool {
+    let Some(encoded) = query.get("cursor") else {
+        return false;
+    };
+    let Ok(decoded) = URL_SAFE_NO_PAD.decode(encoded) else {
+        return false;
+    };
+    let Ok(cursor) = serde_json::from_slice::<Value>(&decoded) else {
+        return false;
+    };
+    !list(projection, "visibleTurnItems").iter().any(|row| {
+        row["sourceItemId"] == cursor["si"] && row["sourceThreadId"] == cursor["st"]
+    })
 }
 
 fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap, query: &Options) -> Response {
+    if let Some(plans) = projection["plans"].as_array_mut() {
+        let latest = plans
+            .iter()
+            .filter(|plan| plan["kind"] == "todo_list" && plan["status"] != "superseded")
+            .max_by_key(|plan| plan["updatedAt"].as_str().unwrap_or_default().to_owned())
+            .cloned();
+        plans.retain(|plan| {
+            plan["status"] == "active" || latest.as_ref().is_some_and(|row| row["id"] == plan["id"])
+        });
+    }
+    if let Some(handoffs) = projection["contextHandoffs"].as_array_mut() {
+        handoffs.retain(|handoff| matches!(handoff["status"].as_str(), Some("pending" | "ready")));
+    }
     let items = list(&projection, "visibleTurnItems");
-    let start = row_window(items, 75, 500, 10, 1_048_576);
+    let start = row_window(items, 75, 500, 10, 150, true, 1_048_576);
     let next = if start > 0 {
         items.get(start).map(|row| cursor(row, sequence))
     } else {
@@ -588,7 +671,32 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
         })
         .map(|index| index + usize::from(cursor_data["inclusive"] == true))
         .unwrap_or_else(|| {
-            rows.partition_point(|row| row["position"].as_u64().unwrap_or(0) < position)
+            if let Some(ordinal) = cursor_data["o"].as_u64() {
+                rows.iter()
+                    .position(|row| {
+                        row["visibility"] == "local"
+                            && row["sourceThreadId"] == cursor_data["st"]
+                            && row["item"]["ordinal"].as_u64().is_some_and(|value| {
+                                value > ordinal
+                                    || (value == ordinal
+                                        && row["sourceItemId"].as_str()
+                                            >= cursor_data["si"].as_str())
+                            })
+                    })
+                    .unwrap_or(rows.len())
+            } else if cursor_data["inclusive"] == true {
+                rows.iter()
+                    .position(|row| {
+                        row["sourceThreadId"] == cursor_data["st"]
+                            && row["item"]["ordinal"]
+                                .as_u64()
+                                .or_else(|| row["position"].as_u64())
+                                .is_some_and(|value| value > position)
+                    })
+                    .unwrap_or(rows.len())
+            } else {
+                rows.partition_point(|row| row["position"].as_u64().unwrap_or(0) < position)
+            }
         });
 
     let through = query.get("throughEntryId").map(String::as_str);
@@ -611,11 +719,11 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
             .min(end);
         detached = through_end < end;
         end = through_end;
-        row_window(&rows[..end], 75, 500, 10, 1_048_576)
+        row_window(&rows[..end], 500, 500, 20, 150, false, 1_048_576)
     } else if anchor.is_some() {
-        row_window(&rows[..end], 4000, 4000, usize::MAX, 8_388_608)
+        row_window(&rows[..end], 4000, 4000, usize::MAX, usize::MAX, false, 8_388_608)
     } else {
-        row_window(&rows[..end], 150, 1000, 40, 2_097_152)
+        row_window(&rows[..end], 150, 1000, 40, 300, true, 2_097_152)
     };
     let next = if start > 0 && view != Some("work") {
         rows.get(start).map(|row| cursor(row, sequence))
@@ -720,5 +828,40 @@ mod tests {
             &HashMap::from([("cursor".into(), "%%%".into())])
         )
         .is_err());
+    }
+
+    #[test]
+    fn history_falls_back_to_ordinal_when_the_cursor_item_is_gone() {
+        let row = |index, kind| {
+            json!({"position":index,"sourceThreadId":"thread","sourceItemId":format!("item-{index}"),
+            "visibility":"local","item":{"ordinal":index,"type":kind,"inputIntent":"turn_start","createdBy":"user"}})
+        };
+        let rows = [row(1, "user_message"), row(2, "assistant_message"), row(3, "user_message")];
+        let missing = URL_SAFE_NO_PAD.encode(
+            json!({"v":1,"seq":10,"st":"thread","si":"item-missing","p":2,"o":2}).to_string(),
+        );
+        let result = history(
+            &json!({"visibleTurnItems":rows}),
+            12,
+            &HashMap::from([("cursor".into(), missing)]),
+        )
+        .unwrap();
+        assert_eq!(result["items"][0]["sourceItemId"], "item-1");
+    }
+
+    #[test]
+    fn bounded_windows_keep_whole_user_turns() {
+        let row = |index, kind| {
+            json!({"position":index,"sourceThreadId":"thread","sourceItemId":format!("item-{index}"),
+            "item":{"ordinal":index,"type":kind,"runId":format!("run-{index}"),
+            "inputIntent": if kind == "user_message" { "turn_start" } else { "" },
+            "createdBy":"user"}})
+        };
+        let mut rows = Vec::new();
+        for turn in 0..12 {
+            rows.push(row(turn * 2, "user_message"));
+            rows.push(row(turn * 2 + 1, "assistant_message"));
+        }
+        assert!(row_window(&rows, 75, 500, 10, 150, true, 1_048_576) > 0);
     }
 }

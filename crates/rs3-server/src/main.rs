@@ -30,6 +30,7 @@ mod orchestration_runtime;
 mod orchestration_settlement;
 mod orchestration_shell;
 mod orchestration_search;
+mod orchestration_terminal;
 mod orchestration_title;
 mod orchestration_wire;
 mod orchestration_work;

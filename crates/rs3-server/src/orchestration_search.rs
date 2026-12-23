@@ -505,6 +505,75 @@ fn search_rows(
     rows.collect::<Result<Vec<_>, _>>().map_err(check)
 }
 
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const PICK_WINDOW_MS: i64 = 21 * DAY_MS;
+const HALF_LIFE_MS: f64 = (14 * DAY_MS) as f64;
+
+fn decay(age_ms: i64) -> f64 {
+    2f64.powf(-(age_ms.max(0) as f64) / HALF_LIFE_MS)
+}
+
+fn epoch_ms(value: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|date| date.timestamp_millis())
+}
+
+fn active_pick(thread: &Value, query: &str, now: i64) -> i64 {
+    let query: String = query.chars().take(32).collect();
+    let prefix = query.chars().count() >= 3;
+    let mut exact = 0;
+    let mut latest = 0;
+    for pick in list(&thread["opens"], "picks") {
+        let Some(at) = pick["at"].as_i64().or_else(|| epoch_ms(&pick["at"])) else {
+            continue;
+        };
+        if now - at > PICK_WINDOW_MS {
+            continue;
+        }
+        let stored = pick["query"].as_str().unwrap_or_default();
+        if stored == query {
+            exact = exact.max(at);
+        }
+        if stored == query || (prefix && stored.starts_with(&query)) {
+            latest = latest.max(at);
+        }
+    }
+    if exact > 0 {
+        exact
+    } else {
+        latest
+    }
+}
+
+fn thread_usage_boost(thread: &Value, now: i64) -> f64 {
+    let created_by = thread["createdBy"].as_str().unwrap_or("user");
+    let opened = !thread["opens"].is_null() || thread["lastVisitedAt"].is_string();
+    if created_by != "user" && !opened {
+        return 0.65;
+    }
+    let activity = epoch_ms(&thread["lastVisitedAt"])
+        .or_else(|| epoch_ms(&thread["updatedAt"]))
+        .or_else(|| epoch_ms(&thread["createdAt"]));
+    let recency = activity.map(|at| decay(now - at)).unwrap_or(0.0);
+    let opens = thread["opens"]["score"].as_f64().unwrap_or(0.0)
+        * decay(
+            now - epoch_ms(&thread["opens"]["scoredAt"])
+                .or_else(|| epoch_ms(&thread["opens"]["openedAt"]))
+                .unwrap_or(now),
+        );
+    let lifecycle = if thread["pinnedAt"].is_string() {
+        0.15
+    } else {
+        0.0
+    } - if thread["settledOverride"] == "settled" {
+        0.15
+    } else {
+        0.0
+    };
+    (1.0 + recency + 0.5 * (1.0 + opens).log2() + lifecycle).min(2.5)
+}
+
 pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, String> {
     let raw = required(input, "query")?.trim();
     if !(2..=200).contains(&raw.encode_utf16().count()) {
@@ -566,23 +635,43 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
         .iter()
         .filter_map(|row| row["id"].as_str().map(|id| (id, row)))
         .collect();
-    let score = |row: &Value| {
-        let quality = row["quality"].as_f64().unwrap_or_default();
-        let hits = row["hits"].as_u64().unwrap_or_default();
+    let now = crate::auth::now_ms();
+    let rank = |row: &Value| {
+        let quality = row["quality"].as_f64().unwrap_or(1.0);
+        let hits = row["hits"].as_u64().unwrap_or(1);
         let shell = row["threadId"].as_str().and_then(|id| by_id.get(id));
-        let picked = shell.is_some_and(|shell| {
-            list(&shell["opens"], "picks")
-                .iter()
-                .any(|pick| pick["query"] == query)
-        });
-        quality * 100.0 + (hits as f64).ln_1p() + if picked { 10.0 } else { 0.0 }
+        let picked_at = shell
+            .map(|shell| active_pick(shell, &query, now))
+            .unwrap_or(0);
+        let usage = shell.map(|shell| thread_usage_boost(shell, now)).unwrap_or(1.0);
+        let source = if row["source"] == "user" { 1.35 } else { 1.0 };
+        let tier = if quality >= 1.25 {
+            2
+        } else if quality >= 0.8 {
+            1
+        } else {
+            0
+        };
+        (
+            tier,
+            picked_at,
+            quality,
+            (1.0 + (hits as f64 + 1.0).log2()) * usage * source,
+        )
     };
     rows.sort_by(|a, b| {
-        score(b).total_cmp(&score(a)).then(
-            b["messageCreatedAt"]
-                .as_str()
-                .cmp(&a["messageCreatedAt"].as_str()),
-        )
+        let left = rank(b);
+        let right = rank(a);
+        left.0
+            .cmp(&right.0)
+            .then(left.1.cmp(&right.1))
+            .then(left.2.total_cmp(&right.2))
+            .then(left.3.total_cmp(&right.3))
+            .then(
+                b["messageCreatedAt"]
+                    .as_str()
+                    .cmp(&a["messageCreatedAt"].as_str()),
+            )
     });
     rows.truncate(limit as usize);
     let Some(before) = input["olderSettledBefore"].as_str() else {
@@ -782,5 +871,19 @@ mod tests {
             ),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn ranking_prefers_phrase_matches_and_recent_picks() {
+        assert!(decay(0) > decay(HALF_LIFE_MS as i64));
+        let now = 1_000_000;
+        let thread = json!({
+            "opens":{"picks":[{"query":"fresh cafe","at":now - 10}], "score":1.0, "scoredAt":now},
+            "lastVisitedAt":"2026-01-01T10:00:00Z",
+            "createdBy":"user",
+            "pinnedAt":"2026-01-01T10:00:00Z"
+        });
+        assert_eq!(active_pick(&thread, "fresh cafe", now), now - 10);
+        assert!(thread_usage_boost(&thread, now) > 1.0);
     }
 }

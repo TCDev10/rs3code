@@ -35,6 +35,123 @@ fn safe_remote(raw: &str) -> Option<(String, String)> {
     Some((host.to_ascii_lowercase(), path.to_owned()))
 }
 
+fn public_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org" | "git.cafe"
+    ) || host.ends_with(".github.com")
+        || host.ends_with(".gitlab.com")
+        || host.ends_with(".bitbucket.org")
+}
+
+fn ssh_alias_host(raw: &str) -> Option<String> {
+    let (host, _) = safe_remote(raw)?;
+    if public_host(&host) {
+        return Some(host);
+    }
+    let target = raw
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or_else(|| raw.split([':', '/']).next().unwrap_or(raw));
+    let user_host = target.rsplit('@').next().unwrap_or(target);
+    let output = std::process::Command::new("ssh")
+        .args(["-G", user_host])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let resolved = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .map(|host| host.trim().to_ascii_lowercase())?;
+    if resolved.is_empty()
+        || resolved == host
+        || resolved.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        || (host.contains('.') && !public_host(&resolved))
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn remote_urls(root: &Path) -> HashMap<String, String> {
+    let run = |arguments: &[&str]| {
+        let output = crate::orchestration_checkpoints::git(root)
+            .args(arguments)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let mut configured = HashMap::new();
+    if let Some(config) = run(&["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"]) {
+        for line in config.lines() {
+            if let Some((key, url)) = line.split_once(' ') {
+                if let Some(name) = key.strip_prefix("remote.").and_then(|rest| rest.strip_suffix(".url"))
+                {
+                    configured.entry(name.to_owned()).or_insert_with(|| url.to_owned());
+                }
+            }
+        }
+    }
+    let mut remotes = HashMap::new();
+    if let Some(verbose) = run(&["remote", "-v"]) {
+        for line in verbose.lines() {
+            let Some((name, rest)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some((url, direction)) = rest.rsplit_once(" (") else {
+                continue;
+            };
+            if !direction.starts_with("fetch") {
+                continue;
+            }
+            let url = configured.get(name).map(String::as_str).unwrap_or(url);
+            if url.starts_with("file:") || Path::new(url).is_absolute() {
+                continue;
+            }
+            remotes.insert(name.to_owned(), url.to_owned());
+        }
+    }
+    remotes
+}
+
+fn pick_remote(root: &Path, remotes: &HashMap<String, String>) -> Option<(String, String)> {
+    let resolved = crate::orchestration_checkpoints::git(root)
+        .args(["config", "--get-regexp", r"^remote\..*\.gh-resolved$"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let marks: Vec<_> = resolved
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")?;
+            remotes
+                .get(name)
+                .map(|url| (name.to_owned(), url.clone(), value.to_owned()))
+        })
+        .collect();
+    if marks.len() == 1 && marks[0].2 == "base" {
+        return Some((marks[0].0.clone(), marks[0].1.clone()));
+    }
+    for preferred in ["upstream", "origin"] {
+        if let Some(url) = remotes.get(preferred) {
+            return Some((preferred.to_owned(), url.clone()));
+        }
+    }
+    remotes
+        .iter()
+        .min_by(|left, right| left.0.cmp(right.0))
+        .map(|(name, url)| (name.clone(), url.clone()))
+}
+
 fn identity(project: &Value) -> Option<Value> {
     let root = Path::new(project["workspaceRoot"].as_str()?);
     if !root.is_dir() {
@@ -50,42 +167,46 @@ fn identity(project: &Value) -> Option<Value> {
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    let root = run(&["rev-parse", "--show-toplevel"])?;
-    let names = run(&["remote"])?;
-    let preferred = if names.lines().any(|name| name == "upstream") {
-        "upstream"
-    } else if names.lines().any(|name| name == "origin") {
-        "origin"
-    } else {
-        names.lines().next()?
-    };
-    let property = format!("remote.{preferred}.url");
-    let (host, path) = safe_remote(&run(&["config", "--get", &property])?)?;
+    let root_path = run(&["rev-parse", "--show-toplevel"])?;
+    let remotes = remote_urls(Path::new(&root_path));
+    let (preferred, remote_url) = pick_remote(Path::new(&root_path), &remotes)?;
+    let key_host = ssh_alias_host(&remote_url).unwrap_or_else(|| {
+        safe_remote(&remote_url)
+            .map(|(host, _)| host)
+            .unwrap_or_default()
+    });
+    let (_, path) = safe_remote(&remote_url)?;
     let display = path.strip_suffix(".git").unwrap_or(&path);
-    let canonical = format!("{}/{}", host, display.to_ascii_lowercase());
+    let canonical = format!("{}/{}", key_host, display.to_ascii_lowercase());
     let mut identity = json!({
-        "canonicalKey":canonical,"locator":{"source":"git-remote","remoteName":preferred,"remoteUrl":format!("https://{host}/{path}")},
-        "rootPath":root,"displayName":display,
+        "canonicalKey":canonical,"locator":{"source":"git-remote","remoteName":preferred,"remoteUrl":remote_url},
+        "rootPath":root_path,"displayName":display,
         "owner":display.split('/').next().unwrap_or_default(),"name":display.rsplit('/').next().unwrap_or_default(),
     });
-    let forge = match host.as_str() {
+    let forge = match key_host.as_str() {
         "github.com" => Some("github"),
         "gitlab.com" => Some("gitlab"),
         "bitbucket.org" => Some("bitbucket"),
         "codeberg.org" => Some("forgejo"),
+        "git.cafe" | "staging.git.cafe" => Some("gitcafe"),
         _ => None,
     };
     if let Some(forge) = forge {
         identity["provider"] = json!(forge);
     }
     if preferred != "origin" {
-        if let Some((origin_host, origin_path)) =
-            run(&["config", "--get", "remote.origin.url"]).and_then(|raw| safe_remote(&raw))
-        {
-            let display = origin_path.strip_suffix(".git").unwrap_or(&origin_path);
-            let key = format!("{}/{}", origin_host, display.to_ascii_lowercase());
-            if key != canonical {
-                identity["origin"] = json!({"canonicalKey":key,"displayName":display,"remoteUrl":format!("https://{origin_host}/{origin_path}")});
+        if let Some(origin_url) = remotes.get("origin") {
+            if let Some((_, origin_path)) = safe_remote(origin_url) {
+                let origin_host = ssh_alias_host(origin_url).unwrap_or_else(|| {
+                    safe_remote(origin_url)
+                        .map(|(host, _)| host)
+                        .unwrap_or_default()
+                });
+                let display = origin_path.strip_suffix(".git").unwrap_or(&origin_path);
+                let key = format!("{}/{}", origin_host, display.to_ascii_lowercase());
+                if key != canonical {
+                    identity["origin"] = json!({"canonicalKey":key,"displayName":display,"remoteUrl":origin_url});
+                }
             }
         }
     }

@@ -2,7 +2,7 @@ use crate::orchestration::list;
 use crate::state::AppState;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -278,7 +278,9 @@ pub(crate) fn command(state: &AppState, input: &mut Value) -> Result<Claims, Str
     }
     if matches!(kind, "message.dispatch" | "queued-run.edit") && input.get("attachments").is_some()
     {
+        let before = list(input, "attachments").to_vec();
         claims.files(&state.t3_home, &thread, &mut input["attachments"])?;
+        remap_context(input, &before);
     }
     if kind == "runtime-request.respond" {
         if let Some(map) = input["attachmentsByQuestionId"].as_object_mut() {
@@ -303,6 +305,36 @@ pub(crate) fn command(state: &AppState, input: &mut Value) -> Result<Claims, Str
         )?;
     }
     Ok(claims)
+}
+
+fn remap_context(input: &mut Value, before: &[Value]) {
+    let after = list(input, "attachments").to_vec();
+    let Some(records) = input
+        .get_mut("context")
+        .and_then(|context| context.get_mut("records"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let ids: HashMap<_, _> = before
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            Some((
+                file["id"].as_str()?.to_owned(),
+                after.get(index)?["id"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    for record in records {
+        if matches!(record["kind"].as_str(), Some("image" | "file")) {
+            if let Some(old) = record["attachmentId"].as_str() {
+                if let Some(next) = ids.get(old) {
+                    record["attachmentId"] = json!(next);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn cleanup(
@@ -433,5 +465,18 @@ mod tests {
         );
         assert!(filename("thread:1", &file(&format!("thread-2-{id}"))).is_none());
         assert!(filename("thread:1", &file(&format!("pending-{id}/../../other"))).is_none());
+    }
+
+    #[test]
+    fn claimed_attachments_remap_composer_context() {
+        let mut input = json!({
+            "attachments":[{"id":"thread-1-new"}],
+            "context":{"records":[{"kind":"file","attachmentId":"pending-old"}]}
+        });
+        remap_context(
+            &mut input,
+            &[json!({"id":"pending-old"})],
+        );
+        assert_eq!(input["context"]["records"][0]["attachmentId"], "thread-1-new");
     }
 }
