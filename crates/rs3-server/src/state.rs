@@ -29,6 +29,8 @@ pub struct AppState {
     pub claude: crate::claude::Claude,
     pub providers: Arc<crate::providers::ProviderHub>,
     pub core: crate::server_core::ServerCore,
+    pub mcp_oauth: crate::mcp_oauth::McpOAuth,
+    pub connect_keys: crate::connect::ConnectKeys,
     config_template: Value,
     environment_template: Value,
 }
@@ -80,6 +82,8 @@ impl AppState {
             eprintln!("[rs3-server] could not settle Claude runs from the previous process");
         }
         let core = crate::server_core::ServerCore::new(&t3_home).expect("server core");
+        let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&t3_home).expect("mcp oauth key");
+        let connect_keys = crate::connect::ConnectKeys::load(&t3_home).expect("connect signing key");
         Self {
             bootstrap,
             t3_home,
@@ -97,6 +101,8 @@ impl AppState {
             claude: crate::claude::Claude::new(),
             providers: Arc::new(crate::providers::ProviderHub::new()),
             core,
+            mcp_oauth,
+            connect_keys,
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
