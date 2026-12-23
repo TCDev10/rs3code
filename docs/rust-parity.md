@@ -17,7 +17,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 18   | 13      | 15         | 228     |
 | HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 29   | 36      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 30   | 35      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
 | Feature areas                                          | 24    | 0    | 3       | 7          | 14      |
@@ -414,7 +414,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | delegated_task.request | partial | Atomically creates child thread, task and first queued turn for Codex or Claude. Provider-wide delivery cohort coordination remains. |
 | delegated_task.wake-policy | partial | Reconciles pending results and combines them with the current queued cohort notification. Cross-environment delivery remains. |
 | message.dispatch | partial | Starts, queues, steers and restarts local Codex and Claude turns with stored attachments. Other provider runtimes and upload-ticket claim semantics remain. |
-| notification.delivery.accept | partial | Correlates acceptance by cohort generation and ignores obsolete delivery hosts. Full notification turn-item parity remains. |
+| notification.delivery.accept | partial | Updates the notification card and correlates delegated delivery by cohort generation. Linked-provider late unread delivery remains. |
 | prepared-run.fail | partial | Persists the failure, completes the preparation card and displays a separate error card. TypeScript workspace repair hooks remain. |
 | prepared-run.progress | done | Persists worktree and setup phases and updates the preparation card. |
 | prepared-run.release | done | Releases the run after workspace provisioning and synchronous setup, or when asynchronous setup starts. Preserves the held queue and keeps asynchronous setup cancellable. |
@@ -424,8 +424,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | queue.resume | partial | Persists queue release and recovers eligible queued runs after restart. Provider-account limits and cross-provider delivery remain. |
 | queue_after_active | partial | Preserves queue order across preparation, active turns and recovery, and observes recorded usage limits. Provider-specific queue delivery remains. |
 | queued-message.promote-to-steer | partial | Restores the original queue entry on native rejection or loss of the active turn. Provider-specific steering fallback remains. |
-| queued-run.cancel                              | partial     | Cancels the queued run and root node; attachment cleanup and delivery reconciliation remain                                 |
-| queued-run.edit                                | partial     | Edits queued text, attachments and model in SQLite; attachment claims and provider context rules remain                     |
+| queued-run.cancel | done | Cancels the queued run, attempt and root node, dismisses a queued guest send and reconciles the delegated delivery and its notification card. |
+| queued-run.edit | partial | Updates queued user text, attachments, context and model selection, with upload claiming and cleanup. Rejects edits to guest and notification messages. Provider goal and structured output rules remain. |
 | queued-run.reorder                             | done        | Moves a queued run before another or to the tail and persists the resulting order                                           |
 | queued-run.start | partial | Starts a selected manual queued message while idle, respecting project provider settings and local usage-limit recovery. Account-level limit checks and provider-specific delivery remain. |
 | restart_active | partial | Atomically commits the replacement at the head of the queue and signals the active turn after commit. Background-work cancellation and handoff policies remain. |

@@ -733,16 +733,25 @@ impl Database {
             params![message_id, thread_id, run_id, root_node, now, message.to_string()],
         ).map_err(|e| e.to_string())?;
         let item_ordinal = Self::next_turn_ordinal(&conn, thread_id);
-        let item = json!({
+        let mut item = json!({
             "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
             "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
             "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
             "createdBy":actor, "creationSource":input["creationSource"].as_str().unwrap_or("web"), "type":"user_message", "messageId": message_id,
             "inputIntent": "turn_start", "text": text, "attachments": attachments,
         });
+        let notification = crate::orchestration_delivery::notification(&message);
+        if let Some(notification) = notification.as_object() {
+            item["type"] = json!("notification");
+            item["status"] = json!("pending");
+            item["completedAt"] = Value::Null;
+            let fields = item.as_object_mut().unwrap();
+            for key in ["text","inputIntent","attachments"] { fields.remove(key); }
+            fields.extend(notification.clone());
+        }
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7)",
-            params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?8, ?9, ?6, ?7)",
+            params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string(), item["type"].as_str(), item["status"].as_str()],
         ).map_err(|e| e.to_string())?;
         let restarting = status == "queued" && input["dispatchMode"]["type"] == "restart_active";
         if restarting {
@@ -801,6 +810,10 @@ impl Database {
             params![thread_id,now],
         ).map_err(|error| error.to_string())?;
         let seq = Self::append_thread_event(conn, thread_id, "message.updated", command_id, now, &message).map_err(|e| e.to_string())?;
+        let seq = if item["type"] == "notification" {
+            Self::append_thread_event(conn,thread_id,"turn-item.updated",command_id,now,&item)
+                .map_err(|error| error.to_string())?
+        } else { seq };
         let seq = if status == "preparing" {
             crate::orchestration_prepare::item(conn,&run,"running",None,now,command_id)?
         } else { seq };

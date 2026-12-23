@@ -109,6 +109,85 @@ pub(crate) fn update_run(
     Ok(())
 }
 
+pub(crate) fn cancel_queued(
+    conn: &Connection,
+    run: &Value,
+    time: &str,
+    command: &str,
+) -> Result<Value, String> {
+    use rusqlite::OptionalExtension;
+    let thread = required(run, "threadId")?;
+    let run_id = required(run, "id")?;
+    update_run(conn, run, "cancelled", time).map_err(error)?;
+    if let Some(message) = run["userMessageId"].as_str() {
+        crate::orchestration_delivery::finish_card(
+            conn,
+            thread,
+            message,
+            "cancelled",
+            time,
+            command,
+        )?;
+    }
+    if let Some(id) = run["rootNodeId"].as_str() {
+        let payload:Option<String>=conn.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id=?1 AND thread_id=?2 AND run_id=?3",
+            params![id,thread,run_id],|row|row.get(0),
+        ).optional().map_err(error)?;
+        if let Some(payload) = payload {
+            let node = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+            crate::db::Database::append_thread_event(
+                conn,
+                thread,
+                "node.updated",
+                command,
+                time,
+                &node,
+            )
+            .map_err(error)?;
+        }
+    }
+    if let Some(id) = run["activeAttemptId"].as_str() {
+        let payload: Option<String> = conn
+            .query_row(
+                "UPDATE orchestration_v2_projection_run_attempts SET status='cancelled',
+                 payload_json=json_set(payload_json,'$.status','cancelled','$.completedAt',?4)
+              WHERE attempt_id=?1 AND thread_id=?2 AND run_id=?3 RETURNING payload_json",
+                params![id, thread, run_id, time],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error)?;
+        if let Some(payload) = payload {
+            let attempt = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
+            crate::db::Database::append_thread_event(
+                conn,
+                thread,
+                "run-attempt.updated",
+                command,
+                time,
+                &attempt,
+            )
+            .map_err(error)?;
+        }
+    }
+    let mut record = run.clone();
+    record["status"] = json!("cancelled");
+    record["completedAt"] = json!(time);
+    record["queuePosition"] = Value::Null;
+    Ok(record)
+}
+
+fn validate_message_input(text: &str, attachments: &Value) -> Result<(), String> {
+    if text.encode_utf16().count() > 120_000 {
+        return Err("The message exceeds the provider input limit".into());
+    }
+    if text.trim().is_empty() && attachments.as_array().is_none_or(Vec::is_empty) {
+        return Err("A message needs text or an attachment".into());
+    }
+    Ok(())
+}
+
 fn edit(conn: &Connection, input: &Value, run: &Value, time: &str) -> Result<Value, String> {
     let id = required(run, "userMessageId")?;
     let text = input["text"].as_str().ok_or("text is required")?;
@@ -118,6 +197,14 @@ fn edit(conn: &Connection, input: &Value, run: &Value, time: &str) -> Result<Val
         params![id, run["id"].as_str()], |row| row.get(0),
     ).map_err(error)?;
     let mut message: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if !message["notification"].is_null() || !message["delegatedCompletion"].is_null() {
+        return Err("Automatic completion deliveries cannot be edited".into());
+    }
+    if !message["context"]["guest"].is_null() {
+        return Err("A guest's message cannot be edited. Cancel it instead.".into());
+    }
+    let attachments = input.get("attachments").unwrap_or(&message["attachments"]);
+    validate_message_input(text, attachments)?;
     message["text"] = json!(text);
     message["updatedAt"] = json!(time);
     if let Some(attachments) = input.get("attachments") {
@@ -401,11 +488,7 @@ fn queued_command(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
                             &tx, thread, message, "disposed", &time, command,
                         )?;
                     }
-                    update_run(&tx, run, "cancelled", &time).map_err(error)?;
-                    let mut record = run.clone();
-                    record["status"] = json!("cancelled");
-                    record["completedAt"] = json!(time);
-                    record["queuePosition"] = Value::Null;
+                    let record = cancel_queued(&tx, run, &time, command)?;
                     event = Some(("run.updated", record));
                 }
                 "queued-run.reorder" => {
@@ -883,6 +966,10 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
     )? {
         return Ok(sequence);
     }
+    validate_message_input(
+        cmd["text"].as_str().ok_or("text is required")?,
+        &cmd["attachments"],
+    )?;
     let projection = run_projection(state, thread)?;
     if !projection["thread"]["archivedAt"].is_null() {
         return Err("Thread is archived".into());
@@ -1114,15 +1201,29 @@ fn spawn(
                 } else {
                     "pending"
                 };
-                if crate::orchestration_delivery::end_delivery(
+                let card_status = if status == "completed" {
+                    "completed"
+                } else {
+                    "cancelled"
+                };
+                if crate::orchestration_delivery::finish_card(
                     &tx,
                     &thread,
                     &message_id,
-                    disposition,
+                    card_status,
                     &time,
                     "",
                 )
                 .is_ok()
+                    && crate::orchestration_delivery::end_delivery(
+                        &tx,
+                        &thread,
+                        &message_id,
+                        disposition,
+                        &time,
+                        "",
+                    )
+                    .is_ok()
                 {
                     let _ = tx.commit();
                 }
@@ -1203,11 +1304,7 @@ fn resume_next(
             let seq = {
                 let mut conn = state.db.conn.lock().unwrap();
                 let tx = conn.transaction().map_err(error)?;
-                update_run(&tx, run, "cancelled", time).map_err(error)?;
-                let mut cancelled = run.clone();
-                cancelled["status"] = json!("cancelled");
-                cancelled["completedAt"] = json!(time);
-                cancelled["queuePosition"] = Value::Null;
+                let cancelled = cancel_queued(&tx, run, time, "")?;
                 let seq = crate::db::Database::append_thread_event(
                     &tx,
                     thread,

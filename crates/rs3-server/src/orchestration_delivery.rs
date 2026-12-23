@@ -127,13 +127,16 @@ fn edit_delivery(
         params![thread,id,now,message.to_string()]).map_err(sql)?;
     conn.execute(
         "UPDATE orchestration_v2_projection_turn_items SET updated_at=?3,
-          payload_json=json_set(payload_json,'$.text',?4,'$.updatedAt',?3)
+          payload_json=CASE WHEN type='notification'
+              THEN json_set(payload_json,'$.detail',?4,'$.source.taskIds',json(?5),'$.updatedAt',?3)
+              ELSE json_set(payload_json,'$.text',?4,'$.updatedAt',?3) END
           WHERE thread_id=?1 AND turn_item_id=?2",
         params![
             thread,
             format!("turn-item:message:{id}"),
             now,
-            message["text"].as_str()
+            message["text"].as_str(),
+            json!(ids).to_string()
         ],
     )
     .map_err(sql)?;
@@ -288,11 +291,7 @@ pub(crate) fn resolve(
     if host.as_ref().is_none_or(|host| host["status"] == "queued") {
         if ids.is_empty() {
             if let Some(host) = host {
-                crate::orchestration_runs::update_run(conn, &host, "cancelled", now)
-                    .map_err(sql)?;
-                let mut host = host;
-                host["status"] = json!("cancelled");
-                host["completedAt"] = json!(now);
+                let host = crate::orchestration_runs::cancel_queued(conn, &host, now, command)?;
                 Database::append_thread_event(conn, thread, "run.updated", command, now, &host)
                     .map_err(sql)?;
             }
@@ -305,6 +304,50 @@ pub(crate) fn resolve(
         cohort["delivery"]["taskIds"] = json!(ids);
     }
     write_cohort(conn, &mut parent, cohort, now, command)
+}
+
+pub(crate) fn notification(message: &Value) -> Value {
+    if message["notification"].is_object() {
+        return message["notification"].clone();
+    }
+    let ids = list(&message["delegatedCompletion"], "taskIds");
+    if ids.is_empty() {
+        return Value::Null;
+    }
+    json!({"source":{"kind":"delegated_task","taskIds":ids},
+        "outcome":"completed","summary":"Delegated task results","detail":message["text"]})
+}
+
+pub(crate) fn finish_card(
+    conn: &Connection,
+    thread: &str,
+    message_id: &str,
+    status: &str,
+    now: &str,
+    command: &str,
+) -> Result<Option<i64>, String> {
+    let Some(mut item) = read(
+        conn,
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE thread_id=?1 AND turn_item_id=?2 AND type='notification' AND status='pending'",
+        params![thread, format!("turn-item:message:{message_id}")],
+    )?
+    else {
+        return Ok(None);
+    };
+    item["status"] = json!(status);
+    item["completedAt"] = json!(now);
+    item["updatedAt"] = json!(now);
+    conn.execute(
+        "UPDATE orchestration_v2_projection_turn_items SET status=?3,updated_at=?4,payload_json=?5
+         WHERE thread_id=?1 AND turn_item_id=?2",
+        params![thread, item["id"].as_str(), status, now, item.to_string()],
+    )
+    .map_err(sql)?;
+    Ok(Some(
+        Database::append_thread_event(conn, thread, "turn-item.updated", command, now, &item)
+            .map_err(sql)?,
+    ))
 }
 
 pub(crate) fn end_delivery(
@@ -367,7 +410,8 @@ pub(crate) fn accept(
             return Ok(None);
         }
     }
-    end_delivery(conn, thread, message_id, "delivered", now, command)
+    let card = finish_card(conn, thread, message_id, "completed", now, command)?;
+    Ok(end_delivery(conn, thread, message_id, "delivered", now, command)?.or(card))
 }
 
 pub(crate) fn recover_pending(conn: &Connection) -> Result<Vec<(String, String)>, String> {
@@ -421,12 +465,22 @@ mod tests {
         assert_eq!(delivery["taskIds"], json!(["one", "two"]));
         let id = delivery["messageId"].as_str().unwrap();
         let wake = message(&conn, "t", id).unwrap().unwrap();
+        let card = format!("turn-item:message:{id}");
+        let read_card = || {
+            read(&conn,"SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?1",
+            [&card]).unwrap().unwrap()
+        };
+        assert_eq!(read_card()["type"], "notification");
+        assert_eq!(read_card()["status"], "pending");
+        assert_eq!(read_card()["source"]["taskIds"], json!(["one", "two"]));
+        assert!(accept(&conn, "t", id, now, "").unwrap().is_none());
         resolve(&conn, "t", "one", "acknowledged", json!(parent), now, "").unwrap();
         assert_eq!(
             message(&conn, "t", id).unwrap().unwrap()["delegatedCompletion"]["taskIds"],
             json!(["two"])
         );
         resolve(&conn, "t", "two", "disposed", Value::Null, now, "").unwrap();
+        assert_eq!(read_card()["status"], "cancelled");
         assert!(
             run(&conn, "t", &parent).unwrap().unwrap()["delegatedCompletion"]["delivery"].is_null()
         );
