@@ -101,7 +101,7 @@ fn status_for_path(path: &Path, source: &str) -> Option<Value> {
         return None;
     }
     let version = probe_version(path)?;
-    if !version_at_least(&version, CLOUDFLARED_MIN_VERSION) && source != "override" {
+    if !version_at_least(&version, CLOUDFLARED_MIN_VERSION) {
         return None;
     }
     Some(json!({
@@ -155,6 +155,7 @@ fn managed_path(t3_home: &Path) -> PathBuf {
         .join("tools")
         .join("cloudflared")
         .join(CLOUDFLARED_VERSION)
+        .join(format!("{}-{}", node_platform(), node_arch()))
         .join(if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" })
 }
 

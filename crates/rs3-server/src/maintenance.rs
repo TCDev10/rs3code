@@ -32,6 +32,10 @@ impl Maintenance {
         self.latest_report.lock().unwrap().clone().unwrap_or(Value::Null)
     }
 
+    pub fn latest_db(&self) -> Value {
+        self.latest_db.lock().unwrap().clone().unwrap_or(Value::Null)
+    }
+
     pub fn run_cleanup(&self, db: &Database, settings: &Value) -> Value {
         let report = run_storage_cleanup(&self.t3_home, db, settings);
         *self.latest_report.lock().unwrap() = Some(report.clone());
@@ -54,6 +58,14 @@ impl Maintenance {
         }
         if db.auto_vacuum()? != 0 {
             return Err("This database already shrinks on its own. Nothing to reclaim.".into());
+        }
+        let (database_bytes, reclaimable, _) = db.storage_pages().unwrap_or((0, 0, false));
+        if let Some((needed, free)) = reclaim_space_shortfall(&self.t3_home, database_bytes.saturating_sub(reclaimable)) {
+            return Err(format!(
+                "Reclaiming needs {} of free disk space on this machine. {} is free.",
+                format_gib(needed),
+                format_gib(free)
+            ));
         }
         let path = self.t3_home.join("userdata").join("reclaim-requested");
         std::fs::write(&path, now_ms().to_string()).map_err(|e| e.to_string())?;
@@ -81,6 +93,38 @@ fn database_storage_status(t3_home: &Path, db: &Database, mode: &str) -> Value {
     status
 }
 
+fn format_gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / 1024f64.powi(3))
+}
+
+fn reclaim_space_shortfall(t3_home: &Path, live_bytes: u64) -> Option<(u64, u64)> {
+    let db_dir = t3_home.join("userdata");
+    let free = free_bytes(&db_dir)?;
+    let copy = ((live_bytes as f64) * 1.1).ceil() as u64;
+    let needed = copy.saturating_mul(2);
+    if free < needed {
+        Some((needed, free))
+    } else {
+        None
+    }
+}
+
+fn free_bytes(path: &Path) -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut best: Option<(usize, u64)> = None;
+    for disk in &disks {
+        let mount = disk.mount_point();
+        if resolved.starts_with(mount) {
+            let len = mount.as_os_str().len();
+            if best.map(|(best_len, _)| len > best_len).unwrap_or(true) {
+                best = Some((len, disk.available_space()));
+            }
+        }
+    }
+    best.map(|(_, free)| free)
+}
+
 fn compact_command(t3_home: &Path) -> String {
     let base = t3_home.to_string_lossy();
     if cfg!(windows) {
@@ -94,6 +138,7 @@ fn run_storage_cleanup(t3_home: &Path, db: &Database, settings: &Value) -> Value
     let started = iso(now_ms());
     let cleanup = settings.get("storageCleanup").cloned().unwrap_or(json!({}));
     let mut entries = Vec::new();
+    clean_checkpoint_refs(db);
     clean_worktrees(t3_home, db, settings, &cleanup, &mut entries);
     clean_retention(
         &t3_home.join("userdata").join("browser-artifacts"),
@@ -133,6 +178,110 @@ fn run_storage_cleanup(t3_home: &Path, db: &Database, settings: &Value) -> Value
         "omittedCount": 0,
         "bytesFreed": bytes_freed,
     })
+}
+
+fn clean_checkpoint_refs(db: &Database) {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use std::collections::{HashMap, HashSet};
+
+    let rows = db.deleted_checkpoint_targets();
+    let mut targets: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for (thread_id, worktree, workspace, scope_id, cwd) in rows {
+        let mut prefixes = vec![format!(
+            "refs/t3/checkpoints/{}/turn/",
+            URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
+        )];
+        if let Some(scope_id) = scope_id {
+            let digest = Sha256::digest(scope_id.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let scope_key = &hex[..32.min(hex.len())];
+            prefixes.push(format!(
+                "refs/t3/orchestration-v2/checkpoints/{}/ordinal/",
+                URL_SAFE_NO_PAD.encode(scope_key.as_bytes())
+            ));
+        }
+        for path in [cwd, worktree, workspace].into_iter().flatten() {
+            if path.starts_with("\\\\") {
+                continue;
+            }
+            targets.entry(PathBuf::from(path)).or_default().extend(prefixes.iter().cloned());
+        }
+    }
+    let mut repositories: HashMap<PathBuf, (PathBuf, HashSet<String>)> = HashMap::new();
+    for (cwd, prefixes) in targets {
+        if !cwd.exists() {
+            continue;
+        }
+        let Some(common) = git_stdout(&cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else {
+            continue;
+        };
+        let common_dir = std::fs::canonicalize(common.trim()).unwrap_or_else(|_| PathBuf::from(common.trim()));
+        let entry = repositories.entry(common_dir).or_insert_with(|| (cwd.clone(), HashSet::new()));
+        entry.1.extend(prefixes);
+    }
+    for (_common, (cwd, prefixes)) in repositories {
+        let patterns: Vec<String> = if prefixes.len() <= 64 {
+            prefixes.iter().map(|p| p.trim_end_matches('/').to_string()).collect()
+        } else {
+            vec![
+                "refs/t3/checkpoints/".into(),
+                "refs/t3/orchestration-v2/checkpoints/".into(),
+            ]
+        };
+        let mut args = vec!["for-each-ref".to_string(), "--format=%(refname)".to_string()];
+        args.extend(patterns);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some(listed) = git_stdout(&cwd, &arg_refs) else { continue };
+        let refs: Vec<String> = listed
+            .lines()
+            .filter(|reference| {
+                let ordinal_start = reference.rfind('/').map(|i| i + 1).unwrap_or(0);
+                prefixes.contains(&reference[..ordinal_start])
+                    && is_ordinal(&reference[ordinal_start..])
+            })
+            .map(str::to_owned)
+            .collect();
+        if refs.is_empty() {
+            continue;
+        }
+        let stdin = refs.iter().map(|reference| format!("delete {reference}\0\0")).collect::<String>();
+        let _ = git_stdin(&cwd, &["update-ref", "--no-deref", "-z", "--stdin"], &stdin);
+    }
+}
+
+fn is_ordinal(value: &str) -> bool {
+    value == "0" || (!value.is_empty() && !value.starts_with('0') && value.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_stdin(cwd: &Path, args: &[&str], stdin: &str) -> Option<()> {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    child.stdin.as_mut()?.write_all(stdin.as_bytes()).ok()?;
+    child.wait().ok()?.success().then_some(())
 }
 
 fn clean_worktrees(

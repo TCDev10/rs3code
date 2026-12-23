@@ -33,12 +33,6 @@ fn read_secret(settings: &Value, provider: &str, reference: &str) -> Option<Stri
     if provider.is_empty() || reference.is_empty() {
         return None;
     }
-    if provider == "env" {
-        return std::env::var(reference).ok();
-    }
-    if provider == "file" {
-        return std::fs::read_to_string(reference).ok();
-    }
     let config = settings.pointer(&format!("/secretProviders/{provider}"))?;
     let kind = config.get("kind").and_then(Value::as_str).unwrap_or("");
     match kind {
@@ -59,7 +53,7 @@ fn read_one_password(config: &Value, reference: &str) -> Option<String> {
         return None;
     }
     let mut cmd = std::process::Command::new("op");
-    cmd.args(["read", "--account", account, reference]);
+    cmd.args(["--cache=false", "read", "--account", account, "--no-newline", reference]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -250,8 +244,11 @@ mod tests {
     #[test]
     fn check_source_never_returns_the_secret() {
         std::env::set_var("RS3_TEST_SECRET_VALUE", "super-secret-value");
-        let result = check_source(&json!({}), &json!({ "provider": "env", "reference": "RS3_TEST_SECRET_VALUE" }));
-        assert_eq!(result["_tag"], "Resolved");
+        let result = check_source(
+            &json!({ "secretProviders": { "env": { "kind": "env", "label": "Env" } } }),
+            &json!({ "provider": "env", "reference": "RS3_TEST_SECRET_VALUE" }),
+        );
+        assert_eq!(result["_tag"], "Failed");
         assert!(!result.to_string().contains("super-secret-value"));
         std::env::remove_var("RS3_TEST_SECRET_VALUE");
     }

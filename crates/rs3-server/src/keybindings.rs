@@ -109,6 +109,35 @@ impl KeybindingStore {
         let _ = self.changes.send(snap.clone());
         Ok(snap)
     }
+
+    pub fn compact(&self, mut snap: Value, input: &Value) -> Value {
+        if input.get("overridesOnly").and_then(Value::as_bool) != Some(true) {
+            return snap;
+        }
+        if input.get("keybindingsDefaultsDigest").and_then(Value::as_str) != Some(self.defaults_digest().as_str()) {
+            return snap;
+        }
+        let Some(resolved) = snap.get("keybindings").and_then(Value::as_array).cloned() else {
+            return snap;
+        };
+        let extracted = extract_overrides(&self.defaults, &resolved);
+        if extracted == resolved {
+            return snap;
+        }
+        if let Some(obj) = snap.as_object_mut() {
+            obj.insert("keybindings".into(), json!(extracted));
+            obj.insert("overridesOnly".into(), json!(true));
+        }
+        snap
+    }
+
+    fn defaults_digest(&self) -> String {
+        let defaults: Vec<Value> = self.defaults.iter().filter_map(compile_rule).collect();
+        canonical_json_digest(&json!({
+            "maxCount": MAX_KEYBINDINGS_COUNT,
+            "defaults": defaults,
+        }))
+    }
 }
 
 fn read_custom(path: &Path) -> Vec<Value> {
@@ -176,10 +205,18 @@ fn replace_target(input: &Value) -> Option<Value> {
 }
 
 fn same_rule(left: &Value, right: &Value) -> bool {
-    left.get("key") == right.get("key")
-        && left.get("command") == right.get("command")
-        && left.get("when").and_then(Value::as_str).unwrap_or("")
-            == right.get("when").and_then(Value::as_str).unwrap_or("")
+    rule_identity(left) == rule_identity(right)
+}
+
+fn rule_identity(rule: &Value) -> String {
+    let command = rule.get("command").and_then(Value::as_str).unwrap_or("");
+    let key = rule.get("key").and_then(Value::as_str).unwrap_or("");
+    let shortcut = parse_shortcut(key).unwrap_or_else(|| json!(key));
+    let when = match rule.get("when").and_then(Value::as_str) {
+        None => Value::Null,
+        Some(expr) => parse_when(expr).unwrap_or_else(|| json!(expr)),
+    };
+    json!([command, shortcut, when]).to_string()
 }
 
 fn same_resolved(left: &Value, right: &Value) -> bool {
@@ -346,6 +383,115 @@ fn tokenize_when(expression: &str) -> Option<Vec<WhenTok>> {
     Some(tokens)
 }
 
+fn extract_overrides(defaults: &[Value], resolved: &[Value]) -> Vec<Value> {
+    let compiled_defaults: Vec<Value> = defaults.iter().filter_map(compile_rule).collect();
+    let mut overridden = std::collections::HashSet::new();
+    let mut commands = std::collections::HashSet::new();
+    for binding in resolved {
+        if let Some(command) = binding.get("command").and_then(Value::as_str) {
+            commands.insert(command.to_string());
+        }
+    }
+    for command in &commands {
+        let current: Vec<&Value> = resolved
+            .iter()
+            .filter(|b| b.get("command").and_then(Value::as_str) == Some(command.as_str()))
+            .collect();
+        let defaults_for: Vec<&Value> = compiled_defaults
+            .iter()
+            .filter(|b| b.get("command").and_then(Value::as_str) == Some(command.as_str()))
+            .collect();
+        if defaults_for.is_empty() || current != defaults_for {
+            overridden.insert(command.clone());
+        }
+    }
+    if overridden.is_empty() && resolved.len() == compiled_defaults.len() && resolved == compiled_defaults.as_slice() {
+        return Vec::new();
+    }
+    let overrides: Vec<Value> = resolved
+        .iter()
+        .filter(|b| {
+            b.get("command")
+                .and_then(Value::as_str)
+                .map(|c| overridden.contains(c))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if overrides.len() >= resolved.len() {
+        return resolved.to_vec();
+    }
+    let merged = merge_resolved_values(defaults, &overrides);
+    if merged == resolved {
+        overrides
+    } else {
+        resolved.to_vec()
+    }
+}
+
+fn merge_resolved_values(defaults: &[Value], custom_resolved: &[Value]) -> Vec<Value> {
+    if custom_resolved.is_empty() {
+        return defaults.iter().filter_map(compile_rule).collect();
+    }
+    let overridden: Vec<String> = custom_resolved
+        .iter()
+        .filter_map(|b| b.get("command").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let mut merged: Vec<Value> = defaults
+        .iter()
+        .filter_map(compile_rule)
+        .filter(|b| {
+            b.get("command")
+                .and_then(Value::as_str)
+                .map(|c| !overridden.iter().any(|o| o == c))
+                .unwrap_or(true)
+        })
+        .collect();
+    merged.extend(custom_resolved.iter().cloned());
+    if merged.len() > MAX_KEYBINDINGS_COUNT {
+        merged.split_off(merged.len() - MAX_KEYBINDINGS_COUNT)
+    } else {
+        merged
+    }
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(v) => v.to_string(),
+        Value::Number(v) => v.to_string(),
+        Value::String(v) => serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into()),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical_json).collect::<Vec<_>>().join(",")
+        ),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let body = keys
+                .into_iter()
+                .filter_map(|key| map.get(key).map(|item| {
+                    format!("{}:{}", serde_json::to_string(key).unwrap_or_default(), canonical_json(item))
+                }))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+    }
+}
+
+fn canonical_json_digest(value: &Value) -> String {
+    let canonical = canonical_json(value);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for unit in canonical.encode_utf16() {
+        hash ^= u64::from(unit & 0xff);
+        hash = hash.wrapping_mul(0x100000001b3);
+        hash ^= u64::from((unit >> 8) & 0xff);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn parse_when(expression: &str) -> Option<Value> {
     let tokens = tokenize_when(expression)?;
     if tokens.is_empty() {
@@ -462,6 +608,31 @@ mod tests {
         assert!(restored.as_array().unwrap().iter().any(|b| {
             b["command"] == "sidebar.toggle" && b["shortcut"]["key"] == "b"
         }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_overrides_only_when_digest_matches() {
+        let dir = std::env::temp_dir().join(format!("rs3-kb-digest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("userdata")).unwrap();
+        let store = KeybindingStore::load(&dir).unwrap();
+        store
+            .upsert(&json!({
+                "key": "mod+shift+y",
+                "command": "sidebar.toggle",
+                "replace": { "key": "mod+b", "command": "sidebar.toggle" }
+            }))
+            .unwrap();
+        let snap = store.snapshot();
+        let digest = store.defaults_digest();
+        let compact = store.compact(
+            snap.clone(),
+            &json!({ "overridesOnly": true, "keybindingsDefaultsDigest": digest }),
+        );
+        assert_eq!(compact["overridesOnly"], true);
+        assert!(compact["keybindings"].as_array().unwrap().len() < snap["keybindings"].as_array().unwrap().len());
+        let full = store.compact(snap, &json!({ "overridesOnly": true, "keybindingsDefaultsDigest": "deadbeef" }));
+        assert!(full.get("overridesOnly").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

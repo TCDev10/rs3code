@@ -860,6 +860,59 @@ impl Database {
             .map_err(|e| e.to_string())
     }
 
+    pub fn session_has_scope(&self, session_id: &str, scope: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT scopes FROM auth_sessions WHERE session_id = ?1 AND revoked_at IS NULL",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.map(|s| parse_scopes(&s).iter().any(|item| item == scope)).unwrap_or(false)
+    }
+
+    pub fn deleted_checkpoint_targets(&self) -> Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>)> {
+        let conn = self.conn.lock().unwrap();
+        let sql = r#"
+            WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
+              SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+              UNION
+              SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
+              FROM orchestration_v2_projection_threads t
+              JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
+              WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+            )
+            SELECT t.thread_id,
+              json_extract(t.payload_json, '$.worktreePath'),
+              p.workspace_root,
+              s.scope_id,
+              json_extract(s.payload_json, '$.cwd')
+            FROM orchestration_v2_projection_threads t
+            LEFT JOIN projection_projects p ON p.project_id = t.project_id
+            LEFT JOIN orchestration_v2_projection_checkpoint_scopes s ON s.thread_id = t.thread_id
+            WHERE t.deleted_at IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM retained_checkpoint_threads WHERE thread_id = t.thread_id)
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox e
+                WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')
+              )
+        "#;
+        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        });
+        rows.map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     pub fn list_pairing_links(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
         let sql = "SELECT id, scopes, subject, label, created_at, expires_at FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL ORDER BY created_at DESC";

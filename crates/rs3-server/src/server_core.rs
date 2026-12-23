@@ -90,17 +90,41 @@ impl ServerCore {
     }
 
     pub fn report_activity(&self, session_id: &str, rpc_client_id: &str, input: &Value) {
-        let ttl = input.get("ttlMs").and_then(Value::as_u64).unwrap_or(30_000).clamp(1_000, 120_000);
-        let key = format!("{session_id}:{rpc_client_id}:{}", input.get("clientId").and_then(Value::as_str).unwrap_or(""));
+        let ttl = input.get("ttlMs").and_then(Value::as_u64).unwrap_or(45_000).clamp(1_000, 120_000);
+        let client_id = input.get("clientId").and_then(Value::as_str).unwrap_or("").to_string();
+        let key = format!("{session_id}\0{rpc_client_id}\0{client_id}");
         let mut lease = input.clone();
+        let now = now_ms();
         if let Some(obj) = lease.as_object_mut() {
             obj.insert("sessionId".into(), json!(session_id));
             obj.insert("rpcClientId".into(), json!(rpc_client_id));
-            obj.insert("expiresAtMs".into(), json!(now_ms() + ttl as i64));
+            obj.insert("updatedAtMs".into(), json!(now));
+            obj.insert("expiresAtMs".into(), json!(now + ttl as i64));
         }
-        self.leases.lock().unwrap().insert(key, lease);
-        let now = now_ms();
-        self.leases.lock().unwrap().retain(|_, v| v.get("expiresAtMs").and_then(Value::as_i64).unwrap_or(0) > now);
+        let mut leases = self.leases.lock().unwrap();
+        leases.retain(|_, v| v.get("expiresAtMs").and_then(Value::as_i64).unwrap_or(0) > now);
+        if !leases.contains_key(&key) {
+            let mut oldest: Option<(String, i64)> = None;
+            let mut count = 0usize;
+            for (current_key, current) in leases.iter() {
+                if current.get("sessionId").and_then(Value::as_str) != Some(session_id)
+                    || current.get("rpcClientId").and_then(Value::as_str) != Some(rpc_client_id)
+                {
+                    continue;
+                }
+                count += 1;
+                let updated = current.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
+                if oldest.as_ref().map(|(_, at)| updated < *at).unwrap_or(true) {
+                    oldest = Some((current_key.clone(), updated));
+                }
+            }
+            if count >= 16 {
+                if let Some((old_key, _)) = oldest {
+                    leases.remove(&old_key);
+                }
+            }
+        }
+        leases.insert(key, lease);
     }
 
     pub fn notify_auth(&self) {
@@ -157,17 +181,35 @@ pub fn handle(
     rpc_client_id: &str,
 ) {
     match method {
-        "server.upsertKeybinding" => reply(tx, &id, state.core.keybindings.upsert(&payload).map_err(kb_error)),
-        "server.removeKeybinding" => reply(tx, &id, state.core.keybindings.remove(&payload).map_err(kb_error)),
+        "server.upsertKeybinding" => reply(
+            tx,
+            &id,
+            state
+                .core
+                .keybindings
+                .upsert(&payload)
+                .map(|snap| state.core.keybindings.compact(snap, &payload))
+                .map_err(|message| kb_error(&state.core.keybindings, message)),
+        ),
+        "server.removeKeybinding" => reply(
+            tx,
+            &id,
+            state
+                .core
+                .keybindings
+                .remove(&payload)
+                .map(|snap| state.core.keybindings.compact(snap, &payload))
+                .map_err(|message| kb_error(&state.core.keybindings, message)),
+        ),
         "server.reportClientActivity" => {
             state.core.report_activity(session_id, rpc_client_id, &payload);
             let _ = tx.send(rpc::success(&id, Value::Null));
         }
         "subscribeServerLifecycle" => {
+            let mut live = state.core.lifecycle_changes.subscribe();
             let snapshot = state.core.lifecycle_snapshot();
             let snap_seq = state.core.lifecycle_sequence();
             let _ = tx.send(rpc::chunk(&id, snapshot));
-            let mut live = state.core.lifecycle_changes.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
             streams.insert(
@@ -190,16 +232,17 @@ pub fn handle(
             );
         }
         "subscribeAuthAccess" => {
+            let mut live = state.core.auth_changes.subscribe();
             let snapshot = auth_snapshot(state, session_id);
             let _ = tx.send(rpc::chunk(
                 &id,
                 vec![json!({ "version": 1, "revision": 1, "type": "snapshot", "payload": snapshot })],
             ));
-            let mut live = state.core.auth_changes.subscribe();
             let state2 = state.clone();
             let tx2 = tx.clone();
             let id2 = id.clone();
             let session = session_id.to_string();
+            let mut previous = snapshot;
             streams.insert(
                 id,
                 tokio::spawn(async move {
@@ -207,17 +250,13 @@ pub fn handle(
                     loop {
                         match live.recv().await {
                             Ok(()) => {
-                                revision += 1;
-                                let payload = auth_snapshot(&state2, &session);
-                                let event = json!({
-                                    "version": 1,
-                                    "revision": revision,
-                                    "type": "snapshot",
-                                    "payload": payload,
-                                });
-                                if tx2.send(rpc::chunk(&id2, vec![event])).is_err() {
-                                    break;
+                                let next = auth_snapshot(&state2, &session);
+                                for event in auth_diff_events(&previous, &next, &session, &mut revision) {
+                                    if tx2.send(rpc::chunk(&id2, vec![event])).is_err() {
+                                        return;
+                                    }
                                 }
+                                previous = next;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(_) => break,
@@ -300,8 +339,12 @@ pub fn handle(
             );
         }
         "server.getDatabaseStorage" => {
-            let status = state.core.maintenance.database_status(&state.db, &state.bootstrap.mode);
-            let _ = tx.send(rpc::chunk(&id, vec![status]));
+            let current = state.core.maintenance.latest_db();
+            let _ = tx.send(rpc::chunk(&id, vec![current]));
+            if state.core.maintenance.latest_db().is_null() {
+                let status = state.core.maintenance.database_status(&state.db, &state.bootstrap.mode);
+                let _ = tx.send(rpc::chunk(&id, vec![status]));
+            }
             let mut live = state.core.maintenance.db_status.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
@@ -371,12 +414,16 @@ pub fn handle(
                 }
             }
         }
-        "server.getUsageSummary" => match state.core.usage.summary(&payload) {
+        "server.getUsageSummary" => match state.core.usage.summary(&payload, &state.settings.current()) {
             Ok(value) => {
                 let _ = tx.send(rpc::success(&id, value));
             }
             Err(reason) => {
-                let _ = tx.send(rpc::fail(&id, json!({ "_tag": "UsageSummaryError", "reason": reason })));
+                let _ = tx.send(rpc::fail(&id, json!({
+                    "_tag": "UsageReadError",
+                    "reason": reason,
+                    "detail": if reason == "invalidWindow" { "The usage window is invalid." } else { "Usage scan failed." },
+                })));
             }
         },
         "server.refreshUsageRates" => {
@@ -465,8 +512,88 @@ fn reply(tx: &mpsc::UnboundedSender<Out>, id: &rpc::ReqId, result: Result<Value,
     }
 }
 
-fn kb_error(message: String) -> Value {
-    json!({ "_tag": "KeybindingsConfigError", "message": message })
+fn kb_error(store: &crate::keybindings::KeybindingStore, message: String) -> Value {
+    json!({
+        "_tag": "KeybindingsConfigParseError",
+        "configPath": store.config_path(),
+        "detail": message,
+    })
+}
+
+fn auth_diff_events(previous: &Value, next: &Value, current_session_id: &str, revision: &mut u64) -> Vec<Value> {
+    if previous.get("connectDevices") != next.get("connectDevices") {
+        *revision += 1;
+        return vec![json!({
+            "version": 1,
+            "revision": *revision,
+            "type": "snapshot",
+            "payload": next,
+        })];
+    }
+    let mut events = Vec::new();
+    let prev_links = index_by(previous.get("pairingLinks"), "id");
+    let next_links = index_by(next.get("pairingLinks"), "id");
+    for (id, link) in &next_links {
+        if prev_links.get(id) != Some(link) {
+            *revision += 1;
+            events.push(json!({
+                "version": 1,
+                "revision": *revision,
+                "type": "pairingLinkUpserted",
+                "payload": link,
+            }));
+        }
+    }
+    for id in prev_links.keys() {
+        if !next_links.contains_key(id) {
+            *revision += 1;
+            events.push(json!({
+                "version": 1,
+                "revision": *revision,
+                "type": "pairingLinkRemoved",
+                "payload": { "id": id },
+            }));
+        }
+    }
+    let prev_clients = index_by(previous.get("clientSessions"), "sessionId");
+    let next_clients = index_by(next.get("clientSessions"), "sessionId");
+    for (id, client) in &next_clients {
+        if prev_clients.get(id) != Some(client) {
+            *revision += 1;
+            let mut payload = client.clone();
+            payload["current"] = json!(id == current_session_id);
+            events.push(json!({
+                "version": 1,
+                "revision": *revision,
+                "type": "clientUpserted",
+                "payload": payload,
+            }));
+        }
+    }
+    for id in prev_clients.keys() {
+        if !next_clients.contains_key(id) {
+            *revision += 1;
+            events.push(json!({
+                "version": 1,
+                "revision": *revision,
+                "type": "clientRemoved",
+                "payload": { "sessionId": id },
+            }));
+        }
+    }
+    events
+}
+
+fn index_by(value: Option<&Value>, key: &str) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    if let Some(items) = value.and_then(Value::as_array) {
+        for item in items {
+            if let Some(id) = item.get(key).and_then(Value::as_str) {
+                out.insert(id.to_string(), item.clone());
+            }
+        }
+    }
+    out
 }
 
 pub fn auth_snapshot(state: &AppState, current_session_id: &str) -> Value {
@@ -516,7 +643,7 @@ pub fn publish_startup_lifecycle(state: &AppState) {
         json!({
             "environment": state.environment(),
             "cwd": cwd,
-            "projectName": "rs3code",
+            "projectName": project_name(&cwd),
         }),
     );
     state.core.publish_lifecycle(
@@ -526,6 +653,14 @@ pub fn publish_startup_lifecycle(state: &AppState) {
             "environment": state.environment(),
         }),
     );
+}
+
+fn project_name(cwd: &str) -> String {
+    cwd.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .last()
+        .unwrap_or("project")
+        .to_string()
 }
 
 pub fn legacy_scopes(scopes: &[String]) -> Vec<String> {
@@ -564,5 +699,24 @@ mod tests {
         let mut missing = boot.clone();
         missing.desktop_readiness_secret = None;
         assert!(desktop_readiness_response(&missing, Some("ok")).is_none());
+    }
+
+    #[test]
+    fn activity_lease_defaults_and_caps() {
+        let dir = std::env::temp_dir().join(format!("rs3-lease-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = ServerCore::new(&dir).unwrap();
+        core.report_activity("s1", "rpc1", &json!({ "clientId": "c0", "visible": true }));
+        {
+            let leases = core.leases.lock().unwrap();
+            let lease = leases.values().next().unwrap();
+            let ttl = lease["expiresAtMs"].as_i64().unwrap() - lease["updatedAtMs"].as_i64().unwrap();
+            assert_eq!(ttl, 45_000);
+        }
+        for i in 0..20 {
+            core.report_activity("s1", "rpc1", &json!({ "clientId": format!("c{i}"), "ttlMs": 500 }));
+        }
+        assert!(core.leases.lock().unwrap().len() <= 16);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

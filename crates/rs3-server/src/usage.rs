@@ -69,7 +69,7 @@ impl UsageState {
         }
     }
 
-    pub fn summary(&self, input: &Value) -> Result<Value, String> {
+    pub fn summary(&self, input: &Value, settings: &Value) -> Result<Value, String> {
         let since = input.get("sinceDay").and_then(Value::as_str).unwrap_or("");
         let until = input.get("untilDay").and_then(Value::as_str).unwrap_or("");
         let tz = input.get("timeZone").and_then(Value::as_str).unwrap_or("");
@@ -83,7 +83,8 @@ impl UsageState {
         let rates = self.rates.lock().unwrap();
         let mut buckets = Vec::new();
         let mut sources = Vec::new();
-        for source in usage_sources() {
+        let (allowed, access_requests) = usage_instances(settings);
+        for source in allowed {
             let scan = scan_source(&source, since, until, &rates.models);
             sources.push(scan.source);
             buckets.extend(scan.buckets);
@@ -108,6 +109,7 @@ impl UsageState {
                 "sources": sources,
                 "pricing": pricing,
                 "scanDurationMs": (now_ms() - started).max(0) as u64,
+                "accessRequests": access_requests,
                 "revision": revision,
                 "notModified": true,
             }));
@@ -122,6 +124,7 @@ impl UsageState {
             "sources": sources,
             "pricing": pricing,
             "scanDurationMs": (now_ms() - started).max(0) as u64,
+            "accessRequests": access_requests,
             "revision": revision,
         }))
     }
@@ -149,40 +152,99 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn usage_sources() -> Vec<UsageSource> {
+const USAGE_DRIVERS: [&str; 8] = [
+    "claude", "codex", "pi", "opencode", "muse", "antigravity", "cursor", "grok",
+];
+
+fn usage_instances(settings: &Value) -> (Vec<UsageSource>, Vec<Value>) {
     let home = home_dir();
-    let claude = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"));
-    let codex = std::env::var("CODEX_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    vec![
-        UsageSource {
-            provider: "claude",
-            home: claude.clone(),
-            dir: claude.join("projects"),
-        },
-        UsageSource {
-            provider: "codex",
-            home: codex.clone(),
-            dir: codex.join("sessions"),
-        },
-        UsageSource {
+    let instances = settings.get("providerInstances").and_then(Value::as_object);
+    let mut allowed = Vec::new();
+    let mut requests = Vec::new();
+    for driver in USAGE_DRIVERS {
+        let mut seen_default = false;
+        if let Some(map) = instances {
+            for (id, instance) in map {
+                if instance.get("driver").and_then(Value::as_str) != Some(driver) {
+                    continue;
+                }
+                if id == driver {
+                    seen_default = true;
+                }
+                if instance.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let source = source_for_driver(driver, &home);
+                match instance.get("usageAccess").and_then(Value::as_str) {
+                    Some("allowed") => allowed.push(source),
+                    Some(_) => {}
+                    None => requests.push(access_request(id, driver, &source)),
+                }
+            }
+        }
+        if !seen_default && driver != "grok" {
+            let source = source_for_driver(driver, &home);
+            requests.push(access_request(driver, driver, &source));
+        }
+    }
+    (allowed, requests)
+}
+
+fn access_request(instance_id: &str, driver: &str, source: &UsageSource) -> Value {
+    let paths = if source.dir.exists() {
+        json!([source.dir.to_string_lossy()])
+    } else {
+        json!([])
+    };
+    json!({
+        "instanceId": instance_id,
+        "driver": driver,
+        "provider": source.provider,
+        "paths": paths,
+    })
+}
+
+fn source_for_driver(driver: &str, home: &Path) -> UsageSource {
+    match driver {
+        "claude" => {
+            let claude = std::env::var("CLAUDE_CONFIG_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"));
+            UsageSource { provider: "claude", home: claude.clone(), dir: claude.join("projects") }
+        }
+        "codex" => {
+            let codex = std::env::var("CODEX_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"));
+            UsageSource { provider: "codex", home: codex.clone(), dir: codex.join("sessions") }
+        }
+        "grok" => UsageSource {
             provider: "grok",
             home: home.join(".grok"),
             dir: home.join(".grok").join("sessions"),
         },
-        UsageSource {
+        "cursor" => UsageSource {
             provider: "cursor",
             home: home.join(".cursor"),
             dir: home.join(".cursor"),
         },
-    ]
+        "pi" => UsageSource { provider: "pi", home: home.join(".pi"), dir: home.join(".pi") },
+        "opencode" => UsageSource {
+            provider: "opencode",
+            home: home.join(".opencode"),
+            dir: home.join(".opencode"),
+        },
+        "muse" => UsageSource { provider: "muse", home: home.join(".muse"), dir: home.join(".muse") },
+        _ => UsageSource {
+            provider: "antigravity",
+            home: home.join(".antigravity"),
+            dir: home.join(".antigravity"),
+        },
+    }
 }
 
 fn scan_source(source: &UsageSource, since: &str, until: &str, rates: &HashMap<String, ModelRate>) -> SourceScan {
@@ -481,16 +543,38 @@ mod tests {
     #[test]
     fn rejects_invalid_window() {
         let usage = UsageState::new();
-        assert!(usage.summary(&json!({ "sinceDay": "nope", "untilDay": "2026-01-01", "timeZone": "UTC" })).is_err());
+        assert!(usage
+            .summary(
+                &json!({ "sinceDay": "nope", "untilDay": "2026-01-01", "timeZone": "UTC" }),
+                &json!({ "providerInstances": {} }),
+            )
+            .is_err());
     }
 
     #[test]
     fn summary_has_contract_fields() {
         let usage = UsageState::new();
         let summary = usage
-            .summary(&json!({ "sinceDay": "2026-01-01", "untilDay": "2026-01-02", "timeZone": "UTC" }))
+            .summary(
+                &json!({ "sinceDay": "2026-01-01", "untilDay": "2026-01-02", "timeZone": "UTC" }),
+                &json!({ "providerInstances": {} }),
+            )
             .unwrap();
         assert_eq!(summary["contractVersion"], 6);
-        assert!(summary["sources"].as_array().unwrap().len() >= 2);
+        assert!(summary["accessRequests"].as_array().unwrap().iter().any(|r| r["driver"] == "claude"));
+        assert!(summary["sources"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn allowed_instances_are_scanned() {
+        let usage = UsageState::new();
+        let summary = usage
+            .summary(
+                &json!({ "sinceDay": "2026-01-01", "untilDay": "2026-01-02", "timeZone": "UTC" }),
+                &json!({ "providerInstances": { "claude": { "driver": "claude", "usageAccess": "allowed" } } }),
+            )
+            .unwrap();
+        assert!(summary["sources"].as_array().unwrap().iter().any(|s| s["fingerprint"]["provider"] == "claude"));
+        assert!(!summary["accessRequests"].as_array().unwrap().iter().any(|r| r["instanceId"] == "claude"));
     }
 }

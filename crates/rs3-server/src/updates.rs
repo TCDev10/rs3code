@@ -10,10 +10,45 @@ pub fn get_npm_release(input: &Value) -> Result<Value, String> {
     if spec.len() > 64 || !spec_ok(spec) {
         return Err("Invalid release version or track.".into());
     }
-    if let Some(json) = npm_view(spec) {
-        return parse_release(spec, &json);
+    if npm_installed() {
+        return match npm_view(spec) {
+            NpmLookup::Release(json) => parse_release(spec, &json),
+            NpmLookup::NotFound => Ok(Value::Null),
+            NpmLookup::Incomplete => Err("npm returned an incomplete response.".into()),
+            NpmLookup::Failed => Err("npm could not read release metadata.".into()),
+            NpmLookup::Unavailable => Err("npm could not complete the lookup.".into()),
+        };
     }
     public_registry(spec)
+}
+
+fn npm_installed() -> bool {
+    command_on_path("npm")
+}
+
+fn command_on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    let names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.cmd"), format!("{name}.exe"), format!("{name}.bat"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
+    for dir in std::env::split_paths(&path) {
+        for candidate in &names {
+            if dir.join(candidate).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+enum NpmLookup {
+    Release(String),
+    NotFound,
+    Incomplete,
+    Failed,
+    Unavailable,
 }
 
 fn spec_ok(spec: &str) -> bool {
@@ -26,23 +61,29 @@ fn spec_ok(spec: &str) -> bool {
     nums.len() == 3 && nums.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn npm_view(spec: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new("npm");
+fn npm_view(spec: &str) -> NpmLookup {
+    let mut cmd = std::process::Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
     cmd.args(["view", "--global", "--json", &format!("t3@{spec}"), "version", "t3code"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().ok()?;
+    let Ok(out) = cmd.output() else { return NpmLookup::Unavailable };
+    if out.stdout.len() > 256 * 1024 {
+        return NpmLookup::Incomplete;
+    }
     if !out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if stdout.contains("E404") {
-            return Some("null".into());
+            return NpmLookup::NotFound;
         }
-        return None;
+        return NpmLookup::Failed;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    match String::from_utf8(out.stdout) {
+        Ok(text) => NpmLookup::Release(text),
+        Err(_) => NpmLookup::Incomplete,
+    }
 }
 
 fn public_registry(spec: &str) -> Result<Value, String> {
@@ -105,7 +146,7 @@ pub fn update_server(mode: &str, input: &Value) -> Result<Value, String> {
 }
 
 pub fn commit_desktop_update(_request_id: &str) -> Result<Value, String> {
-    Err("No desktop update is waiting to be committed.".into())
+    Err("This server cannot commit a desktop app update.".into())
 }
 
 #[allow(dead_code)]

@@ -53,22 +53,53 @@ async fn desktop_readiness(
     }
 }
 
+const OTLP_MAX_BODY_BYTES: usize = 1024 * 1024;
+
 async fn otlp_traces(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    if authenticate(&state, &headers).is_none() {
-        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    let Some(session) = authenticate(&state, &headers) else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "_tag": "EnvironmentAuthInvalidError",
+                "code": "auth_invalid",
+                "reason": "missing_credential",
+                "traceId": "rs3-otlp",
+            }),
+        );
+    };
+    if !state.db.session_has_scope(&session.session_id, "orchestration:operate") {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "_tag": "EnvironmentScopeRequiredError",
+                "code": "insufficient_scope",
+                "requiredScope": "orchestration:operate",
+                "traceId": "rs3-otlp",
+            }),
+        );
     }
-    let decoded = decode_otlp_body(&headers, &body);
-    if let Ok(json) = serde_json::from_slice::<Value>(&decoded) {
-        let state2 = state.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::server_core::record_and_forward_traces(&state2, &json);
-        })
-        .await;
-    }
+    let decoded = match decode_otlp_body(&headers, &body) {
+        Ok(bytes) => bytes,
+        Err(OtlpBodyError::TooLarge) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(OtlpBodyError::Invalid) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Ok(json) = serde_json::from_slice::<Value>(&decoded) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let state2 = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::server_core::record_and_forward_traces(&state2, &json);
+    })
+    .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn decode_otlp_body(headers: &HeaderMap, body: &[u8]) -> Vec<u8> {
+enum OtlpBodyError {
+    TooLarge,
+    Invalid,
+}
+
+fn decode_otlp_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, OtlpBodyError> {
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -77,11 +108,25 @@ fn decode_otlp_body(headers: &HeaderMap, body: &[u8]) -> Vec<u8> {
         use std::io::Read;
         let mut decoder = flate2::read::GzDecoder::new(body);
         let mut out = Vec::new();
-        if decoder.read_to_end(&mut out).is_ok() {
-            return out;
+        let mut buf = [0u8; 8192];
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > OTLP_MAX_BODY_BYTES {
+                        return Err(OtlpBodyError::TooLarge);
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(_) => return Err(OtlpBodyError::Invalid),
+            }
         }
+        return Ok(out);
     }
-    body.to_vec()
+    if body.len() > OTLP_MAX_BODY_BYTES {
+        return Err(OtlpBodyError::TooLarge);
+    }
+    Ok(body.to_vec())
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {

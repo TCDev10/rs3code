@@ -197,13 +197,25 @@ fn handle_request(
                 vec![json!({ "version": 1, "type": "snapshot", "config": state.server_config() })],
             ));
             let mut changes = state.settings.changes.subscribe();
+            let mut keybindings = state.core.keybindings.changes.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
             let handle = tokio::spawn(async move {
-                while let Ok(settings) = changes.recv().await {
-                    let event = json!({ "version": 1, "type": "settingsUpdated", "payload": { "settings": settings } });
-                    if tx2.send(chunk(&id2, vec![event])).is_err() {
-                        break;
+                loop {
+                    tokio::select! {
+                        Ok(settings) = changes.recv() => {
+                            let event = json!({ "version": 1, "type": "settingsUpdated", "payload": { "settings": settings } });
+                            if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(payload) = keybindings.recv() => {
+                            let event = json!({ "version": 1, "type": "keybindingsUpdated", "payload": payload });
+                            if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                break;
+                            }
+                        }
+                        else => break,
                     }
                 }
             });
