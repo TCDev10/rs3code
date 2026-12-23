@@ -10,7 +10,9 @@ mod bootstrap;
 mod db;
 mod discovered;
 mod http;
+mod prompt_suggestions;
 mod rpc;
+mod scheduled_tasks;
 mod settings;
 mod state;
 mod terminal;
@@ -85,6 +87,8 @@ async fn run(bootstrap: bootstrap::Bootstrap) -> Result<(), String> {
         settings,
         static_dir,
     ));
+    crate::scheduled_tasks::start_scheduler(app_state.clone());
+    crate::scheduled_tasks::recover_running(app_state.clone());
 
     let addr = format!("{}:{}", bootstrap.host, bootstrap.port);
     let listener = tokio::net::TcpListener::bind(&addr)

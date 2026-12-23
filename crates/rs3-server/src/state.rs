@@ -24,6 +24,10 @@ pub struct AppState {
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub terminals: Arc<crate::terminal::Terminals>,
+    /// Scheduled-task list snapshots, broadcast after every mutation or run.
+    pub scheduled_changes: tokio::sync::broadcast::Sender<Value>,
+    pub prompt_suggestions: Arc<crate::prompt_suggestions::PromptSuggestions>,
+    pub webhook_runtime: Arc<crate::scheduled_tasks::WebhookRuntime>,
     config_template: Value,
     environment_template: Value,
 }
@@ -78,6 +82,9 @@ impl AppState {
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             terminals: Arc::new(crate::terminal::Terminals::new()),
+            scheduled_changes: tokio::sync::broadcast::channel(64).0,
+            prompt_suggestions: Arc::new(crate::prompt_suggestions::PromptSuggestions::new()),
+            webhook_runtime: Arc::new(crate::scheduled_tasks::WebhookRuntime::new()),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }

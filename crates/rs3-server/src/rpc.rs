@@ -310,17 +310,98 @@ fn handle_request(
             let _ = tx.send(success(&id, json!({ "limits": [] })));
         }
         "scheduledTasks.subscribe" => {
-            let tz = std::env::var("TZ").unwrap_or_default();
-            let mut v = json!({ "tasks": [] });
-            if !tz.is_empty() {
-                v["timeZone"] = json!(tz);
-            }
-            let _ = tx.send(chunk(&id, vec![v]));
-            streams.insert(id, tokio::spawn(async {}));
+            let _ = tx.send(chunk(&id, vec![crate::scheduled_tasks::list_snapshot(state)]));
+            let mut changes = state.scheduled_changes.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match changes.recv().await {
+                        Ok(item) => {
+                            if tx2.send(chunk(&id2, vec![item])).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+            streams.insert(id, handle);
         }
         "orchestration.subscribePromptSuggestion" => {
-            let _ = tx.send(chunk(&id, vec![Value::Null]));
-            streams.insert(id, tokio::spawn(async {}));
+            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let _ = tx.send(chunk(&id, vec![state.prompt_suggestions.payload(state, &thread_id)]));
+            let mut changes = state.prompt_suggestions.changes.subscribe();
+            let state2 = state.clone();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match changes.recv().await {
+                        Ok((changed, _)) if changed == thread_id => {
+                            let value = state2.prompt_suggestions.payload(&state2, &thread_id);
+                            if tx2.send(chunk(&id2, vec![value])).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+            streams.insert(id, handle);
+        }
+        "scheduledTasks.runNow" => {
+            let state2 = state.clone();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            tokio::spawn(async move {
+                match crate::scheduled_tasks::run_now(state2, &payload).await {
+                    Ok(v) => {
+                        let _ = tx2.send(success(&id2, v));
+                    }
+                    Err(message) => {
+                        let _ = tx2.send(defect(&id2, message));
+                    }
+                }
+            });
+        }
+        "scheduledTasks.upsert"
+        | "scheduledTasks.setEnabled"
+        | "scheduledTasks.delete"
+        | "scheduledTasks.rotateWebhookToken"
+        | "scheduledTasks.listWebhookDeliveries"
+        | "scheduledTasks.getWebhookDelivery" => {
+            match crate::scheduled_tasks::rpc_request(state, method, &payload) {
+                Some(Ok(v)) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Some(Err(message)) => {
+                    let _ = tx.send(defect(&id, message));
+                }
+                None => {
+                    let _ = tx.send(defect(&id, format!("{method} is not implemented by the Rust server yet")));
+                }
+            }
+        }
+        "preview.stopLocalServer" => {
+            let pid = payload.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let port = payload.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let state2 = state.clone();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            tokio::spawn(async move {
+                match crate::discovered::stop_server(&state2.terminals, pid, port).await {
+                    Ok(()) => {
+                        let _ = tx2.send(success(&id2, Value::Null));
+                    }
+                    Err(reason) => {
+                        let _ = tx2.send(defect(&id2, reason));
+                    }
+                }
+            });
         }
         "subscribeWorktreeSetup" => {
             let _ = tx.send(chunk(&id, vec![Value::Null]));

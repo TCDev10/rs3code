@@ -373,6 +373,69 @@ fn parse_configured(raw: &str) -> Option<ConfiguredUrl> {
     Some(ConfiguredUrl { scheme, host, port, raw: raw.to_string() })
 }
 
+const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+
+fn parse_proc_environ_thread(raw: &[u8]) -> Option<String> {
+    let prefix = format!("{AGENT_THREAD_ENV}=");
+    for entry in raw.split(|b| *b == 0) {
+        let Ok(text) = std::str::from_utf8(entry) else { continue };
+        if let Some(value) = text.strip_prefix(&prefix) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn linux_cmdline(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+fn linux_stat(pid: u32) -> Option<(u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let parent = fields.next()?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    Some((parent, group))
+}
+
+/// Thread id of a listener started by an agent, excluding the agent CLI itself.
+fn agent_owner_of(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let thread_id = parse_proc_environ_thread(&raw)?;
+        if linux_cmdline(pid).contains("--remote-debugging-port=") {
+            return None;
+        }
+        let server_pid = std::process::id();
+        let (parent, group) = linux_stat(pid)?;
+        if parent == server_pid {
+            return None;
+        }
+        if group != pid {
+            if let Some((leader_parent, _)) = linux_stat(group) {
+                if leader_parent == server_pid {
+                    return None;
+                }
+            }
+        }
+        Some(thread_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// One discovery scan. Returns the `DiscoveredLocalServerList` payload.
 pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
     let owners = terminal_owners(terminals);
@@ -380,22 +443,24 @@ pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
     let enabled = std::env::var("T3CODE_PORT_DISCOVERY").map(|v| v != "0").unwrap_or(true);
     let mut servers: Vec<Value> = Vec::new();
     let mut seen: HashSet<u16> = HashSet::new();
-    if enabled && !owners.is_empty() {
+    if enabled {
         let listeners = listeners().await;
         let parents = process_parents().await;
-        let mut candidates: Vec<(Listener, &TerminalOwner)> = Vec::new();
+        let mut candidates: Vec<(Listener, Option<&TerminalOwner>, Option<String>)> = Vec::new();
         for l in listeners {
             if !(is_loopback(&l.host) || is_wildcard(&l.host)) {
                 continue;
             }
             let Some(pid) = l.pid else { continue };
             if let Some(owner) = owner_of(pid, &parents, &owners) {
-                candidates.push((l, owner));
+                candidates.push((l, Some(owner), None));
+            } else if let Some(thread_id) = agent_owner_of(pid) {
+                candidates.push((l, None, Some(thread_id)));
             }
         }
         let pids: HashSet<u32> = candidates.iter().filter_map(|c| c.0.pid).collect();
         let names = process_names(&pids).await;
-        for (l, owner) in candidates {
+        for (l, terminal, agent) in candidates {
             if seen.contains(&l.port) {
                 continue;
             }
@@ -410,8 +475,8 @@ pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
                 "url": format!("http://{}:{}", url_host(&host), l.port),
                 "processName": l.pid.and_then(|p| names.get(&p).cloned()),
                 "pid": l.pid,
-                "terminal": { "threadId": owner.thread_id, "terminalId": owner.terminal_id },
-                "agent": null,
+                "terminal": terminal.map(|owner| json!({ "threadId": owner.thread_id, "terminalId": owner.terminal_id })),
+                "agent": agent.map(|thread_id| json!({ "threadId": thread_id })),
             }));
         }
     }
@@ -438,6 +503,108 @@ pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
         out["configuredUrlProbing"] = json!(true);
     }
     out
+}
+
+fn process_group(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_stat(pid).map(|(_, group)| group)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn process_table() -> HashMap<u32, (u32, u32)> {
+    let mut table = HashMap::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(procs) = std::fs::read_dir("/proc") {
+            for p in procs.flatten() {
+                let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else { continue };
+                if let Some((parent, group)) = linux_stat(pid) {
+                    table.insert(pid, (parent, group));
+                }
+            }
+        }
+    }
+    table
+}
+
+/// Process group that can be signaled without hitting this server or an agent CLI.
+pub fn stoppable_process_group(pid: u32, server_pid: u32) -> Option<u32> {
+    let table = process_table();
+    let group = table.get(&pid).map(|r| r.1).or_else(|| process_group(pid))?;
+    if group <= 1 {
+        return None;
+    }
+    let mut guarded = HashSet::from([server_pid]);
+    let mut parent = table.get(&server_pid).map(|r| r.0);
+    while let Some(p) = parent {
+        if p <= 1 || !guarded.insert(p) {
+            break;
+        }
+        parent = table.get(&p).map(|r| r.0);
+    }
+    for (member, (ppid, pgid)) in &table {
+        if *pgid == group && (guarded.contains(member) || *ppid == server_pid) {
+            return None;
+        }
+    }
+    Some(group)
+}
+
+async fn signal_group(group: u32, signal: &str) -> Result<bool, String> {
+    let status = tokio::process::Command::new("kill")
+        .args([format!("-{signal}"), format!("-{group}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(status.success())
+}
+
+/// Stops a listed local server. Windows is unsupported, matching the TS scanner.
+pub async fn stop_server(terminals: &Terminals, pid: u32, port: u16) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err("unsupported".into());
+    }
+    let snapshot = scan(terminals, &[]).await;
+    let listed = snapshot
+        .get("servers")
+        .and_then(Value::as_array)
+        .map(|servers| {
+            servers.iter().any(|s| {
+                s.get("pid").and_then(Value::as_u64) == Some(pid as u64)
+                    && s.get("port").and_then(Value::as_u64) == Some(port as u64)
+                    && (s.get("terminal").map(|v| !v.is_null()).unwrap_or(false)
+                        || s.get("agent").map(|v| !v.is_null()).unwrap_or(false))
+            })
+        })
+        .unwrap_or(false);
+    if !listed {
+        return Err("not-found".into());
+    }
+    let Some(group) = stoppable_process_group(pid, std::process::id()) else {
+        return Err("shared-group".into());
+    };
+    if !signal_group(group, "TERM").await.unwrap_or(false) {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let table = process_table();
+        if !table.values().any(|(_, pgid)| *pgid == group) {
+            return Ok(());
+        }
+    }
+    let _ = signal_group(group, "KILL").await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -474,5 +641,19 @@ mod tests {
         assert_eq!((c.host.as_str(), c.port), ("localhost", 3000));
         assert!(parse_configured("http://example.com:3000").is_none());
         assert_eq!(parse_configured("https://127.0.0.1").unwrap().port, 443);
+    }
+
+    #[test]
+    fn parses_agent_thread_from_environ() {
+        let raw = b"PATH=/bin\0T3CODE_THREAD_ID=thread-9\0HOME=/tmp\0";
+        assert_eq!(parse_proc_environ_thread(raw).as_deref(), Some("thread-9"));
+        assert!(parse_proc_environ_thread(b"PATH=/bin\0").is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_server_rejects_unknown_pid() {
+        let terminals = Terminals::new();
+        let err = stop_server(&terminals, 1, 9).await.unwrap_err();
+        assert!(err == "not-found" || err == "unsupported" || err == "shared-group");
     }
 }
