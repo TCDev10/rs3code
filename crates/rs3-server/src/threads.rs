@@ -188,12 +188,17 @@ pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value
         if input["generateTitle"] == true && initial.is_some() {
             thread["titleRegeneration"] = json!({"requestId":command,"startedAt":now});
         }
-        state.db.create_launched_thread(
+        let sequence = state.db.create_launched_thread(
             &thread,
             command,
             &now,
             if codex { None } else { initial.as_ref() },
-        )?
+        )?;
+        if workspace_strategy.get("type").and_then(Value::as_str) == Some("worktree") {
+            let cwd = state.db.project_root(project).unwrap_or_else(|| ".".into());
+            crate::git_worktrees::begin_setup_for_launch(state, &thread_id, &cwd, workspace_strategy);
+        }
+        sequence
     };
     drop(_launch);
     if let Some(dispatch) = initial {

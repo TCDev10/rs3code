@@ -24,6 +24,7 @@ pub struct AppState {
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub turns: crate::orchestration_runs::Turns,
+    pub git: Arc<crate::git_runtime::GitRuntime>,
     pub terminals: Arc<crate::terminal::Terminals>,
     pub codex: crate::codex_app_server::Sessions,
     pub claude: crate::claude::Claude,
@@ -96,6 +97,7 @@ impl AppState {
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             turns: crate::orchestration_runs::Turns::default(),
+            git: Arc::new(crate::git_runtime::GitRuntime::new()),
             terminals: Arc::new(crate::terminal::Terminals::new()),
             codex: Default::default(),
             claude: crate::claude::Claude::new(),
