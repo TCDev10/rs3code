@@ -12,7 +12,7 @@ pub(crate) enum Out {
     Close,
 }
 
-pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
+pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, owner: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
 
@@ -68,7 +68,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    handle_request(&state, &tx, &mut streams, id, &method, payload);
+                    handle_request(&state, &tx, &mut streams, id, &owner, &method, payload);
                 }
                 _ => {}
             }
@@ -110,7 +110,12 @@ pub(crate) fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
     Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
 }
 
-fn defect(id: &ReqId, message: String) -> Out {
+pub(crate) fn failure(id: &ReqId, error: Value) -> Out {
+    Out::Text(json!({"_tag":"Exit","requestId":id.json(),
+        "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]}}).to_string())
+}
+
+pub(crate) fn defect(id: &ReqId, message: String) -> Out {
     Out::Text(
         json!({
             "_tag": "Exit",
@@ -121,18 +126,12 @@ fn defect(id: &ReqId, message: String) -> Out {
     )
 }
 
-pub(crate) fn failure(id: &ReqId, error: Value) -> Out {
-    Out::Text(json!({
-        "_tag":"Exit", "requestId":id.json(),
-        "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]},
-    }).to_string())
-}
-
 fn handle_request(
     state: &Arc<AppState>,
     tx: &mpsc::UnboundedSender<Out>,
     streams: &mut HashMap<ReqId, tokio::task::JoinHandle<()>>,
     id: ReqId,
+    owner: &str,
     method: &str,
     payload: Value,
 ) {
@@ -141,6 +140,7 @@ fn handle_request(
             let _ = tx.send(success(&id, json!({ "serverTime": iso(crate::auth::now_ms()) })));
         }
         "server.getConfig" => {
+            crate::claude::Claude::ensure_probed(state);
             let _ = tx.send(success(&id, state.server_config()));
         }
         "server.getSettings" => {
@@ -158,17 +158,35 @@ fn handle_request(
             crate::orchestration_shell::subscribe(state,tx,streams,id,payload);
         }
         "subscribeServerConfig" => {
+            crate::claude::Claude::ensure_probed(state);
             let _ = tx.send(chunk(
                 &id,
                 vec![json!({ "version": 1, "type": "snapshot", "config": state.server_config() })],
             ));
             let mut changes = state.settings.changes.subscribe();
             let mut catalog = state.codex.catalog.changes.subscribe();
+            let mut claude = state.claude.subscribe_providers();
             let (state, tx2, id2) = (state.clone(), tx.clone(), id.clone());
             let handle = tokio::spawn(async move {
-                while let Some(event) = crate::codex_catalog::config_change(&state, &mut changes, &mut catalog).await {
-                    if tx2.send(chunk(&id2, vec![event])).is_err() {
-                        break;
+                loop {
+                    tokio::select! {
+                        event = crate::codex_catalog::config_change(&state, &mut changes, &mut catalog) => {
+                            let Some(event) = event else { break };
+                            if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                break;
+                            }
+                        }
+                        change = claude.recv() => {
+                            match change {
+                                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    let event = json!({"version":1,"type":"providerStatuses","payload":{"providers":state.server_config()["providers"]}});
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
             });
@@ -177,9 +195,38 @@ fn handle_request(
         "server.refreshProviders" => {
             let (state, tx) = (state.clone(), tx.clone());
             tokio::spawn(async move {
-                let result = crate::codex_catalog::refresh(&state, &payload).await;
+                crate::claude::Claude::ensure_probed(&state);
+                let workspace = crate::claude::refresh_live(&state, &payload).await;
+                let mut result = crate::codex_catalog::refresh(&state, &payload).await;
+                if let Some((instance, fields)) = workspace {
+                    if let Some(providers) = result.get_mut("providers").and_then(Value::as_array_mut) {
+                        if let Some(provider) = providers.iter_mut().find(|p| p["instanceId"] == instance) {
+                            if let Some(obj) = provider.as_object_mut() {
+                                for (key, value) in fields.as_object().into_iter().flatten() {
+                                    obj.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = tx.send(success(&id, result));
             });
+        }
+        "attachments.createUploadUrl" | "attachments.delete" | "assets.persistChatAttachments" => {
+            crate::claude::attachment_rpc(state, tx, id, method, payload)
+        }
+        "provider.consumeResetCredit" => crate::claude::reset_credit_rpc(state, tx, id, payload),
+        method if method.starts_with("provider.auth.") => {
+            if let Some(handle) = crate::claude::auth_rpc(
+                state,
+                tx,
+                id.clone(),
+                owner,
+                &method["provider.auth.".len()..],
+                payload,
+            ) {
+                streams.insert(id, handle);
+            }
         }
         "preview.reportProfiles" => {
             let _ = tx.send(success(&id, Value::Null));
@@ -281,7 +328,7 @@ fn handle_request(
             let _ = tx.send(success(&id, json!({ "links": [] })));
         }
         "server.getProviderRuntimeModeLimits" => {
-            let _ = tx.send(success(&id, json!({ "limits": [] })));
+            let _ = tx.send(success(&id, crate::claude::runtime_mode_limits(state, &payload)));
         }
         "scheduledTasks.subscribe" => {
             let tz = std::env::var("TZ").unwrap_or_default();

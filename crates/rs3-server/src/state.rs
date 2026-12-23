@@ -26,6 +26,7 @@ pub struct AppState {
     pub turns: crate::orchestration_runs::Turns,
     pub terminals: Arc<crate::terminal::Terminals>,
     pub codex: crate::codex_app_server::Sessions,
+    pub claude: crate::claude::Claude,
     config_template: Value,
     environment_template: Value,
 }
@@ -73,6 +74,9 @@ impl AppState {
     ) -> Self {
         crate::codex_store::recover(&db);
         let environment_id = db.environment_id(&t3_home);
+        if db.claude_recover().is_err() {
+            eprintln!("[rs3-server] could not settle Claude runs from the previous process");
+        }
         Self {
             bootstrap,
             t3_home,
@@ -87,6 +91,7 @@ impl AppState {
             turns: crate::orchestration_runs::Turns::default(),
             terminals: Arc::new(crate::terminal::Terminals::new()),
             codex: Default::default(),
+            claude: crate::claude::Claude::new(),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
@@ -234,6 +239,7 @@ impl AppState {
                 .unwrap_or_else(|| self.t3_home.join("logs"));
             obs.insert("logsDirectoryPath".into(), json!(Self::path_string(&logs)));
         }
+        self.claude.merge_config(&mut cfg);
         cfg
     }
 }

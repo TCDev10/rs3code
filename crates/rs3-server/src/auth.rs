@@ -198,15 +198,16 @@ impl Auth {
 
     /// Accepts tickets issued by this process, and signed websocket tokens
     /// issued by a previous run with the same signing key.
-    pub fn check_ticket(&self, ticket: &str) -> bool {
+    pub fn ticket_session_id(&self, ticket: &str) -> Option<String> {
         if let Some(t) = self.tickets.lock().unwrap().get(ticket) {
-            return t.expires_at_ms > now_ms();
+            return (t.expires_at_ms > now_ms()).then(|| t.session_id.clone());
         }
-        if let Some(claims) = self.verify_token(ticket) {
-            let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
-            return claims.get("kind").and_then(Value::as_str) == Some("websocket") && exp > now_ms();
+        let claims = self.verify_token(ticket)?;
+        let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
+        if claims.get("kind").and_then(Value::as_str) != Some("websocket") || exp <= now_ms() {
+            return None;
         }
-        false
+        claims.get("sessionId").or_else(|| claims.get("sid")).and_then(Value::as_str).map(str::to_owned)
     }
 }
 
@@ -250,7 +251,7 @@ mod tests {
     fn tickets() {
         let a = auth();
         let (t, _) = a.issue_ticket("sid");
-        assert!(a.check_ticket(&t));
-        assert!(!a.check_ticket("nope"));
+        assert_eq!(a.ticket_session_id(&t).as_deref(), Some("sid"));
+        assert!(a.ticket_session_id("nope").is_none());
     }
 }

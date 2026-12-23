@@ -17,6 +17,8 @@ mod codex_catalog;
 mod codex_projection;
 #[path = "providers/codex_store.rs"]
 mod codex_store;
+#[path = "providers/claude.rs"]
+mod claude;
 mod db;
 mod discovered;
 mod http;
