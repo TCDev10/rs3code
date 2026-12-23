@@ -95,6 +95,10 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
             "deletedAt": null,
         });
         sequence = state.db.create_thread(&thread, &command_id, &now)?;
+        if strategy.get("type").and_then(Value::as_str) == Some("worktree") {
+            let cwd = state.db.project_root(project_id).unwrap_or_else(|| ".".into());
+            crate::git_worktrees::begin_setup_for_launch(state, &thread_id, &cwd, &strategy);
+        }
     }
     if let Some(message) = input.get("initialMessage") {
         let text = message.get("text").and_then(Value::as_str).unwrap_or("").to_string();
