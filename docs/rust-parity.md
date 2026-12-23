@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 32   | 15      | 15         | 212     |
-| HTTP endpoints                                         | 94    | 14   | 1       | 0          | 79      |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 31   | 34      | 0          | 0       |
+| RPC methods and streams                                | 274   | 29   | 18      | 15         | 212     |
+| HTTP endpoints                                         | 94    | 11   | 4       | 0          | 79      |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 30   | 35      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
 | Feature areas                                          | 24    | 0    | 4       | 7          | 13      |
-| **Total**                                              | 470   | 80   | 55      | 22         | 313     |
+| **Total**                                              | 470   | 73   | 62      | 22         | 313     |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -255,11 +255,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | device.action                               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | subscribeDeviceState                        | stream  | empty stub  | returns disabled empty device state                                                                                                                                                                                                                         |
 | orchestration.dispatchCommand | request | partial | Dispatches durable receipts and live Codex and Claude controls. Remaining command-specific differences are listed below. |
-| orchestration.getTurnDiff | request | done | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. |
-| orchestration.getFullThreadDiff | request | done | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. |
+| orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. Walk-reflogs import proof, merge path listing and nested-scope range selection still differ. |
+| orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. Remaining range and import-proof differences match getTurnDiff. |
 | orchestration.searchThread | request | done | Searches rendered Markdown messages and plans with occurrence counts, nearby-text matching and skill labels. |
 | orchestration.searchThreadStream | stream | done | Streams progressive results and a final occurrence count over rendered thread content. |
-| orchestration.searchThreads | request | done | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. |
+| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. FTS phrase/NEAR matching, markdown search text and older-settled title ranking still differ. |
 | orchestration.getArchivedShellSnapshot | request | done | Returns archived shells with repository identity and optional compact and interned ID encoding. |
 | orchestration.getThreadFamily               | request | done        | Reads active shells with the selected thread family root                                                                                                                                                                                                    |
 | orchestration.getThreadTitles               | request | done        | Maps requested live and archived thread IDs to their stored titles                                                                                                                                                                                          |
@@ -329,11 +329,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST   | /oauth/mcp/decision                             | missing     | not routed (404)                                                             |
 | POST   | /oauth/mcp/token                                | missing     | not routed (404)                                                             |
 | POST   | /oauth/mcp/revoke                               | missing     | not routed (404)                                                             |
-| GET | /api/orchestration/shell | done | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases, SSH alias hosts and known forge identity. |
+| GET | /api/orchestration/shell | partial | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases and SSH alias hosts. insteadOf shorthand, custom forge hosts and identity caching still differ. |
 | GET    | /api/orchestration/threads/:threadId            | done        | Serves the stored thread projection and snapshot sequence to authenticated clients |
 | GET    | /api/orchestration/threads/:threadId/transcript | done        | Serves authenticated transcript exports with a 50 MiB limit                  |
-| GET | /api/orchestration/threads/:threadId/bounded | done | Windowed projection reads, ETags, turn and byte page policy, deferred work and compact bodies. |
-| GET | /api/orchestration/threads/:threadId/history | done | Pages conversation and work with older, jump and detached policies, ordinal cursor fallback, deferred-turn cursors and compact bodies. |
+| GET | /api/orchestration/threads/:threadId/bounded | partial | Windowed projection reads, ETags, turn and byte page policy, deferred work and compact bodies. Pending cards outside the window, prune retention and some fold eligibility rules still differ. |
+| GET | /api/orchestration/threads/:threadId/history | partial | Pages conversation and work with older, jump and detached policies, ordinal cursor fallback, deferred-turn cursors and compact bodies. Nested and inherited fold eligibility still differs on some boundaries. |
 | GET    | /api/projects                                   | done        | project snapshot                                                             |
 | POST   | /api/projects/mutate                            | done        | project.create/update/delete                                                 |
 | POST   | /api/pull-requests/diff                         | missing     | not routed (404)                                                             |
@@ -441,7 +441,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.create | done | Atomically creates the thread, command receipt and optional initial queued turn. |
 | thread.created.record                          | done        | Validates parent and target linkage and projects a thread-created turn item with a receipt                                  |
 | thread.delete                                  | done        | applied to the projection                                                                                                   |
-| thread.fork | done | Creates a fork with lineage, inherited items up to the source run or checkpoint, and portable context or native Codex lineage when available. |
+| thread.fork | partial | Creates a fork with lineage, inherited items up to the source run or checkpoint, and portable context or native Codex lineage when available. Portable handoff summaries and some copied thread fields still differ. Checkpoint forks share the source worktree, matching TypeScript. |
 | thread.group.set | done | Honors feature gating and the expected group, and inherits a sleeping group's latest wake time when the joining thread can sleep. |
 | thread.guest-message.dismiss | done | Dismisses pending submissions and durably schedules deletion of their unreferenced attachments. |
 | thread.guest-share.close | partial | Closes the persisted share and removes unreferenced pending attachments. Live tunnel teardown remains. |
