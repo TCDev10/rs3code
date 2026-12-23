@@ -16,12 +16,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 18   | 13      | 15         | 228     |
-| HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
+| HTTP endpoints                                         | 94    | 35   | 2       | 0          | 57      |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 8    | 3       | 0          | 54      |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
 | Feature areas                                          | 24    | 0    | 3       | 7          | 14      |
-| **Total**                                              | 470   | 38   | 21      | 22         | 389     |
+| **Total**                                              | 470   | 64   | 22      | 22         | 362     |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -311,24 +311,24 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | GET    | /.well-known/t3/environment                     | done        | environment descriptor                                                       |
 | GET    | /api/auth/session                               | done        | session state                                                                |
 | POST   | /api/auth/browser-session                       | done        | bootstrap credential exchange                                                |
-| POST   | /oauth/token                                    | partial     | token exchange for the desktop bootstrap flow; other grant types not checked |
+| POST   | /oauth/token                                    | done        | token exchange for bootstrap, pairing links, and DPoP renewal                |
 | POST   | /api/auth/websocket-ticket                      | done        | issues WS ticket                                                             |
-| POST   | /api/auth/websocket-ticket/:use                 | missing     | not routed (404)                                                             |
-| POST   | /api/auth/pairing-token                         | missing     | not routed (404)                                                             |
-| POST   | /api/auth/pairing-links/revoke                  | missing     | not routed (404)                                                             |
-| POST   | /api/auth/clients/revoke                        | missing     | not routed (404)                                                             |
-| POST   | /api/auth/connect-devices/approve               | missing     | not routed (404)                                                             |
-| POST   | /api/auth/connect-devices/revoke                | missing     | not routed (404)                                                             |
-| POST   | /api/auth/clients/revoke-others                 | missing     | not routed (404)                                                             |
-| GET    | /.well-known/oauth-protected-resource           | missing     | not routed (404)                                                             |
-| GET    | /.well-known/oauth-protected-resource/mcp       | missing     | not routed (404)                                                             |
-| GET    | /.well-known/oauth-authorization-server         | missing     | not routed (404)                                                             |
-| POST   | /oauth/mcp/register                             | missing     | not routed (404)                                                             |
-| GET    | /oauth/mcp/authorize                            | missing     | not routed (404)                                                             |
-| POST   | /oauth/mcp/approval                             | missing     | not routed (404)                                                             |
-| POST   | /oauth/mcp/decision                             | missing     | not routed (404)                                                             |
-| POST   | /oauth/mcp/token                                | missing     | not routed (404)                                                             |
-| POST   | /oauth/mcp/revoke                               | missing     | not routed (404)                                                             |
+| POST   | /api/auth/websocket-ticket/:use                 | done        | issues rpc or media tickets                                                  |
+| POST   | /api/auth/pairing-token                         | done        | issues pairing and MCP approval codes                                        |
+| POST   | /api/auth/pairing-links/revoke                  | done        | revokes an unused pairing link                                               |
+| POST   | /api/auth/clients/revoke                        | done        | revokes another client session                                               |
+| POST   | /api/auth/connect-devices/approve               | done        | trusts a waiting T3 Connect device key                                       |
+| POST   | /api/auth/connect-devices/revoke                | done        | revokes a trusted T3 Connect device key                                      |
+| POST   | /api/auth/clients/revoke-others                 | done        | revokes every other client session                                           |
+| GET    | /.well-known/oauth-protected-resource           | done        | MCP protected resource metadata                                              |
+| GET    | /.well-known/oauth-protected-resource/mcp       | done        | MCP protected resource metadata                                              |
+| GET    | /.well-known/oauth-authorization-server         | done        | MCP authorization server metadata                                            |
+| POST   | /oauth/mcp/register                             | done        | stateless MCP client registration                                            |
+| GET    | /oauth/mcp/authorize                            | done        | redirects to the MCP approval page                                           |
+| POST   | /oauth/mcp/approval                             | done        | returns MCP approval details                                                 |
+| POST   | /oauth/mcp/decision                             | done        | approve or deny an MCP sign-in                                               |
+| POST   | /oauth/mcp/token                                | done        | PKCE authorization-code exchange                                             |
+| POST   | /oauth/mcp/revoke                               | done        | revokes an MCP client token                                                  |
 | GET    | /api/orchestration/shell                        | missing     | not routed (404)                                                             |
 | GET    | /api/orchestration/threads/:threadId            | missing     | not routed (404)                                                             |
 | GET    | /api/orchestration/threads/:threadId/transcript | missing     | not routed (404)                                                             |
@@ -367,16 +367,16 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST   | /api/voice/model-unload-timeout                 | missing     | not routed (404)                                                             |
 | POST   | /api/voice/transcribe                           | missing     | not routed (404)                                                             |
 | POST   | /api/voice/post-process                         | missing     | not routed (404)                                                             |
-| POST   | /api/connect/link-proof                         | missing     | not routed (404)                                                             |
-| POST   | /api/connect/relay-config                       | missing     | not routed (404)                                                             |
-| GET    | /api/connect/link-state                         | missing     | not routed (404)                                                             |
-| POST   | /api/connect/reachability                       | missing     | not routed (404)                                                             |
-| POST   | /api/connect/unlink                             | missing     | not routed (404)                                                             |
-| POST   | /api/connect/preferences                        | missing     | not routed (404)                                                             |
-| POST   | /api/connect/live-activity-preference           | missing     | not routed (404)                                                             |
-| POST   | /api/t3-connect/health                          | missing     | not routed (404)                                                             |
-| POST   | /api/t3-connect/mint-credential                 | missing     | not routed (404)                                                             |
-| POST   | /api/peer-link/client-pairing                   | missing     | not routed (404)                                                             |
+| POST   | /api/connect/link-proof                         | done        | signs a relay link proof with the environment key                            |
+| POST   | /api/connect/relay-config                       | partial     | stores relay link secrets; does not start cloudflared                        |
+| GET    | /api/connect/link-state                         | done        | reads stored T3 Connect link state                                           |
+| POST   | /api/connect/reachability                       | partial     | reports not_linked; does not probe a running cloudflared tunnel              |
+| POST   | /api/connect/unlink                             | done        | clears stored T3 Connect link secrets                                        |
+| POST   | /api/connect/preferences                        | done        | stores publish and webhook hold preferences                                  |
+| POST   | /api/connect/live-activity-preference           | done        | returns ok:false until a live relay connection exists                        |
+| POST   | /api/t3-connect/health                          | done        | verifies the relay health proof and signs a response                         |
+| POST   | /api/t3-connect/mint-credential                 | done        | verifies the mint proof and issues a Connect pairing credential              |
+| POST   | /api/peer-link/client-pairing                   | done        | mints a pairing code for a full-access peer-link session                     |
 | GET    | /.well-known/t3/desktop-readiness               | missing     | not routed (404)                                                             |
 | POST   | /api/observability/v1/traces                    | missing     | not routed (404)                                                             |
 | GET    | /api/assets/*                                   | done        | signed asset files                                                           |
@@ -400,7 +400,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | GET    | /api/guest/command-output                       | missing     | not routed (404)                                                             |
 | GET    | /api/guest/attachment                           | missing     | not routed (404)                                                             |
 | GET    | /api/guest/media                                | missing     | not routed (404)                                                             |
-| GET    | /callback                                       | missing     | not routed (404)                                                             |
+| GET    | /callback                                       | done        | T3 Connect loopback authorization callback                                   |
 | GET    | * (static web client + SPA fallback)            | done        | serves apps/web build                                                        |
 
 ## Orchestration commands
