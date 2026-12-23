@@ -52,6 +52,11 @@ impl Database {
         }
     }
 
+    pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        f(&conn)
+    }
+
     pub fn insert_session(
         &self,
         session_id: &str,
