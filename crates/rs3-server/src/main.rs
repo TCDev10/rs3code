@@ -8,14 +8,17 @@ mod assets;
 mod auth;
 mod bootstrap;
 mod db;
+mod devices;
 mod discovered;
 mod http;
+mod preview;
 mod rpc;
 mod settings;
 mod state;
 mod terminal;
 mod threads;
 mod vcs;
+mod voice;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-enum Out {
+pub(crate) enum Out {
     Text(String),
     Close,
 }
@@ -85,7 +85,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
 
 /// Request ids are echoed back exactly as received (numbers stay numbers).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ReqId(String);
+pub(crate) struct ReqId(pub String);
 
 impl ReqId {
     fn json(&self) -> Value {
@@ -100,18 +100,18 @@ fn request_id(m: &Value) -> Option<ReqId> {
     }
 }
 
-fn success(id: &ReqId, value: Value) -> Out {
+pub(crate) fn success(id: &ReqId, value: Value) -> Out {
     Out::Text(
         json!({ "_tag": "Exit", "requestId": id.json(), "exit": { "_tag": "Success", "value": value } })
             .to_string(),
     )
 }
 
-fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
+pub(crate) fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
     Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
 }
 
-fn defect(id: &ReqId, message: String) -> Out {
+pub(crate) fn defect(id: &ReqId, message: String) -> Out {
     Out::Text(
         json!({
             "_tag": "Exit",
@@ -207,13 +207,12 @@ fn handle_request(
             };
             let _ = tx.send(success(&id, json!({ "providers": providers })));
         }
-        "preview.reportProfiles" => {
-            let _ = tx.send(success(&id, Value::Null));
-        }
-        "subscribePreviewEvents" | "subscribeProjectClones" | "subscribeAuthAccess" => {
+        "subscribeProjectClones" | "subscribeAuthAccess" => {
             // Stay open without emitting: these streams only carry later changes.
             streams.insert(id, tokio::spawn(async {}));
         }
+        method if crate::preview::handle_rpc(state, tx, streams, id.clone(), method, payload.clone()) => {}
+        method if crate::devices::handle_rpc(state, tx, streams, id.clone(), method, payload.clone()) => {}
         "filesystem.browse" => {
             let partial = payload.get("partialPath").and_then(Value::as_str).unwrap_or("~");
             match browse_filesystem(partial, payload.get("cwd").and_then(Value::as_str)) {
@@ -300,9 +299,6 @@ fn handle_request(
                 }
             }
         }
-        "preview.list" => {
-            let _ = tx.send(success(&id, json!({ "sessions": [], "serverEpoch": "rs3-server", "revision": 0 })));
-        }
         "peerLinks.names" => {
             let _ = tx.send(success(&id, json!({ "links": [] })));
         }
@@ -332,23 +328,6 @@ fn handle_request(
         "workspace.taskFolder" => {
             let _ = tx.send(success(&id, json!({ "taskFolder": null })));
         }
-        "subscribeDeviceState" => {
-            let _ = tx.send(chunk(
-                &id,
-                vec![json!({
-                    "hostStatus": "disabled",
-                    "hostStatuses": {},
-                    "hosts": [],
-                    "devices": [],
-                    "sessions": [],
-                    "onboardingCompleted": false,
-                    "agentAccessEnabled": false,
-                    "hubBasePath": "",
-                    "revision": 0,
-                })],
-            ));
-            streams.insert(id, tokio::spawn(async {}));
-        }
         "subscribeDiscoveredLocalServers" => {
             let configured: Vec<String> = payload
                 .get("configuredUrls")
@@ -376,10 +355,6 @@ fn handle_request(
                 }
             });
             streams.insert(id, handle);
-        }
-        "subscribeHtmlPreviewTheme" => {
-            // Stay open without emitting until this area is implemented.
-            streams.insert(id, tokio::spawn(async {}));
         }
         "subscribeTerminalMetadata" => {
             let _ = tx.send(chunk(&id, vec![crate::terminal::metadata_snapshot(&state.terminals)]));

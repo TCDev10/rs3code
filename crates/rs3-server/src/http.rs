@@ -6,7 +6,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::Router;
 
 use serde_json::{json, Value};
@@ -24,6 +24,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .route("/api/preview/tunnel", get(crate::preview::tunnel))
+        .route("/ws/voice", get(crate::voice::ws_upgrade))
+        .route("/api/voice/synthesis/audio", get(crate::voice::synthesis_audio))
+        .route("/api/voice/{*rest}", any(crate::voice::http))
+        .route("/api/device-hub/{*rest}", any(crate::devices::hub))
         .fallback(static_or_not_found)
         .with_state(state)
 }
