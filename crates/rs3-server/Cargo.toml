@@ -34,6 +34,9 @@ tokio = { version = "1", features = [
 ] }
 uuid = { version = "1", features = ["v4"] }
 portable-pty = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream", "blocking"] }
+url = "2"
+tokio-tungstenite = "0.26"
 
 [profile.release]
 strip = true
