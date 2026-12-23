@@ -1,4 +1,5 @@
 use crate::auth::iso;
+use crate::rpc_out::{chunk, defect, success, Out, ReqId};
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -6,11 +7,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-
-enum Out {
-    Text(String),
-    Close,
-}
 
 pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
@@ -83,43 +79,11 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
     let _ = writer.await;
 }
 
-/// Request ids are echoed back exactly as received (numbers stay numbers).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ReqId(String);
-
-impl ReqId {
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.0).unwrap_or(Value::Null)
-    }
-}
-
 fn request_id(m: &Value) -> Option<ReqId> {
     match m.get("id").or_else(|| m.get("requestId")) {
         Some(v @ Value::String(_)) | Some(v @ Value::Number(_)) => Some(ReqId(v.to_string())),
         _ => None,
     }
-}
-
-fn success(id: &ReqId, value: Value) -> Out {
-    Out::Text(
-        json!({ "_tag": "Exit", "requestId": id.json(), "exit": { "_tag": "Success", "value": value } })
-            .to_string(),
-    )
-}
-
-fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
-    Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
-}
-
-fn defect(id: &ReqId, message: String) -> Out {
-    Out::Text(
-        json!({
-            "_tag": "Exit",
-            "requestId": id.json(),
-            "exit": { "_tag": "Failure", "cause": [{ "_tag": "Die", "defect": message }] }
-        })
-        .to_string(),
-    )
 }
 
 fn handle_request(
@@ -130,6 +94,10 @@ fn handle_request(
     method: &str,
     payload: Value,
 ) {
+    if crate::git_dispatch::is_git_method(method) {
+        crate::git_dispatch::handle(state, tx, streams, id, method, payload);
+        return;
+    }
     match method {
         "server.probe" => {
             let _ = tx.send(success(&id, json!({ "serverTime": iso(crate::auth::now_ms()) })));
@@ -210,7 +178,7 @@ fn handle_request(
         "preview.reportProfiles" => {
             let _ = tx.send(success(&id, Value::Null));
         }
-        "subscribePreviewEvents" | "subscribeProjectClones" | "subscribeAuthAccess" => {
+        "subscribePreviewEvents" | "subscribeAuthAccess" => {
             // Stay open without emitting: these streams only carry later changes.
             streams.insert(id, tokio::spawn(async {}));
         }
@@ -258,12 +226,6 @@ fn handle_request(
                 }
             };
             let _ = tx.send(success(&id, json!({ "projectId": project_id })));
-        }
-        "server.discoverSourceControl" => {
-            let _ = tx.send(success(
-                &id,
-                json!({ "versionControlSystems": [], "sourceControlProviders": [] }),
-            ));
         }
         "projects.readFile" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
@@ -321,13 +283,6 @@ fn handle_request(
         "orchestration.subscribePromptSuggestion" => {
             let _ = tx.send(chunk(&id, vec![Value::Null]));
             streams.insert(id, tokio::spawn(async {}));
-        }
-        "subscribeWorktreeSetup" => {
-            let _ = tx.send(chunk(&id, vec![Value::Null]));
-            streams.insert(id, tokio::spawn(async {}));
-        }
-        "worktreeSetup.cancel" => {
-            let _ = tx.send(success(&id, json!({ "cancelled": false })));
         }
         "workspace.taskFolder" => {
             let _ = tx.send(success(&id, json!({ "taskFolder": null })));
@@ -464,73 +419,6 @@ fn handle_request(
         }
         "terminal.close" => {
             crate::terminal::close(&state.terminals, &payload);
-            let _ = tx.send(success(&id, Value::Null));
-        }
-        "subscribeVcsStatus" => {
-            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
-            let omit = payload.get("omitWorkingTreeFiles").and_then(Value::as_bool).unwrap_or(false);
-            let (local, remote) = crate::vcs::status(&cwd, omit);
-            let _ = tx.send(chunk(&id, vec![json!({ "_tag": "snapshot", "local": local, "remote": remote })]));
-            let mut refresh = state.vcs_refresh.subscribe();
-            let tx2 = tx.clone();
-            let id2 = id.clone();
-            let handle = tokio::spawn(async move {
-                let mut last = (local, remote);
-                loop {
-                    match refresh.recv().await {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let next = crate::vcs::status(&cwd, omit);
-                            if next != last {
-                                let _ = tx2.send(chunk(&id2, vec![json!({ "_tag": "localUpdated", "local": next.0 })]));
-                                let _ = tx2.send(chunk(&id2, vec![json!({ "_tag": "remoteUpdated", "remote": next.1 })]));
-                                last = next;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                    if tx2.is_closed() {
-                        break;
-                    }
-                }
-            });
-            streams.insert(id, handle);
-        }
-        "subscribeVcsBranch" => {
-            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
-            let _ = tx.send(chunk(&id, vec![crate::vcs::branch(&cwd)]));
-            let mut refresh = state.vcs_refresh.subscribe();
-            let tx2 = tx.clone();
-            let id2 = id.clone();
-            let handle = tokio::spawn(async move {
-                let mut last = crate::vcs::branch(&cwd);
-                loop {
-                    match refresh.recv().await {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let next = crate::vcs::branch(&cwd);
-                            if next != last {
-                                if tx2.send(chunk(&id2, vec![next.clone()])).is_err() {
-                                    break;
-                                }
-                                last = next;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            streams.insert(id, handle);
-        }
-        "vcs.refreshStatus" => {
-            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".");
-            let _ = state.vcs_refresh.send(());
-            if payload.get("omitResult").and_then(Value::as_bool) == Some(true) {
-                let _ = tx.send(success(&id, json!({ "omitted": true })));
-            } else {
-                let _ = tx.send(success(&id, crate::vcs::full_status(cwd)));
-            }
-        }
-        "vcs.refreshBranch" => {
-            let _ = state.vcs_refresh.send(());
             let _ = tx.send(success(&id, Value::Null));
         }
         "assets.createUrl" => {
