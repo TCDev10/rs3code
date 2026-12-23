@@ -28,15 +28,21 @@ impl Wire {
             .unwrap_or(&settings["providers"]["codex"]);
         let binary = field(config, "binaryPath").trim();
         let binary = if binary.is_empty() { "codex" } else { binary };
+        let launch_args = resolve_launch_args(field(config, "launchArgs"));
         let spawn = |command: &mut Command| {
             command
                 .arg("app-server")
                 .current_dir(cwd)
                 .kill_on_drop(true);
+            if !launch_args.iter().any(|arg| arg == "--strict-config") {
+                command.args(["-c", "thread_unload_delay_secs=0"]);
+            }
+            command.args(&launch_args);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
+            command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "T3 Code");
             if let Some(home) = ["shadowHomePath", "homePath"].into_iter().find_map(|key| {
                 config[key]
                     .as_str()
@@ -89,7 +95,7 @@ impl Wire {
 
     pub async fn initialize(&mut self) -> Result<(), String> {
         self.call("initialize",json!({
-            "clientInfo":{"name":"rs3code","title":"rs3code","version":env!("CARGO_PKG_VERSION")},
+            "clientInfo":{"name":"T3 Code","title":"T3 Code","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true}
         })).await?;
         self.send(json!({"method":"initialized"})).await
@@ -190,6 +196,67 @@ fn tree_kill_command(pid: u32) -> Command {
     let mut command = Command::new("/bin/kill");
     command.args(["-KILL", "--", &format!("-{pid}")]);
     command
+}
+
+fn resolve_launch_args(configured: &str) -> Vec<String> {
+    let override_args = std::env::var("T3CODE_CODEX_LAUNCH_ARGS").unwrap_or_default();
+    let source = if !override_args.trim().is_empty() {
+        override_args
+    } else {
+        configured.to_owned()
+    };
+    tokenize_cli_args(source.trim())
+}
+
+fn tokenize_cli_args(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut quoted = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                quoted = true;
+            } else if ch == '\\' && q == '"' {
+                if let Some(next) = chars.peek().copied() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        current.push(next);
+                        chars.next();
+                        continue;
+                    }
+                }
+                current.push(ch);
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() || quoted {
+                tokens.push(std::mem::take(&mut current));
+                quoted = false;
+            }
+        } else if ch == '\\' {
+            if let Some(next) = chars.peek().copied() {
+                if next.is_whitespace() || next == '\'' || next == '"' {
+                    current.push(next);
+                    chars.next();
+                    continue;
+                }
+            }
+            current.push(ch);
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() || quoted {
+        tokens.push(current);
+    }
+    tokens
 }
 
 fn expand_home(path: &str) -> std::path::PathBuf {

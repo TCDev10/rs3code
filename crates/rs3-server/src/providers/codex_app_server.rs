@@ -286,8 +286,9 @@ impl Actor {
                         // Starting a native turn can wait on plugins. Queued
                         // input can commit before Codex gives the turn its ID.
                         let can_queue=field(body,"type")=="message.dispatch"
-                            && matches!(body["dispatchMode"]["type"].as_str(),None|Some("start_immediately"|"queue_after_active"))
-                            && pending_commands.is_empty();
+                            && pending_commands.is_empty()
+                            && (matches!(body["dispatchMode"]["type"].as_str(),None|Some("start_immediately"|"queue_after_active"))
+                                || body["deliveryIntent"].is_string());
                         if can_queue {
                             self.command(command).await;
                         } else {
@@ -537,8 +538,17 @@ impl Actor {
             }
             Ok(None) => {}
         }
-        let kind = field(&cmd.body, "type");
-        let result = match kind {
+        let kind = field(&cmd.body, "type").to_owned();
+        if kind == "message.dispatch" {
+            let projection = self.state.db.thread_projection(&self.thread);
+            cmd.body["dispatchMode"] = input::resolve_dispatch_mode(
+                &cmd.body,
+                projection.as_ref(),
+                self.turn.as_ref().and_then(|turn| turn.run["id"].as_str()),
+                self.stopping.is_some(),
+            );
+        }
+        let result = match kind.as_str() {
             "message.dispatch" | "queued-message.promote-to-steer" => {
                 let mode = cmd.body["dispatchMode"]["type"]
                     .as_str()
@@ -997,6 +1007,17 @@ impl Actor {
             thread.is_none_or(|id| id == native_thread)
                 && native_turn.is_none_or(|id| id == turn.native)
         });
+        if method == "thread/tokenUsage/updated" && matches_turn {
+            if let Ok(sequence) = self
+                .turn
+                .as_mut()
+                .unwrap()
+                .token_usage(&self.state.db, &params["tokenUsage"])
+            {
+                self.publish(sequence);
+            }
+            return;
+        }
         let child_source = params
             .get("threadId")
             .or_else(|| params.get("conversationId"))

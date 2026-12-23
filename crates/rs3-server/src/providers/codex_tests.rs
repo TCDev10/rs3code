@@ -210,8 +210,11 @@ async fn recorded_session_streams_waits_for_responses_and_controls_the_native_tu
         assert_eq!(send(&state,"queued","Queued follow-up",mode).await,queued);
         let steer=tokio::spawn({
             let state=state.clone();
-            let mode=json!({"type":"steer_active","targetRunId":run});
-            async move {send(&state,"steer","Latest instruction",mode).await}
+            async move {
+                dispatch(&state,&json!({"type":"message.dispatch","threadId":"thread-1","commandId":"steer",
+                    "messageId":"steer","text":"Latest instruction","attachments":[],
+                    "deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}})).await.unwrap()
+            }
         });
         let steer_request=peer.request("turn/steer").await;
         assert_eq!(steer_request["params"]["expectedTurnId"],turn);
@@ -227,9 +230,14 @@ async fn recorded_session_streams_waits_for_responses_and_controls_the_native_tu
         let tool=recorded(STREAM,"item/commandExecution/outputDelta");
         let output=tool["params"]["delta"].clone();
         peer.send(route(tool,&native,&turn)).await;
+        peer.send(json!({"method":"thread/tokenUsage/updated","params":{"threadId":native,"turnId":turn,
+            "tokenUsage":{"last":{"totalTokens":12,"inputTokens":8,"cachedInputTokens":1,"outputTokens":4,"reasoningOutputTokens":0},
+            "modelContextWindow":128000}}})).await;
         peer.send(route(recorded(PLAN,"item/plan/delta"),&native,&turn)).await;
         let p=projection_after(&state,&mut changes,|p|p["plans"][0]["status"]=="draft").await;
         assert!(p["turnItems"].as_array().unwrap().iter().any(|v|v["type"]=="command_execution" && v["output"]==output));
+        assert_eq!(p["providerTurns"][0]["tokenUsage"]["usedTokens"],12);
+        assert_eq!(p["providerTurns"][0]["tokenUsage"]["maxTokens"],128000);
 
         dispatch(&state,&json!({"type":"thread.stop","threadId":"thread-1","commandId":"stop"})).await.unwrap();
         let interrupt=peer.request("turn/interrupt").await;
@@ -279,9 +287,13 @@ fn attachments_are_local_and_bound_to_the_thread() {
     let image = dir.join(format!("{id}.png"));
     std::fs::write(&image, b"png").unwrap();
     let message = json!({"text":"","attachments":[{"type":"image","id":id,"name":"upload.png","mimeType":"image/png","sizeBytes":3}]});
+    let path = image.canonicalize().unwrap();
     assert_eq!(
         input::turn_input(&home.0, "thread-1", &message).unwrap(),
-        vec![json!({"type":"localImage","path":image.canonicalize().unwrap()})]
+        vec![
+            json!({"type":"text","text":format!("[Attached image \"upload.png\" is saved at: {}]", path.display()),"text_elements":[]}),
+            json!({"type":"localImage","path":path})
+        ]
     );
     assert!(input::turn_input(&home.0, "thread-2", &message).is_err());
     let mut invalid = message.clone();
@@ -296,6 +308,35 @@ fn attachments_are_local_and_bound_to_the_thread() {
     assert!(claimed.starts_with("thread-1-"));
     std::fs::remove_file(dir.join(format!("{pending}.png"))).unwrap();
     assert!(input::turn_input(&home.0, "thread-1", &message).is_ok());
+}
+
+#[test]
+fn client_delivery_intent_steers_a_running_codex_turn() {
+    let projection = json!({
+        "runs":[{"id":"run-1","status":"running","rootNodeId":"node:run-1","userMessageId":"m0","activeAttemptId":"attempt:run-1:1","providerThreadId":"provider-thread:codex:codex:native"}],
+        "providerTurns":[{"nodeId":"node:run-1","runAttemptId":"attempt:run-1:1","status":"running"}],
+        "providerThreads":[{"id":"provider-thread:codex:codex:native","providerSessionId":"session-1"}],
+        "providerSessions":[{"id":"session-1","capabilities":{"turns":{"supportsActiveSteering":true,"supportsQueuedMessages":true}}}],
+        "messages":[{"id":"m0","text":"First","attachments":[]}]
+    });
+    assert_eq!(
+        input::resolve_dispatch_mode(
+            &json!({"text":"Follow up","attachments":[],"deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}}),
+            Some(&projection),
+            Some("run-1"),
+            false,
+        ),
+        json!({"type":"steer_active","targetRunId":"run-1"})
+    );
+    assert_eq!(
+        input::resolve_dispatch_mode(
+            &json!({"text":"/compact","attachments":[],"deliveryIntent":"auto","dispatchMode":{"type":"start_immediately"}}),
+            Some(&projection),
+            Some("run-1"),
+            false,
+        ),
+        json!({"type":"queue_after_active"})
+    );
 }
 
 #[test]

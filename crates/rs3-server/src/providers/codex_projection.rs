@@ -413,6 +413,32 @@ impl Turn {
         Ok(sequence)
     }
 
+    pub fn token_usage(&mut self, db: &Database, usage: &Value) -> Result<i64, String> {
+        let last = &usage["last"];
+        let used = last["totalTokens"].as_i64().unwrap_or(0).max(0);
+        self.provider_turn["tokenUsage"] = json!({
+            "usedTokens": used,
+            "maxTokens": usage.get("modelContextWindow").cloned().unwrap_or(Value::Null),
+            "inputTokens": last["inputTokens"].as_i64().unwrap_or(0).max(0),
+            "cachedInputTokens": last["cachedInputTokens"].as_i64().unwrap_or(0).max(0),
+            "outputTokens": last["outputTokens"].as_i64().unwrap_or(0).max(0),
+            "reasoningOutputTokens": last["reasoningOutputTokens"].as_i64().unwrap_or(0).max(0),
+            "updatedAt": now(),
+        });
+        let thread = field(&self.run, "threadId").to_owned();
+        write(db, &thread, None, |conn, ts, seq| {
+            persist(
+                conn,
+                &thread,
+                Record::Turn,
+                &mut self.provider_turn,
+                ts,
+                "",
+                seq,
+            )
+        })
+    }
+
     pub fn agent(
         &mut self,
         db: &Database,

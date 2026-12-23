@@ -4,9 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(super) fn turn_input(root: &Path, thread: &str, message: &Value) -> Result<Vec<Value>, String> {
-    let mut input = Vec::new();
     let mut text = field(message, "text").to_owned();
-    let mut files = Vec::new();
+    let mut images = Vec::new();
     let mut ids = HashSet::new();
     let attachments = message["attachments"].as_array();
     if attachments.is_some_and(|v| v.len() > 100) {
@@ -36,25 +35,214 @@ pub(super) fn turn_input(root: &Path, thread: &str, message: &Value) -> Result<V
                 return Err("Codex images exceed the total upload limit".into());
             }
         }
-        if native_image {
-            input.push(json!({"type":"localImage","path":path}));
+        let extracted = PathBuf::from(format!("{}.txt", path.display()));
+        let note = if extracted.is_file() {
+            format!(
+                "[Attached {} \"{}\" is saved at: {} (text extracted to: {})]",
+                field(attachment, "type"),
+                field(attachment, "name"),
+                path.display(),
+                extracted.display()
+            )
         } else {
-            files.push(json!({"name":field(attachment,"name"),"path":path}));
+            format!(
+                "[Attached {} \"{}\" is saved at: {}]",
+                field(attachment, "type"),
+                field(attachment, "name"),
+                path.display()
+            )
+        };
+        text = if text.is_empty() {
+            note
+        } else {
+            format!("{text}\n\n{note}")
+        };
+        if native_image {
+            images.push(json!({"type":"localImage","path":path}));
         }
     }
-    if !files.is_empty() {
-        text.push_str("\n\nAttached files (available at these paths):\n");
-        for file in files {
-            text.push_str(&format!("{file}\n"));
-        }
-    }
+    let mut input = Vec::new();
     if !text.trim().is_empty() {
-        input.insert(0, json!({"type":"text","text":text,"text_elements":[]}));
+        input.push(json!({"type":"text","text":text,"text_elements":[]}));
     }
+    input.extend(images);
     if input.is_empty() {
         return Err("A Codex message requires text or an attachment".into());
     }
     Ok(input)
+}
+
+fn is_active_run(status: &str) -> bool {
+    matches!(status, "preparing" | "starting" | "running" | "waiting")
+}
+
+fn is_slash_command(message: &Value) -> bool {
+    if message["attachments"]
+        .as_array()
+        .is_some_and(|attachments| !attachments.is_empty())
+    {
+        return false;
+    }
+    let text = field(message, "text").trim();
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphanumeric() || matches!(first, '_' | ':' | '-')) {
+        return false;
+    }
+    for c in chars {
+        if c.is_whitespace() {
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_maintenance(message: &Value) -> bool {
+    message["attachments"]
+        .as_array()
+        .is_none_or(|attachments| attachments.is_empty())
+        && matches!(
+            field(message, "text").trim().to_ascii_lowercase().as_str(),
+            "/compact" | "/logout"
+        )
+}
+
+fn session_turns<'a>(
+    run: &Value,
+    threads: Option<&'a Vec<Value>>,
+    sessions: Option<&'a Vec<Value>>,
+) -> Option<&'a Value> {
+    let provider_thread = threads?
+        .iter()
+        .find(|thread| thread["id"] == run["providerThreadId"])?;
+    sessions?
+        .iter()
+        .find(|session| session["id"] == provider_thread["providerSessionId"])
+        .map(|session| &session["capabilities"]["turns"])
+}
+
+/// Resolves the client `deliveryIntent` onto the dispatch mode Codex should execute.
+pub(super) fn resolve_dispatch_mode(
+    cmd: &Value,
+    projection: Option<&Value>,
+    live_run: Option<&str>,
+    stopping: bool,
+) -> Value {
+    let requested = cmd
+        .get("dispatchMode")
+        .cloned()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({"type":"start_immediately"}));
+    let intent = cmd["deliveryIntent"]
+        .as_str()
+        .filter(|value| matches!(*value, "auto" | "steer" | "restart"));
+    let runs = projection.and_then(|value| value["runs"].as_array());
+    let turns = projection.and_then(|value| value["providerTurns"].as_array());
+    let messages = projection.and_then(|value| value["messages"].as_array());
+    let sessions = projection.and_then(|value| value["providerSessions"].as_array());
+    let threads = projection.and_then(|value| value["providerThreads"].as_array());
+    let active = runs
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|run| is_active_run(field(run, "status")));
+
+    let mut mode = match intent {
+        None => requested,
+        Some(_) if active.is_none() => json!({"type":"start_immediately"}),
+        Some("steer") => json!({"type":"steer_active","targetRunId":active.unwrap()["id"]}),
+        Some("restart") => json!({"type":"restart_active","targetRunId":active.unwrap()["id"]}),
+        Some(_) => {
+            let run = active.unwrap();
+            let running_turn = live_run == run["id"].as_str()
+                && !stopping
+                && !matches!(field(run, "status"), "preparing" | "starting")
+                && turns.into_iter().flatten().any(|turn| {
+                    turn["runAttemptId"] == run["activeAttemptId"] && turn["status"] == "running"
+                });
+            if !running_turn {
+                json!({"type":"queue_after_active"})
+            } else {
+                let caps = session_turns(run, threads, sessions);
+                if caps.and_then(|turns| turns["supportsActiveSteering"].as_bool()) != Some(false) {
+                    json!({"type":"steer_active","targetRunId":run["id"]})
+                } else if caps.and_then(|turns| turns["supportsQueuedMessages"].as_bool())
+                    != Some(false)
+                {
+                    json!({"type":"queue_after_active"})
+                } else if caps.is_some_and(|turns| turns["supportsSteeringByInterruptRestart"] == true)
+                {
+                    json!({"type":"restart_active","targetRunId":run["id"]})
+                } else {
+                    json!({"type":"queue_after_active"})
+                }
+            }
+        }
+    };
+
+    if mode["type"] == "steer_active" {
+        let target = runs
+            .into_iter()
+            .flatten()
+            .find(|run| run["id"] == mode["targetRunId"]);
+        let target_message = target.and_then(|run| {
+            messages
+                .into_iter()
+                .flatten()
+                .find(|message| message["id"] == run["userMessageId"])
+        });
+        if is_slash_command(cmd) || target_message.is_some_and(is_maintenance) {
+            mode = json!({"type":"queue_after_active"});
+        }
+    }
+    if (cmd["freshContext"] == true || cmd.get("outputSchema").is_some_and(Value::is_object))
+        && matches!(
+            mode["type"].as_str(),
+            Some("steer_active" | "restart_active")
+        )
+    {
+        mode = json!({"type":"queue_after_active"});
+    }
+    if matches!(
+        mode["type"].as_str(),
+        Some("steer_active" | "restart_active")
+    ) {
+        if let Some(target) = runs
+            .into_iter()
+            .flatten()
+            .find(|run| run["id"] == mode["targetRunId"])
+        {
+            let status = field(target, "status");
+            let turn = turns
+                .into_iter()
+                .flatten()
+                .filter(|turn| turn["nodeId"] == target["rootNodeId"])
+                .last();
+            let late = status == "completed"
+                || (mode["type"] == "restart_active" && !is_active_run(status))
+                || (matches!(status, "running" | "waiting")
+                    && turn.is_some_and(|turn| {
+                        turn["status"] == "completed"
+                            || (mode["type"] == "restart_active"
+                                && !matches!(field(turn, "status"), "pending" | "running"))
+                    }));
+            if late {
+                mode = json!({"type":"start_immediately"});
+            }
+        }
+    }
+    if mode["type"] == "steer_active" && live_run != mode["targetRunId"].as_str() {
+        mode = json!({"type":"queue_after_active"});
+    }
+    mode
 }
 
 pub(super) fn claim_attachments(
