@@ -1,0 +1,488 @@
+use crate::orchestration::{list, required};
+use crate::orchestration_commands::{lookup_receipt, receipt};
+use crate::state::AppState;
+use rusqlite::{params, TransactionBehavior};
+use serde_json::{json, Value};
+
+fn err(error: rusqlite::Error) -> String {
+    error.to_string()
+}
+
+fn stable_source<'a>(projection: &'a Value, point: &Value) -> Result<Option<&'a Value>, String> {
+    let runs = list(projection, "runs");
+    let stable = |run: &Value| {
+        matches!(
+            run["status"].as_str(),
+            Some("completed" | "interrupted" | "cancelled" | "waiting")
+        )
+    };
+    match required(point, "type")? {
+        "latest_stable" => Ok(runs.iter().rev().find(|run| stable(run))),
+        "run" => {
+            let run = runs
+                .iter()
+                .find(|run| run["id"] == point["runId"] && stable(run))
+                .ok_or("Source run is not stable")?;
+            Ok(Some(run))
+        }
+        "checkpoint" => {
+            let checkpoint = list(projection, "checkpoints")
+                .iter()
+                .find(|checkpoint| checkpoint["id"] == point["checkpointId"])
+                .ok_or("Source checkpoint was not found")?;
+            if checkpoint["runId"].is_null() {
+                return Ok(None);
+            }
+            let run = runs
+                .iter()
+                .find(|run| run["id"] == checkpoint["runId"] && stable(run))
+                .ok_or("Source run is not stable")?;
+            Ok(Some(run))
+        }
+        _ => Err("Invalid source point".into()),
+    }
+}
+
+pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
+    let source = required(cmd, "sourceThreadId")?;
+    let target = required(cmd, "targetThreadId")?;
+    let kind = required(cmd, "type")?;
+    let command = required(cmd, "commandId")?;
+    let fork = kind == "thread.fork";
+    if source == target {
+        return Err("Source and destination must differ".into());
+    }
+    if let Some(sequence) = lookup_receipt(&state.db.conn.lock().unwrap(), command, kind, target)? {
+        return Ok(sequence);
+    }
+    let source_projection = state
+        .db
+        .thread_projection(source)
+        .ok_or("Source thread not found")?;
+    let source_thread = &source_projection["thread"];
+    let side_chat = cmd["sideChat"] == true;
+    if fork
+        && side_chat
+        && (source_thread["lineage"]["sideChat"] == true
+            || source_thread["lineage"]["relationshipToParent"] == "subagent"
+            || !source_thread["delegatedFrom"].is_null())
+    {
+        return Err("This thread cannot start a side chat".into());
+    }
+    if fork
+        && side_chat
+        && list(&source_projection, "runs").iter().any(|run| {
+            run["status"] == "preparing" && run["rs3WorkspaceStrategy"]["type"] == "worktree"
+        })
+    {
+        return Err("The thread is still preparing its worktree".into());
+    }
+    let source_run = stable_source(&source_projection, &cmd["sourcePoint"])?;
+    if fork && source_run.is_none() && !(side_chat && cmd["sourcePoint"]["type"] == "latest_stable")
+    {
+        return Err("No stable source run was found for this fork".into());
+    }
+    let source_ordinal = source_run
+        .and_then(|run| run["ordinal"].as_u64())
+        .unwrap_or_default();
+    let mut source_point = json!({"threadId":source});
+    if let Some(run) = source_run {
+        source_point["runId"] = run["id"].clone();
+    }
+    if cmd["sourcePoint"]["type"] == "checkpoint" {
+        source_point["checkpointId"] = cmd["sourcePoint"]["checkpointId"].clone();
+    }
+    let target_thread = if fork {
+        if state.db.thread_payload(target).is_some() {
+            return Err("Target thread already exists".into());
+        }
+        Value::Null
+    } else {
+        if source_thread["lineage"]["relationshipToParent"] != "fork"
+            || source_thread["lineage"]["parentThreadId"] != target
+        {
+            return Err("Source thread is not a fork of the target".into());
+        }
+        if !source_run
+            .is_some_and(|run| matches!(run["status"].as_str(), Some("completed" | "waiting")))
+        {
+            return Err("Merge back requires a provider-finished source run".into());
+        }
+        let target_projection = state
+            .db
+            .thread_projection(target)
+            .ok_or("Target thread not found")?;
+        if !target_projection["thread"]["archivedAt"].is_null()
+            || list(&target_projection, "runs").iter().any(|run| {
+                matches!(
+                    run["status"].as_str(),
+                    Some("preparing" | "queued" | "starting" | "running" | "waiting")
+                )
+            })
+        {
+            return Err(
+                "Target thread must be active and have no work in progress or queued".into(),
+            );
+        }
+        if list(&target_projection, "contextTransfers")
+            .iter()
+            .any(|transfer| {
+                transfer["type"] == "merge_back"
+                    && transfer["status"] == "pending"
+                    && transfer["sourceThreadId"] != source
+            })
+        {
+            return Err("The target already has pending context from another thread".into());
+        }
+        target_projection["thread"].clone()
+    };
+    let time = crate::threads::now();
+    let mut inherited = Vec::new();
+    for row in list(&source_projection, "visibleTurnItems") {
+        let local = row["visibility"] == "local";
+        if !local && !fork {
+            continue;
+        }
+        if local
+            && !list(&source_projection, "runs").iter().any(|run| {
+                run["id"] == row["item"]["runId"]
+                    && run["ordinal"]
+                        .as_u64()
+                        .is_some_and(|ord| ord <= source_ordinal)
+            })
+        {
+            continue;
+        }
+        let mut row = row.clone();
+        row["visibility"] = json!("inherited");
+        inherited.push(row);
+    }
+    let base = list(&source_projection, "contextTransfers")
+        .iter()
+        .rev()
+        .find(|transfer| transfer["type"] == "fork" && transfer["sourceThreadId"] == target)
+        .map(|transfer| transfer["sourcePoint"].clone());
+    if !fork && base.is_none() {
+        return Err("Fork context was not found".into());
+    }
+
+    let target_provider = if fork {
+        &source_thread["providerInstanceId"]
+    } else {
+        &target_thread["providerInstanceId"]
+    };
+
+    let copied_native = if fork
+        && source_thread["providerInstanceId"]
+            .as_str()
+            .and_then(|instance| crate::orchestration::provider_driver(state, instance))
+            == Some("codex")
+    {
+        source_run
+            .and_then(|run| {
+                run["rs3NativeTurnId"]
+                    .as_str()
+                    .zip(run["rs3NativeThreadId"].as_str())
+            })
+            .and_then(|(turn, native)| {
+                let cwd = crate::threads::thread_cwd(state, source_thread);
+                tokio::runtime::Handle::try_current()
+                    .ok()?
+                    .block_on(crate::codex_session::fork(&cwd, native, Some(turn)))
+                    .ok()
+            })
+    } else {
+        None
+    };
+    let transfer_kind = if fork { "fork" } else { "merge_back" };
+    let mut transfer = json!({
+        "id":format!("context-transfer:rs3:{command}"), "type":transfer_kind,
+        "sourceThreadId":source,"targetThreadId":target,"sourcePoint":source_point,"basePoint":base,
+        "sourceProviderInstanceId":source_thread["providerInstanceId"], "targetProviderInstanceId":target_provider,
+        "targetRunId":null,"status":if copied_native.is_some() {"resolved_native"} else {"pending"},
+        "resolution":copied_native.as_ref().map(|native|json!({"strategy":"native_fork",
+            "providerThreadRef":{"driver":"codex","nativeId":native,"strength":"strong"}})),
+        "createdBy":"user","error":null,
+        "createdAt":time,"updatedAt":time,"consumedAt":null,
+    });
+    let mut conn = state.db.conn.lock().unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err)?;
+    if let Some(sequence) = lookup_receipt(&tx, command, kind, target)? {
+        return Ok(sequence);
+    }
+    let mut group_event = None;
+    if fork {
+        let title = cmd["title"].as_str().map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "{} fork",
+                source_thread["title"].as_str().unwrap_or("Thread")
+            )
+        });
+        let forked_from =
+            source_run.map(|run| json!({"type":"run", "threadId":source, "runId":run["id"]}));
+        let mut thread = json!({
+            "id":target, "createdBy":"user", "creationSource":cmd["creationSource"].as_str().unwrap_or("web"),
+            "projectId":source_thread["projectId"], "title":title,"providerInstanceId":target_provider,
+            "modelSelection":source_thread["modelSelection"],"runtimeMode":source_thread["runtimeMode"],
+            "interactionMode":source_thread["interactionMode"],"branch":source_thread["branch"],
+            "worktreePath":source_thread["worktreePath"],"rs3TrackedWorktrees":source_thread["rs3TrackedWorktrees"],"activeProviderThreadId":null,
+            "lineage":{"parentThreadId":source,"relationshipToParent":"fork",
+                "rootThreadId":source_thread["lineage"]["rootThreadId"].as_str().unwrap_or(source),
+                "sideChat":cmd["sideChat"] == true},
+            "forkedFrom":forked_from, "createdAt":time,"updatedAt":time,
+            "archivedAt":null,"deletedAt":null,"settledAt":null,"settledOverride":null,"lastVisitedAt":null,
+        });
+        for field in [
+            "tags",
+            "issues",
+            "branchPullRequest",
+            "linkedPullRequest",
+            "toolOverrides",
+            "linkOrigin",
+        ] {
+            if let Some(value) = source_thread.get(field) {
+                thread[field] = value.clone();
+            }
+        }
+        let links = list(source_thread, "pullRequests")
+            .iter()
+            .map(|link| {
+                let mut link = link.clone();
+                if let Some(link) = link.as_object_mut() {
+                    link.remove("watch");
+                }
+                link
+            })
+            .collect::<Vec<_>>();
+        thread["pullRequests"] = json!(links);
+        if !side_chat && state.settings.current()["threadGroupsEnabled"] == true {
+            let mut group = source_thread["group"].clone();
+            if group.is_null() {
+                group = json!({"id":format!("thread-group:{}",uuid::Uuid::new_v4()),
+                    "name":source_thread["title"].as_str().unwrap_or("Thread")});
+                let mut snapshot = source_thread.clone();
+                snapshot["group"] = group.clone();
+                tx.execute("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.group',json(?2))
+                    WHERE thread_id=?1 AND deleted_at IS NULL",params![source,group.to_string()]).map_err(err)?;
+                group_event = Some(
+                    crate::db::Database::append_thread_event(
+                        &tx,
+                        source,
+                        "thread.tags-updated",
+                        command,
+                        &time,
+                        &snapshot,
+                    )
+                    .map_err(err)?,
+                );
+            }
+            thread["group"] = group;
+        }
+        crate::db::Database::insert_thread(&tx, &thread, target, &time)?;
+        if let Some(native) = &copied_native {
+            tx.execute("UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?2 WHERE thread_id=?1",
+                params![target,format!("rs3-native:{native}")]).map_err(err)?;
+        }
+        crate::db::Database::append_thread_event(
+            &tx,
+            target,
+            "thread.created",
+            command,
+            &time,
+            &thread,
+        )
+        .map_err(err)?;
+    } else {
+        tx.execute(
+            "UPDATE orchestration_v2_projection_context_transfers SET status='superseded',
+                payload_json=json_set(payload_json,'$.status','superseded','$.updatedAt',?3),updated_at=?3
+             WHERE target_thread_id=?1 AND source_thread_id=?2 AND type='merge_back' AND status='pending'",
+            params![target,source,time],
+        ).map_err(err)?;
+    }
+    let seq = crate::db::Database::append_thread_event(
+        &tx,
+        target,
+        "context-transfer.updated",
+        command,
+        &time,
+        &transfer,
+    )
+    .map_err(err)?;
+    transfer["rs3InheritedTurnItems"] = json!(inherited);
+    tx.execute(
+        "INSERT INTO orchestration_v2_projection_context_transfers
+            (context_transfer_id,source_thread_id,target_thread_id,type,status,updated_at,payload_json,source_provider_instance_id,target_provider_instance_id)
+         VALUES (?1,?2,?3,?4,?9,?5,?6,?7,?8)",
+        params![transfer["id"].as_str(),source,target,transfer_kind,time,transfer.to_string(),
+            source_thread["providerInstanceId"].as_str(),target_provider.as_str(),transfer["status"].as_str()],
+    ).map_err(err)?;
+    receipt(&tx, command, kind, target, &time, seq)?;
+    tx.commit().map_err(err)?;
+    if let Some(source_sequence) = group_event {
+        crate::threads::publish_shell(state, source, source_sequence);
+        crate::threads::publish_thread(state, source);
+    }
+    crate::threads::publish_shell(state, target, seq);
+    crate::threads::publish_thread(state, target);
+    Ok(seq)
+}
+
+pub(crate) fn record_created(state: &AppState, cmd: &Value) -> Result<i64, String> {
+    let source = required(cmd, "parentThreadId")?;
+    let target = required(cmd, "targetThreadId")?;
+    let parent_run = required(cmd, "parentRunId")?;
+    let parent_node = required(cmd, "parentNodeId")?;
+    let command = required(cmd, "commandId")?;
+    let kind = "thread.created.record";
+    let parent = state
+        .db
+        .thread_projection(source)
+        .ok_or("Parent thread not found")?;
+    let child = state
+        .db
+        .thread_projection(target)
+        .ok_or("Target thread not found")?;
+    if parent["thread"]["projectId"] != child["thread"]["projectId"] {
+        return Err("Threads are in different projects".into());
+    }
+    let run = list(&parent, "runs")
+        .iter()
+        .find(|run| run["id"] == parent_run && run["rootNodeId"] == parent_node)
+        .ok_or("Parent node is not the root of the run")?;
+    if !list(&parent, "nodes")
+        .iter()
+        .any(|node| node["id"] == parent_node && node["runId"] == parent_run)
+    {
+        return Err("Parent node was not found".into());
+    }
+    if !cmd["targetRunId"].is_null()
+        && !list(&child, "runs")
+            .iter()
+            .any(|run| run["id"] == cmd["targetRunId"])
+    {
+        return Err("Target run does not belong to the target thread".into());
+    }
+    let time = crate::threads::now();
+    let seq = {
+        let mut conn = state.db.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        if let Some(seq) = lookup_receipt(&tx, command, kind, source)? {
+            return Ok(seq);
+        }
+        let id = format!("turn-item:rs3:thread-created:{command}");
+        let position = crate::db::Database::next_turn_ordinal(&tx, source);
+        let item = json!({
+            "id":id,"threadId":source,"runId":parent_run,"nodeId":parent_node,
+            "providerThreadId":run["providerThreadId"],"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+            "ordinal":position,"status":"completed","title":child["thread"]["title"],
+            "startedAt":time,"completedAt":time,"updatedAt":time,"type":"thread_created",
+            "targetThreadId":target,"targetRunId":cmd["targetRunId"],
+            "targetProviderInstanceId":child["thread"]["modelSelection"]["instanceId"],
+            "targetModel":child["thread"]["modelSelection"]["model"],
+        });
+        tx.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+              (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+             VALUES (?1,?2,?3,?4,?5,'thread_created','completed',?6,?7)",
+            params![
+                id,
+                source,
+                parent_run,
+                parent_node,
+                position,
+                time,
+                item.to_string()
+            ],
+        )
+        .map_err(err)?;
+        tx.execute(
+            "INSERT INTO orchestration_v2_turn_item_positions (thread_id,turn_item_id,ordinal) VALUES (?1,?2,?3)",
+            params![source,id,position],
+        ).map_err(err)?;
+        let seq = crate::db::Database::append_thread_event(
+            &tx,
+            source,
+            "turn-item.updated",
+            command,
+            &time,
+            &item,
+        )
+        .map_err(err)?;
+        receipt(&tx, command, kind, source, &time, seq)?;
+        tx.commit().map_err(err)?;
+        seq
+    };
+    crate::threads::publish_shell(state, source, seq);
+    crate::threads::publish_thread(state, source);
+    Ok(seq)
+}
+
+pub(crate) fn pending_context(state: &AppState, thread: &str) -> (String, Vec<String>) {
+    let conn = state.db.conn.lock().unwrap();
+    let Ok(mut statement) = conn.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE target_thread_id=?1
+         AND status='pending' AND type IN ('fork','merge_back') ORDER BY updated_at DESC LIMIT 2",
+    ) else { return (String::new(),Vec::new()); };
+    let Ok(records) = statement.query_map([thread], |row| row.get::<_, String>(0)) else {
+        return (String::new(), Vec::new());
+    };
+    let mut ids = Vec::new();
+    let mut parts = Vec::new();
+    let mut count = 0;
+    for raw in records.flatten() {
+        let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(id) = payload["id"].as_str() else {
+            continue;
+        };
+        ids.push(id.to_owned());
+        for row in list(&payload, "rs3InheritedTurnItems").iter().rev() {
+            let item = &row["item"];
+            let role = match item["type"].as_str() {
+                Some("user_message") => "User",
+                Some("assistant_message") => "Assistant",
+                _ => continue,
+            };
+            let Some(text) = item["text"].as_str() else {
+                continue;
+            };
+            let mut end = text.len().min(64_000usize.saturating_sub(count));
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            parts.push(format!("{role}: {}", &text[..end]));
+            count += end;
+        }
+    }
+    parts.reverse();
+    (parts.join("\n\n"), ids)
+}
+
+pub(crate) fn consume_context(
+    state: &AppState,
+    thread: &str,
+    run: &str,
+    ids: &[String],
+    time: &str,
+) -> Result<(), String> {
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection.transaction().map_err(err)?;
+    for id in ids {
+        tx.execute(
+            "UPDATE orchestration_v2_projection_context_transfers SET status='consumed',updated_at=?2,target_run_id=?3,
+                payload_json=json_set(payload_json,'$.status','consumed','$.updatedAt',?2,'$.targetRunId',?3,'$.consumedAt',?2)
+             WHERE context_transfer_id=?1 AND target_thread_id=?4 AND status='pending'",
+            params![id,time,run,thread],
+        ).map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}

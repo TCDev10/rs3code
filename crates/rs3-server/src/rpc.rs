@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-enum Out {
+pub(crate) enum Out {
     Text(String),
     Close,
 }
@@ -68,7 +68,6 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
                     handle_request(&state, &tx, &mut streams, id, &method, payload);
                 }
                 _ => {}
@@ -85,7 +84,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
 
 /// Request ids are echoed back exactly as received (numbers stay numbers).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ReqId(String);
+pub(crate) struct ReqId(String);
 
 impl ReqId {
     fn json(&self) -> Value {
@@ -100,14 +99,14 @@ fn request_id(m: &Value) -> Option<ReqId> {
     }
 }
 
-fn success(id: &ReqId, value: Value) -> Out {
+pub(crate) fn success(id: &ReqId, value: Value) -> Out {
     Out::Text(
         json!({ "_tag": "Exit", "requestId": id.json(), "exit": { "_tag": "Success", "value": value } })
             .to_string(),
     )
 }
 
-fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
+pub(crate) fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
     Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
 }
 
@@ -120,6 +119,13 @@ fn defect(id: &ReqId, message: String) -> Out {
         })
         .to_string(),
     )
+}
+
+pub(crate) fn failure(id: &ReqId, error: Value) -> Out {
+    Out::Text(json!({
+        "_tag":"Exit", "requestId":id.json(),
+        "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]},
+    }).to_string())
 }
 
 fn handle_request(
@@ -149,29 +155,7 @@ fn handle_request(
             let _ = tx.send(success(&id, Value::Null));
         }
         "orchestration.subscribeShell" => {
-            let mut values = vec![state.shell_snapshot()];
-            if payload.get("requestCompletionMarker").and_then(Value::as_bool) == Some(true) {
-                values.push(json!({ "kind": "synchronized", "throughSequence": state.db.max_sequence() }));
-            }
-            let _ = tx.send(chunk(&id, values));
-            // Forward later shell changes (project updates) until the client interrupts.
-            let mut changes = state.shell_changes.subscribe();
-            let tx2 = tx.clone();
-            let id2 = id.clone();
-            let handle = tokio::spawn(async move {
-                loop {
-                    match changes.recv().await {
-                        Ok(item) => {
-                            if tx2.send(chunk(&id2, vec![item])).is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => break,
-                    }
-                }
-            });
-            streams.insert(id, handle);
+            crate::orchestration_shell::subscribe(state,tx,streams,id,payload);
         }
         "subscribeServerConfig" => {
             let _ = tx.send(chunk(
@@ -543,25 +527,8 @@ fn handle_request(
                 }
             }
         }
-        "orchestration.launchThread" => {
-            match crate::threads::launch_thread(state, &payload) {
-                Ok(v) => {
-                    let _ = tx.send(success(&id, v));
-                }
-                Err(message) => {
-                    let _ = tx.send(defect(&id, message));
-                }
-            }
-        }
-        "orchestration.dispatchCommand" => {
-            match crate::threads::dispatch_command(state, &payload) {
-                Ok(v) => {
-                    let _ = tx.send(success(&id, v));
-                }
-                Err(message) => {
-                    let _ = tx.send(defect(&id, message));
-                }
-            }
+        "orchestration.launchThread" | "orchestration.dispatchCommand" => {
+            crate::orchestration::command_rpc(state, tx, id, payload, method == "orchestration.launchThread");
         }
         "orchestration.getThreadProjection" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -612,16 +579,36 @@ fn handle_request(
                 }
             }
         }
-        "orchestration.getArchivedShellSnapshot" => {
-            let _ = tx.send(success(
-                &id,
-                json!({
-                    "schemaVersion": 2,
-                    "snapshotSequence": state.db.max_sequence(),
-                    "projects": [],
-                    "threads": state.db.threads(true),
-                }),
-            ));
+        "orchestration.getArchivedShellSnapshot" | "orchestration.getThreadFamily"
+        | "orchestration.getThreadTitles" | "orchestration.getThreadLinkMetadata"
+        | "orchestration.getWorktreeThreadIds" | "orchestration.getOlderSettledThreads"
+        | "orchestration.getTurnItem" | "orchestration.getNativeChildWork" | "orchestration.searchThread" | "orchestration.searchThreads"
+        | "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
+            let _ = tx.send(match crate::orchestration::request(state, method, &payload) {
+                Ok(value) => success(&id, value),
+                Err(message) => failure(&id, crate::orchestration::query_error(method, &payload, message)),
+            });
+        }
+        "orchestration.getWorkflowScript" => {
+            let _ = tx.send(match crate::orchestration_work::script(&payload) {
+                Ok(value) => success(&id, value),
+                Err(error) => failure(&id, error),
+            });
+        }
+        "orchestration.stopWorkflow" => {
+            crate::orchestration::stop_workflow_rpc(state, tx, id, payload);
+        }
+        "orchestration.subscribeCommandOutput" => {
+            crate::orchestration_work::subscribe_command_output(state, tx, streams, id, payload);
+        }
+        "orchestration.forceStopThread" => {
+            let _ = tx.send(match crate::orchestration_runs::force_stop(state, &payload) {
+                Ok(value) => success(&id, value),
+                Err(message) => failure(&id, crate::orchestration::query_error(method, &payload, message)),
+            });
+        }
+        "orchestration.searchThreadStream" => {
+            crate::orchestration_search::subscribe(state,tx,streams,id,payload);
         }
         "subscribeServerLifecycle" => {
             let _ = tx.send(chunk(

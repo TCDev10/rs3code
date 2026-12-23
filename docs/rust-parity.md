@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 18   | 13      | 15         | 228     |
-| HTTP endpoints                                         | 94    | 9    | 1       | 0          | 84      |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 8    | 3       | 0          | 54      |
+| RPC methods and streams                                | 274   | 29   | 18      | 15         | 212     |
+| HTTP endpoints                                         | 94    | 11   | 4       | 0          | 79      |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 30   | 35      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 0    | 1       | 0          | 9       |
-| Feature areas                                          | 24    | 0    | 3       | 7          | 14      |
-| **Total**                                              | 470   | 38   | 21      | 22         | 389     |
+| Feature areas                                          | 24    | 0    | 4       | 7          | 13      |
+| **Total**                                              | 470   | 73   | 62      | 22         | 313     |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -254,28 +254,28 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | device.detail                               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | device.action                               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
 | subscribeDeviceState                        | stream  | empty stub  | returns disabled empty device state                                                                                                                                                                                                                         |
-| orchestration.dispatchCommand               | request | partial     | message.dispatch (Codex exec only) and thread archive/unarchive/delete/rename/visit/settle/pin/stop; other command types are recorded but not acted on                                                                                                      |
-| orchestration.getTurnDiff                   | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getFullThreadDiff             | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.searchThread                  | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.searchThreadStream            | stream  | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.searchThreads                 | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getArchivedShellSnapshot      | request | partial     | archived threads; projects always empty                                                                                                                                                                                                                     |
-| orchestration.getThreadFamily               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getThreadTitles               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getThreadLinkMetadata         | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getWorktreeThreadIds          | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getOlderSettledThreads        | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
+| orchestration.dispatchCommand | request | partial | Dispatches durable receipts and live Codex and Claude controls. Remaining command-specific differences are listed below. |
+| orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. Walk-reflogs import proof, merge path listing and nested-scope range selection still differ. |
+| orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. Remaining range and import-proof differences match getTurnDiff. |
+| orchestration.searchThread | request | done | Searches rendered Markdown messages and plans with occurrence counts, nearby-text matching and skill labels. |
+| orchestration.searchThreadStream | stream | done | Streams progressive results and a final occurrence count over rendered thread content. |
+| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. FTS phrase/NEAR matching, markdown search text and older-settled title ranking still differ. |
+| orchestration.getArchivedShellSnapshot | request | done | Returns archived shells with repository identity and optional compact and interned ID encoding. |
+| orchestration.getThreadFamily               | request | done        | Reads active shells with the selected thread family root                                                                                                                                                                                                    |
+| orchestration.getThreadTitles               | request | done        | Maps requested live and archived thread IDs to their stored titles                                                                                                                                                                                          |
+| orchestration.getThreadLinkMetadata         | request | done        | Maps requested live and archived thread IDs to their title and project                                                                                                                                                                                      |
+| orchestration.getWorktreeThreadIds          | request | done        | Finds active and archived threads at or under the worktree; resolves local symlinks                                                                                                                                                                         |
+| orchestration.getOlderSettledThreads        | request | done        | Pages older settled shells with stable tie-breaking, project filters and count-only reads                                                                                                                                                                   |
 | orchestration.getThreadProjection           | request | done        | thread projection from SQLite                                                                                                                                                                                                                               |
-| orchestration.stopWorkflow                  | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.forceStopThread               | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getWorkflowScript             | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getNativeChildWork            | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.getTurnItem                   | request | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
-| orchestration.launchThread                  | request | partial     | creates thread shell; worktree strategies and provider checks not handled                                                                                                                                                                                   |
-| orchestration.subscribeShell                | stream  | done        | snapshot plus later project/thread changes                                                                                                                                                                                                                  |
+| orchestration.stopWorkflow | request | done | Validates the running Claude workflow and sends a correlated stop request to its owning live session. |
+| orchestration.forceStopThread | request | partial | Targets the active run or the latest non-queued run, ignores queued follow-ups as superseding, interrupts owned Codex and Claude processes and reports shared session threads. Shared provider sessions are not detached or released. |
+| orchestration.getWorkflowScript             | request | done        | Reads bounded JavaScript from the contained Claude projects directory and rejects invalid paths                                                                                                                                                             |
+| orchestration.getNativeChildWork | request | partial | Reads bounded Antigravity conversation DB and transcript evidence, including truncated launch-prompt prefixes. Ambiguous sibling matches and scans past the record bound still return no children. |
+| orchestration.getTurnItem                   | request | done        | Reads an individual stored turn item by thread and item ID                                                                                                                                                                                                  |
+| orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates Codex or Claude titles. Title providers other than Codex and Claude remain, and worktree preparation runs before the launch reply. |
+| orchestration.subscribeShell | stream | done | Streams snapshots or bounded event-log replay, synchronization markers and subsequent project and thread changes. |
 | orchestration.subscribeThread               | stream  | done        | snapshot plus live thread changes                                                                                                                                                                                                                           |
-| orchestration.subscribeCommandOutput        | stream  | missing     | unimplemented: Rust answers with a defect                                                                                                                                                                                                                   |
+| orchestration.subscribeCommandOutput | stream | partial | Coalesces bounded Codex and Claude command output after terminal screen folding, carriage-return overwrite and SGR preservation. Other providers' live tails remain. |
 | orchestration.subscribePromptSuggestion     | stream  | empty stub  | returns null                                                                                                                                                                                                                                                |
 | subscribeTerminalMetadata                   | stream  | done        | PTY metadata snapshot and updates                                                                                                                                                                                                                           |
 | subscribeServerConfig                       | stream  | partial     | snapshot plus settings updates; provider status changes are not pushed                                                                                                                                                                                      |
@@ -329,11 +329,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST   | /oauth/mcp/decision                             | missing     | not routed (404)                                                             |
 | POST   | /oauth/mcp/token                                | missing     | not routed (404)                                                             |
 | POST   | /oauth/mcp/revoke                               | missing     | not routed (404)                                                             |
-| GET    | /api/orchestration/shell                        | missing     | not routed (404)                                                             |
-| GET    | /api/orchestration/threads/:threadId            | missing     | not routed (404)                                                             |
-| GET    | /api/orchestration/threads/:threadId/transcript | missing     | not routed (404)                                                             |
-| GET    | /api/orchestration/threads/:threadId/bounded    | missing     | not routed (404)                                                             |
-| GET    | /api/orchestration/threads/:threadId/history    | missing     | not routed (404)                                                             |
+| GET | /api/orchestration/shell | partial | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases and SSH alias hosts. insteadOf shorthand, custom forge hosts and identity caching still differ. |
+| GET    | /api/orchestration/threads/:threadId            | done        | Serves the stored thread projection and snapshot sequence to authenticated clients |
+| GET    | /api/orchestration/threads/:threadId/transcript | done        | Serves authenticated transcript exports with a 50 MiB limit                  |
+| GET | /api/orchestration/threads/:threadId/bounded | partial | Windowed projection reads, ETags, turn and byte page policy, deferred work and compact bodies. Pending cards outside the window, prune retention and some fold eligibility rules still differ. |
+| GET | /api/orchestration/threads/:threadId/history | partial | Pages conversation and work with older, jump and detached policies, ordinal cursor fallback, deferred-turn cursors and compact bodies. Nested and inherited fold eligibility still differs on some boundaries. |
 | GET    | /api/projects                                   | done        | project snapshot                                                             |
 | POST   | /api/projects/mutate                            | done        | project.create/update/delete                                                 |
 | POST   | /api/pull-requests/diff                         | missing     | not routed (404)                                                             |
@@ -407,70 +407,70 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Command                                        | Rust status | Notes                                                                                                                       |
 | ---------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
-| checkpoint.rollback                            | missing     | event appended, command has no effect                                                                                       |
-| defer_start                                    | missing     | event appended, command has no effect                                                                                       |
-| delegated_task.completion-delivery.acknowledge | missing     | event appended, command has no effect                                                                                       |
-| delegated_task.completion-delivery.dispose     | missing     | event appended, command has no effect                                                                                       |
-| delegated_task.request                         | missing     | event appended, command has no effect                                                                                       |
-| delegated_task.wake-policy                     | missing     | event appended, command has no effect                                                                                       |
-| message.dispatch                               | partial     | starts a Codex `exec`/`exec resume` turn; attachments, steering, queueing, runtime requests and other providers not handled |
-| notification.delivery.accept                   | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.fail                              | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.progress                          | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.release                           | missing     | event appended, command has no effect                                                                                       |
-| prepared-run.retry                             | missing     | event appended, command has no effect                                                                                       |
-| provider-session.detach                        | missing     | event appended, command has no effect                                                                                       |
-| provider.switch                                | missing     | event appended, command has no effect                                                                                       |
-| queue.resume                                   | missing     | event appended, command has no effect                                                                                       |
-| queue_after_active                             | missing     | event appended, command has no effect                                                                                       |
-| queued-message.promote-to-steer                | missing     | event appended, command has no effect                                                                                       |
-| queued-run.cancel                              | missing     | event appended, command has no effect                                                                                       |
-| queued-run.edit                                | missing     | event appended, command has no effect                                                                                       |
-| queued-run.reorder                             | missing     | event appended, command has no effect                                                                                       |
-| queued-run.start                               | missing     | event appended, command has no effect                                                                                       |
-| restart_active                                 | missing     | event appended, command has no effect                                                                                       |
-| run.interrupt                                  | missing     | event appended, command has no effect                                                                                       |
-| runtime-request.respond                        | missing     | event appended, command has no effect                                                                                       |
-| start_immediately                              | missing     | event appended, command has no effect                                                                                       |
-| steer_active                                   | missing     | event appended, command has no effect                                                                                       |
-| subagent.stop                                  | missing     | event appended, command has no effect                                                                                       |
-| thread.active.reorder                          | missing     | event appended, command has no effect                                                                                       |
+| checkpoint.rollback | partial | Restores scoped Git worktrees with guards and rewinds Codex history when native IDs are available. Other native rollback and legacy checkpoint recovery remain. |
+| defer_start | partial | Persists the workspace strategy and preparation card and runs the configured setup script in synchronous or asynchronous mode. Setup terminal integration remains. |
+| delegated_task.completion-delivery.acknowledge | partial | Records observations idempotently and updates or cancels an outstanding notification for the cohort. Cross-environment delivery remains. |
+| delegated_task.completion-delivery.dispose | partial | Disposes the task result and removes it from the queued cohort notification. Cross-environment delivery remains. |
+| delegated_task.request | partial | Atomically creates child thread, task and first queued turn for Codex or Claude. Provider-wide delivery cohort coordination remains. |
+| delegated_task.wake-policy | partial | Reconciles pending results and combines them with the current queued cohort notification. Cross-environment delivery remains. |
+| message.dispatch | partial | Starts, queues, steers and restarts local Codex and Claude turns, claims pending attachments and remaps composer context. Other provider runtimes remain. |
+| notification.delivery.accept | partial | Updates the notification card and correlates delegated delivery by cohort generation. Linked-provider late unread delivery remains. |
+| prepared-run.fail | partial | Persists the failure, completes the preparation card and displays a separate error card. TypeScript workspace repair hooks remain. |
+| prepared-run.progress | done | Persists worktree and setup phases and updates the preparation card. |
+| prepared-run.release | done | Releases the run after workspace provisioning and synchronous setup, or when asynchronous setup starts. Preserves the held queue and keeps asynchronous setup cancellable. |
+| prepared-run.retry | partial | Retries the same failed or stopped run with a new attempt guard and retires the previous error card. Setup terminal and worktree repair integration remain. |
+| provider-session.detach | partial | Removes the binding, clears its owned resume ID and interrupts the matching local turn. Shared-session last-binding retirement remains. |
+| provider.switch | partial | Resumes provider-specific history and supplies transcript changes since that provider last ran. Provider account isolation and shared session retirement remain. |
+| queue.resume | partial | Persists queue release and recovers eligible queued runs after restart. Provider-account limits and cross-provider delivery remain. |
+| queue_after_active | partial | Preserves queue order across preparation, active turns and recovery, and observes recorded usage limits. Provider-specific queue delivery remains. |
+| queued-message.promote-to-steer | partial | Restores the original queue entry on native rejection or loss of the active turn. Provider-specific steering fallback remains. |
+| queued-run.cancel | done | Cancels the queued run, attempt and root node, dismisses a queued guest send and reconciles the delegated delivery and its notification card. |
+| queued-run.edit | partial | Updates queued user text, attachments, context and model selection, with upload claiming and cleanup. Rejects edits to guest and notification messages. Provider goal and structured output rules remain. |
+| queued-run.reorder                             | done        | Moves a queued run before another or to the tail and persists the resulting order                                           |
+| queued-run.start | partial | Starts a selected manual queued message while idle, respecting project provider settings and local usage-limit recovery. Account-level limit checks and provider-specific delivery remain. |
+| restart_active | partial | Atomically commits the replacement at the head of the queue and signals the active turn after commit. Background-work cancellation and handoff policies remain. |
+| run.interrupt | done | Interrupts the owning Codex or Claude turn, retires its process tree and closes active command output with optional queue hold. |
+| runtime-request.respond | partial | Delivers live approvals, elicitation and user input answers, and resolves message-backed input. Provider-specific variants and delivery recovery remain. |
+| start_immediately | partial | Starts an idle Codex or Claude turn after claiming pending attachments. Other drivers remain. |
+| steer_active | partial | Sends steering through the active Codex app-server or Claude session. Cancel/restart fallback and provider recovery differences remain. |
+| subagent.stop | partial | Interrupts an app-owned child thread or requests stop for a native Claude task. Other native provider task transports remain. |
+| thread.active.reorder                          | done        | Sets the active order key and timestamp without changing thread activity                                                    |
 | thread.archive                                 | done        | applied to the projection                                                                                                   |
-| thread.auto-settle                             | missing     | event appended, command has no effect                                                                                       |
-| thread.auto-settle.set                         | missing     | event appended, command has no effect                                                                                       |
-| thread.create                                  | missing     | event appended, command has no effect                                                                                       |
-| thread.created.record                          | missing     | event appended, command has no effect                                                                                       |
+| thread.auto-settle | partial | Runs an inactivity and stored pull request settlement sweep with watermark and queue-start guards. Live pull request lookups and event-driven deadlines remain. |
+| thread.auto-settle.set                         | done        | Persists the per-thread auto-settlement opt-out timestamp                                                                   |
+| thread.create | done | Atomically creates the thread, command receipt and optional initial queued turn. |
+| thread.created.record                          | done        | Validates parent and target linkage and projects a thread-created turn item with a receipt                                  |
 | thread.delete                                  | done        | applied to the projection                                                                                                   |
-| thread.fork                                    | missing     | event appended, command has no effect                                                                                       |
-| thread.group.set                               | missing     | event appended, command has no effect                                                                                       |
-| thread.guest-message.dismiss                   | missing     | event appended, command has no effect                                                                                       |
-| thread.guest-share.close                       | missing     | event appended, command has no effect                                                                                       |
-| thread.interaction-mode.set                    | missing     | event appended, command has no effect                                                                                       |
-| thread.issue.link                              | missing     | event appended, command has no effect                                                                                       |
-| thread.issue.unlink                            | missing     | event appended, command has no effect                                                                                       |
-| thread.mark-unread                             | missing     | event appended, command has no effect                                                                                       |
-| thread.merge_back                              | missing     | event appended, command has no effect                                                                                       |
-| thread.metadata.update                         | partial     | title only                                                                                                                  |
-| thread.model-selection.set                     | missing     | event appended, command has no effect                                                                                       |
+| thread.fork | partial | Creates a fork with lineage, inherited items up to the source run or checkpoint, and portable context or native Codex lineage when available. Portable handoff summaries and some copied thread fields still differ. Checkpoint forks share the source worktree, matching TypeScript. |
+| thread.group.set | done | Honors feature gating and the expected group, and inherits a sleeping group's latest wake time when the joining thread can sleep. |
+| thread.guest-message.dismiss | done | Dismisses pending submissions and durably schedules deletion of their unreferenced attachments. |
+| thread.guest-share.close | partial | Closes the persisted share and removes unreferenced pending attachments. Live tunnel teardown remains. |
+| thread.interaction-mode.set                    | done        | Updates the thread projection and indexed interaction mode                                                                  |
+| thread.issue.link                              | done        | Adds a normalized issue linkage without duplicate links                                                                     |
+| thread.issue.unlink                            | done        | Removes the issue matching the normalized tracker key                                                                       |
+| thread.mark-unread                             | done        | Rewinds the visit watermark to just before the latest completion and retires an expired snooze                              |
+| thread.merge_back | partial | Records a portable transfer to the parent and adds fork conversation to its next supported turn. Native merge-back and summaries remain. |
+| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration for Codex and Claude. Other title providers and some limit-recovery effects remain. |
+| thread.model-selection.set | partial | Checks provider availability and changes selection with compatible native resume or portable context. Live reuse and recovery across provider/model changes remain. |
 | thread.pin                                     | done        | applied to the projection                                                                                                   |
-| thread.pin.reorder                             | missing     | event appended, command has no effect                                                                                       |
-| thread.pull-request-link.sync                  | missing     | event appended, command has no effect                                                                                       |
-| thread.pull-request.link                       | missing     | event appended, command has no effect                                                                                       |
-| thread.pull-request.sync                       | missing     | event appended, command has no effect                                                                                       |
-| thread.pull-request.unlink                     | missing     | event appended, command has no effect                                                                                       |
-| thread.pull-request.watch                      | missing     | event appended, command has no effect                                                                                       |
-| thread.runtime-mode.set                        | missing     | event appended, command has no effect                                                                                       |
+| thread.pin.reorder                             | done        | Persists the requested pin order key and avoids bumping unchanged keys                                                      |
+| thread.pull-request-link.sync | partial | Stores snapshots and stacks, normalizes known forge aliases and folds duplicate records. Custom forge authority resolution remains. |
+| thread.pull-request.link | partial | Preserves legacy branch links and matches GitCafe, TanStack Source, GitLab, Bitbucket and Azure DevOps aliases. Custom forge authority resolution remains. |
+| thread.pull-request.sync | done | Guards workspace, branch, legacy links and thread sequence before applying discovery and replacing the matching legacy link. |
+| thread.pull-request.unlink | partial | Folds known forge aliases and preserves branch and stack tombstones. Custom forge authority resolution remains. |
+| thread.pull-request.watch | partial | Polls GitHub CLI checks, merge state and conflicts, and creates guarded, durable wake messages. Review comments, merge queues and other forge transports remain. |
+| thread.runtime-mode.set                        | done        | Updates the thread projection and indexed runtime mode                                                                      |
 | thread.settle                                  | done        | applied to the projection                                                                                                   |
-| thread.snooze                                  | missing     | event appended, command has no effect                                                                                       |
-| thread.stop                                    | partial     | marks active runs interrupted in the DB; the Codex process is not killed                                                    |
-| thread.tag.set                                 | missing     | event appended, command has no effect                                                                                       |
-| thread.title.regeneration.complete             | missing     | event appended, command has no effect                                                                                       |
-| thread.tool-overrides.set                      | missing     | event appended, command has no effect                                                                                       |
+| thread.snooze | partial | Validates the wake time, blocks pending approvals and permits queued work held behind a recorded usage limit. Queue recovery handles expiry; provider-specific limit effects remain. |
+| thread.stop | partial | Holds the queue, interrupts the owned provider process, closes output and can cascade to app-owned child threads. Shared-session and other provider teardown remain. |
+| thread.tag.set                                 | done        | Adds or removes a tag idempotently without changing activity                                                                |
+| thread.title.regeneration.complete             | done        | Accepts matching regeneration results and stores their outcome and completion time                                          |
+| thread.tool-overrides.set | partial | Persists overrides, guards unfinished work and applies Codex skill switches on the next session. Managed MCP overrides and other provider skill filters remain. |
 | thread.unarchive                               | done        | applied to the projection                                                                                                   |
 | thread.unpin                                   | done        | applied to the projection                                                                                                   |
 | thread.unsettle                                | done        | applied to the projection                                                                                                   |
-| thread.unsnooze                                | missing     | event appended, command has no effect                                                                                       |
-| thread.user-input.dismiss                      | missing     | event appended, command has no effect                                                                                       |
+| thread.unsnooze                                | done        | Clears the snooze and records the wake time when it was snoozed                                                             |
+| thread.user-input.dismiss                      | done        | Cancels a pending message-backed user input request without launching a response turn                                       |
 | thread.visit                                   | done        | applied to the projection                                                                                                   |
 
 ## Project mutations
@@ -503,8 +503,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Provider status checks (installed, auth, models)                                               | partial     | seeded from the TS status cache files only                                             |
 | Provider auth / install flows (provider.auth._, provider.install._)                            | missing     |                                                                                        |
 | Approvals and runtime requests (runtime-request.respond)                                       | missing     | Codex exec never asks for approvals                                                    |
-| Interrupt / stop running turn                                                                  | partial     | thread.stop updates DB only                                                            |
-| Checkpoints and turn diffs (orchestration.getTurnDiff, getFullThreadDiff, checkpoint.rollback) | missing     |                                                                                        |
+| Interrupt / stop running turn | partial | Interrupts owned live Codex and Claude turns and retires the process tree. Externally hosted and shared provider sessions require their own lifecycle integration. |
+| Checkpoints and turn diffs (orchestration.getTurnDiff, getFullThreadDiff, checkpoint.rollback) | partial | Captures tracked Git scopes, filters proven imports, restores workspaces with guards and rewinds native Codex history. Broader provider-native rollback and legacy checkpoint recovery remain. |
 | Scheduled tasks / automations                                                                  | empty stub  | scheduledTasks.subscribe returns no tasks; upsert/run/delete missing                   |
 | Prompt suggestions                                                                             | empty stub  |                                                                                        |
 | Worktrees (vcs.createWorktree, removeWorktree, worktree setup stream)                          | empty stub  | setup stream returns null; create/remove missing                                       |

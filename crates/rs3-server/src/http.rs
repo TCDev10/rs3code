@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn router(state: Arc<AppState>) -> Router {
+    crate::orchestration_recovery::start(&state);
+    crate::orchestration_pull_watch::start(&state);
+    crate::orchestration_settlement::start(&state);
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
         .route("/api/auth/session", get(auth_session))
@@ -24,6 +27,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .merge(crate::orchestration_http::routes())
         .fallback(static_or_not_found)
         .with_state(state)
 }
