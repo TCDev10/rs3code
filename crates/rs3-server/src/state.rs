@@ -1,10 +1,10 @@
-use std::sync::Arc;
 use crate::auth::Auth;
 use crate::bootstrap::Bootstrap;
 use crate::db::Database;
 use crate::settings::SettingsStore;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const CONFIG_TEMPLATE: &str = include_str!("../assets/config-template.json");
 const ENVIRONMENT: &str = include_str!("../assets/environment.json");
@@ -23,6 +23,7 @@ pub struct AppState {
     pub thread_changes: tokio::sync::broadcast::Sender<(String, Value)>,
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
+    pub turns: crate::orchestration_runs::Turns,
     pub terminals: Arc<crate::terminal::Terminals>,
     config_template: Value,
     environment_template: Value,
@@ -51,7 +52,11 @@ fn hostname() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "rs3code".into())
 }
@@ -77,6 +82,7 @@ impl AppState {
             shell_changes: tokio::sync::broadcast::channel(256).0,
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
+            turns: crate::orchestration_runs::Turns::default(),
             terminals: Arc::new(crate::terminal::Terminals::new()),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
@@ -121,18 +127,23 @@ impl AppState {
         cfg["settings"] = self.settings.current();
         cfg["cwd"] = json!(Self::path_string(&cwd));
         cfg["hostname"] = json!(hostname());
-        cfg["keybindingsConfigPath"] =
-            json!(Self::path_string(&self.t3_home.join("userdata").join("keybindings.json")));
+        cfg["keybindingsConfigPath"] = json!(Self::path_string(
+            &self.t3_home.join("userdata").join("keybindings.json")
+        ));
         cfg["scratchWorkspaceRoot"] =
             json!(Self::path_string(&self.t3_home.join("scratch-workspaces")));
-        cfg["newProjectsRoot"] = json!(format!("{home}{}rs3code-projects", std::path::MAIN_SEPARATOR));
+        cfg["newProjectsRoot"] = json!(format!(
+            "{home}{}rs3code-projects",
+            std::path::MAIN_SEPARATOR
+        ));
         cfg["serverTime"] = json!(crate::auth::iso(crate::auth::now_ms()));
         // The template omits per-provider check timestamps (required by the schema).
         let now = crate::auth::iso(crate::auth::now_ms());
         if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
             for provider in providers {
                 if let Some(obj) = provider.as_object_mut() {
-                    obj.entry("checkedAt".to_string()).or_insert_with(|| json!(now));
+                    obj.entry("checkedAt".to_string())
+                        .or_insert_with(|| json!(now));
                 }
             }
         }
@@ -142,20 +153,49 @@ impl AppState {
         if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
             let cache_dir = self.t3_home.join("caches");
             for provider in providers {
-                let Some(obj) = provider.as_object_mut() else { continue };
-                let Some(instance_id) = obj.get("instanceId").and_then(Value::as_str).map(str::to_owned) else { continue };
+                let Some(obj) = provider.as_object_mut() else {
+                    continue;
+                };
+                let Some(instance_id) = obj
+                    .get("instanceId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
                 if instance_id.contains(['/', '\\']) || instance_id.starts_with('.') {
                     continue;
                 }
-                let Ok(text) = std::fs::read_to_string(cache_dir.join(format!("{instance_id}.json"))) else { continue };
-                let Ok(cached) = serde_json::from_str::<Value>(&text) else { continue };
-                let same = cached.get("instanceId").and_then(Value::as_str).map_or(true, |v| v == instance_id)
+                let Ok(text) =
+                    std::fs::read_to_string(cache_dir.join(format!("{instance_id}.json")))
+                else {
+                    continue;
+                };
+                let Ok(cached) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let same = cached
+                    .get("instanceId")
+                    .and_then(Value::as_str)
+                    .map_or(true, |v| v == instance_id)
                     && cached.get("driver") == obj.get("driver");
-                if !same || obj.get("enabled") == Some(&Value::Bool(false)) || cached.get("enabled") == Some(&Value::Bool(false)) {
+                if !same
+                    || obj.get("enabled") == Some(&Value::Bool(false))
+                    || cached.get("enabled") == Some(&Value::Bool(false))
+                {
                     continue;
                 }
                 obj.remove("message");
-                for key in ["installed", "version", "status", "auth", "checkedAt", "slashCommands", "skills", "message"] {
+                for key in [
+                    "installed",
+                    "version",
+                    "status",
+                    "auth",
+                    "checkedAt",
+                    "slashCommands",
+                    "skills",
+                    "message",
+                ] {
                     if let Some(v) = cached.get(key) {
                         if !v.is_null() {
                             obj.insert(key.to_string(), v.clone());
@@ -173,7 +213,9 @@ impl AppState {
                         .collect();
                     for m in cached_models {
                         let slug = m.get("slug").and_then(Value::as_str).unwrap_or("");
-                        if m.get("isCustom") != Some(&Value::Bool(true)) && !known.iter().any(|k| k == slug) {
+                        if m.get("isCustom") != Some(&Value::Bool(true))
+                            && !known.iter().any(|k| k == slug)
+                        {
                             models.push(m.clone());
                         }
                     }
@@ -189,18 +231,5 @@ impl AppState {
             obs.insert("logsDirectoryPath".into(), json!(Self::path_string(&logs)));
         }
         cfg
-    }
-
-    pub fn shell_snapshot(&self) -> Value {
-        json!({
-            "kind": "snapshot",
-            "snapshot": {
-                "schemaVersion": 2,
-                "snapshotSequence": self.db.max_sequence(),
-                "threads": self.db.threads(false),
-                "archivedThreads": self.db.threads(true),
-                "projects": self.db.projects(),
-            }
-        })
     }
 }

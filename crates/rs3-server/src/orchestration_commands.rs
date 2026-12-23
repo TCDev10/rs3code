@@ -1,0 +1,1271 @@
+use crate::db::Database;
+use crate::orchestration::required;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+fn sql(error: rusqlite::Error) -> String {
+    error.to_string()
+}
+
+fn copy_field(dest: &mut Value, source: &Value, key: &str) {
+    if let Some(value) = source.get(key) {
+        dest[key] = value.clone();
+    }
+}
+
+fn clear(thread: &mut Value, keys: &[&str]) {
+    for key in keys {
+        thread[*key] = Value::Null;
+    }
+}
+
+fn snooze(thread: &mut Value, until: &Value, now: &Value) {
+    thread["snoozedUntil"] = until.clone();
+    thread["snoozedAt"] = now.clone();
+    if thread["limitRecovery"].is_object() {
+        thread["limitRecovery"]["snooze"] = json!(false);
+    }
+}
+
+fn unsnooze(thread: &mut Value, when: &Value) {
+    if !thread["snoozedUntil"].is_null() {
+        thread["lastSnoozeWakeAt"] = when.clone();
+    }
+    clear(thread, &["snoozedUntil", "snoozedAt"]);
+}
+
+fn update_issue(thread: &mut Value, cmd: &Value, now: &Value, link: bool) {
+    let host = cmd["host"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let scope = cmd["scope"].as_str().unwrap_or_default().trim();
+    let key = cmd["key"].as_str().unwrap_or_default().trim();
+    let mut issues = thread["issues"].as_array().cloned().unwrap_or_default();
+    let same = |issue: &Value| {
+        issue["tracker"] == cmd["tracker"]
+            && issue["host"] == host
+            && issue["scope"] == scope
+            && issue["key"] == key
+    };
+    let found = issues.iter().position(same);
+    if link {
+        if found.is_some() {
+            return;
+        }
+        issues.push(json!({
+            "tracker":cmd["tracker"], "host":host, "scope":scope, "key":key, "projectId":cmd["projectId"],
+            "url":cmd["url"], "displayKey":cmd["displayKey"], "title":cmd["title"], "source":cmd["source"],
+            "linkedAt":now,
+        }));
+    } else if let Some(index) = found {
+        issues.remove(index);
+    } else {
+        return;
+    }
+    thread["issues"] = json!(issues);
+    thread["updatedAt"] = now.clone();
+}
+
+fn pr_key(value: &Value) -> (String, String, Option<u64>) {
+    let host = value["host"]
+        .as_str()
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let uri = value["url"].as_str()?.parse::<axum::http::Uri>().ok()?;
+            Some(uri.host()?.to_owned())
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let repository = value["repository"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let organization = host
+        .strip_suffix(".visualstudio.com")
+        .filter(|prefix| !prefix.contains('.'));
+    let parts: Vec<_> = repository.split('/').collect();
+    let azure = match (host.as_str(), parts.as_slice()) {
+        ("dev.azure.com", [org, "_git", repo] | [org, "defaultcollection", "_git", repo]) => {
+            Some(format!("{org}/{repo}/_git/{repo}"))
+        }
+        ("ssh.dev.azure.com" | "vs-ssh.visualstudio.com", ["v3", org, project, repo])
+        | ("dev.azure.com", [org, project, "_git", repo]) => {
+            Some(format!("{org}/{project}/_git/{repo}"))
+        }
+        (_, parts) if organization.is_some() => {
+            let org = organization.unwrap();
+            match parts.strip_prefix(&["defaultcollection"]).unwrap_or(parts) {
+                [project, "_git", repo] => Some(format!("{org}/{project}/_git/{repo}")),
+                ["_git", repo] => Some(format!("{org}/{repo}/_git/{repo}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let number = value["number"].as_u64();
+    if let Some(repo) = azure {
+        return ("dev.azure.com".into(), repo, number);
+    }
+    let repo = repository.trim_end_matches(".git");
+    let (host, repo) = match host.as_str() {
+        "source.tanstack.com" => (
+            host.as_str(),
+            repo.strip_prefix('@')
+                .or_else(|| repo.strip_prefix("%40"))
+                .unwrap_or(repo)
+                .trim_end_matches(".private"),
+        ),
+        "altssh.gitlab.com" => ("gitlab.com", repo),
+        "ssh.bitbucket.org" | "altssh.bitbucket.org" if parts.len() == 2 => ("bitbucket.org", repo),
+        _ => (host.as_str(), repo),
+    };
+    (host.to_owned(), repo.to_owned(), number)
+}
+
+fn canonical_pr_url(value: &str) -> String {
+    if let Ok(uri) = value.parse::<axum::http::Uri>() {
+        if let Some(host @ ("git.cafe" | "staging.git.cafe")) = uri.host() {
+            let mut path = uri.path().trim_start_matches('/').split('/');
+            if let (Some(owner), Some(repo), Some("pull" | "pulls"), Some(number)) =
+                (path.next(), path.next(), path.next(), path.next())
+            {
+                if let Ok(number) = number.parse::<u64>() {
+                    if number > 0 && !owner.is_empty() && !repo.is_empty() {
+                        return format!("https://{host}/{owner}/{repo}/pulls/{number}");
+                    }
+                }
+            }
+        }
+    }
+    value.to_owned()
+}
+
+fn pr_link(key: &(String, String, Option<u64>), url: &str, source: &str, now: &Value) -> Value {
+    json!({"host":key.0,"repository":key.1,"number":key.2,"source":source,
+        "url":canonical_pr_url(url),"linkedAt":now,"stack":null,"snapshot":null})
+}
+
+fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String> {
+    let kind = required(cmd, "type")?;
+    let mut links = thread["pullRequests"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if kind == "thread.pull-request.sync" {
+        copy_field(thread, cmd, "branchPullRequest");
+        if let Some(replacement) = cmd.get("linkedPullRequest") {
+            let url = required(replacement, "url")?;
+            let old = pr_key(&thread["linkedPullRequest"]);
+            let new = pr_key(replacement);
+            let mut link = pr_link(&new, url, "manual", now);
+            if let Some(existing) = links.iter().find(|link| pr_key(link) == new) {
+                for key in ["watch", "endedWatch", "repositoryWebUrl"] {
+                    copy_field(&mut link, existing, key);
+                }
+            }
+            links.retain(|link| {
+                let key = pr_key(link);
+                key != old && key != new
+            });
+            links.push(link);
+            thread["pullRequests"] = json!(links);
+            thread["linkedPullRequest"] = replacement.clone();
+        }
+        return Ok(());
+    }
+    let key = pr_key(cmd);
+    if key.0.is_empty() || key.1.is_empty() || key.2.is_none_or(|number| number == 0) {
+        return Err("Invalid pull request key".into());
+    }
+    let position = links.iter().position(|link| pr_key(link) == key);
+    if let Some(position) = position {
+        if matches!(
+            kind,
+            "thread.pull-request.unlink"
+                | "thread.pull-request-link.sync"
+                | "thread.pull-request.watch"
+        ) {
+            let mut kept = links
+                .iter()
+                .find(|link| pr_key(link) == key && link["source"] != "stack-dismissed")
+                .unwrap_or(&links[position])
+                .clone();
+            if kept["watch"].is_null() {
+                if let Some(other) = links
+                    .iter()
+                    .find(|link| pr_key(link) == key && link["watch"].is_object())
+                {
+                    copy_field(&mut kept, other, "watch");
+                }
+            }
+            links[position] = kept;
+            let mut index = 0;
+            links.retain(|link| {
+                let keep = index == position || pr_key(link) != key;
+                index += 1;
+                keep
+            });
+        }
+    }
+    let new_link = |input: &Value| -> Result<Value, String> {
+        let mut link = pr_link(
+            &key,
+            required(input, "url")?,
+            required(input, "source")?,
+            now,
+        );
+        copy_field(&mut link, input, "repositoryWebUrl");
+        Ok(link)
+    };
+    match kind {
+        "thread.pull-request.link" => {
+            if let Some(position) = position {
+                if links[position]["source"] != "stack-dismissed"
+                    || matches!(cmd["source"].as_str(), Some("stack" | "stack-dismissed"))
+                {
+                    return Ok(());
+                }
+                copy_field(&mut links[position], cmd, "source");
+                links[position]["url"] = json!(canonical_pr_url(required(cmd, "url")?));
+                copy_field(&mut links[position], cmd, "repositoryWebUrl");
+            } else {
+                let link = new_link(cmd)?;
+                if links
+                    .iter()
+                    .any(|old| old["source"] != "stack-dismissed" && old["url"] == link["url"])
+                {
+                    return Ok(());
+                }
+                let branch = &thread["branchPullRequest"];
+                let branch_key = pr_key(branch);
+                if (cmd["source"] == "manual"
+                    || (cmd["source"] == "created"
+                        && (branch_key.0 != key.0 || branch_key.1 != key.1)))
+                    && links.iter().all(|link| link["source"] == "stack-dismissed")
+                    && branch_key != key
+                    && !links.iter().any(|link| pr_key(link) == branch_key)
+                {
+                    if let Some(url) = branch["url"].as_str() {
+                        links.insert(0, pr_link(&branch_key, url, "manual", now));
+                    }
+                }
+                links.push(link);
+            }
+        }
+        "thread.pull-request.unlink" => {
+            let Some(position) = position else {
+                return Ok(());
+            };
+            let mut link = links.remove(position);
+            if pr_key(&thread["branchPullRequest"]) == key
+                || link["source"] == "stack"
+                || !link["stack"].is_null()
+                || links.iter().any(|other| {
+                    let other_key = pr_key(other);
+                    other_key.0 == key.0
+                        && other_key.1 == key.1
+                        && crate::orchestration::list(&other["stack"], "layers")
+                            .iter()
+                            .any(|layer| layer["number"].as_u64() == key.2)
+                })
+            {
+                link["source"] = json!("stack-dismissed");
+                if let Some(link) = link.as_object_mut() {
+                    link.remove("watch");
+                }
+                links.insert(position, link);
+            }
+            if pr_key(&thread["linkedPullRequest"]) == key {
+                thread["linkedPullRequest"] = Value::Null;
+            }
+        }
+        "thread.pull-request-link.sync" => {
+            let Some(position) = position else {
+                return Ok(());
+            };
+            links[position]["host"] = json!(key.0);
+            links[position]["repository"] = json!(key.1);
+            if let Some(url) = cmd["url"].as_str() {
+                links[position]["url"] = json!(canonical_pr_url(url));
+            }
+            for field in ["snapshot", "stack"] {
+                copy_field(&mut links[position], cmd, field);
+            }
+        }
+        "thread.pull-request.watch" => {
+            let watch = cmd["watching"].as_bool().ok_or("watching is required")?;
+            let position = match position {
+                Some(index) => index,
+                None if watch && cmd["link"].is_object() => {
+                    links.push(new_link(&cmd["link"])?);
+                    links.len() - 1
+                }
+                None => return Ok(()),
+            };
+            let link = &mut links[position];
+            if watch {
+                if link["watch"].is_null() {
+                    if cmd
+                        .get("expectedEndedWatch")
+                        .is_some_and(|expected| *expected != link["endedWatch"]["startedAt"])
+                    {
+                        return Ok(());
+                    }
+                    link["watch"] = if link["endedWatch"].is_object() {
+                        link["endedWatch"].clone()
+                    } else {
+                        json!({
+                            "startedAt":now, "headSha":null, "failedChecks":[], "passedChecks":[],
+                            "passed":false, "remarksThrough":now, "remarkIds":[], "conflicting":false,
+                            "wakes":0, "awaitingBaseline":"all",
+                        })
+                    };
+                    link["watch"]["startedAt"] = now.clone();
+                }
+                if cmd["until"] == "merged" {
+                    link["watch"]["until"] = json!("merged");
+                }
+                if cmd["until"] == "checks" {
+                    link["watch"].as_object_mut().unwrap().remove("until");
+                }
+                copy_field(&mut link["watch"], cmd, "checksPending");
+            } else if let Some(watch) = link
+                .as_object_mut()
+                .and_then(|object| object.remove("watch"))
+            {
+                link["endedWatch"] = watch;
+            }
+        }
+        _ => return Err("Invalid pull request command".into()),
+    }
+    thread["pullRequests"] = json!(links);
+    if kind != "thread.pull-request-link.sync" {
+        thread["updatedAt"] = now.clone();
+    }
+    Ok(())
+}
+
+fn metadata(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String> {
+    for (expected, actual) in [
+        ("expectedWorktreePath", "worktreePath"),
+        ("expectedBranch", "branch"),
+    ] {
+        if cmd
+            .get(expected)
+            .is_some_and(|value| *value != thread[actual])
+        {
+            return Err("Thread workspace changed".into());
+        }
+    }
+    let old_recovery = thread["limitRecovery"].clone();
+    let old_snooze = thread["snoozedUntil"].clone();
+    for field in [
+        "title",
+        "branch",
+        "worktreePath",
+        "linkedPullRequest",
+        "limitRecovery",
+    ] {
+        copy_field(thread, cmd, field);
+    }
+    if cmd.get("title").is_some() {
+        thread["titleRenamed"] = json!(true);
+    }
+    if cmd["regenerateTitle"] == true {
+        thread["titleRegeneration"] = json!({"requestId":cmd["commandId"], "startedAt":now});
+    } else if cmd["regenerateTitle"] == false || cmd.get("title").is_some() {
+        thread["titleRegeneration"] = Value::Null;
+    }
+    if cmd.get("limitRecovery").is_some() {
+        if thread["limitRecovery"].is_object() {
+            let recovery = &mut thread["limitRecovery"];
+            let same = recovery["runId"] == old_recovery["runId"]
+                && recovery["resetAt"] == old_recovery["resetAt"];
+            for key in ["snooze", "autoResume"] {
+                if recovery.get(key).is_none() {
+                    recovery[key] = json!(same && old_recovery[key] == true);
+                }
+            }
+            recovery["requestId"] = cmd["commandId"].clone();
+        }
+        let reset = thread["limitRecovery"]["resetAt"].clone();
+        if thread["limitRecovery"]["snooze"] == true && reset.as_str() > now.as_str() {
+            thread["snoozedUntil"] = reset;
+            thread["snoozedAt"] = now.clone();
+        } else if old_recovery["snooze"] == true
+            && !old_snooze.is_null()
+            && old_recovery["resetAt"] == old_snooze
+        {
+            unsnooze(thread, now);
+        }
+    }
+    thread["updatedAt"] = now.clone();
+    Ok(())
+}
+
+fn record_open(previous: &Value, query: Option<&str>, now: &str) -> Value {
+    let time = chrono::DateTime::parse_from_rfc3339(now)
+        .map(|time| time.timestamp_millis())
+        .unwrap_or_default();
+    let opened = previous["openedAt"].as_i64().unwrap_or(time).max(time);
+    let scored = previous["scoredAt"]
+        .as_i64()
+        .or_else(|| previous["openedAt"].as_i64());
+    let mut picks = crate::orchestration::list(previous, "picks").to_vec();
+    picks.retain(|pick| {
+        pick["at"]
+            .as_i64()
+            .is_some_and(|at| time.saturating_sub(at) <= 21 * 86_400_000)
+    });
+    if let Some(query) = query {
+        let query = query
+            .trim_matches('"')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let query: String = query.chars().take(32).collect();
+        if !query.trim().is_empty() {
+            picks.retain(|pick| pick["query"] != query);
+            picks.insert(0, json!({"query":query, "at":time}));
+            picks.truncate(3);
+        }
+    }
+    let old_score = previous["score"].as_f64().unwrap_or(0.0);
+    let (score, scored_at) = match scored {
+        Some(at) if time.saturating_sub(at) < 600_000 => (old_score, at),
+        Some(at) => (
+            old_score * 2_f64.powf(-((time - at) as f64) / (14.0 * 86_400_000.0)) + 1.0,
+            time,
+        ),
+        None => (1.0, time),
+    };
+    let mut result = json!({"openedAt":opened, "score":score, "picks":picks});
+    if opened != scored_at {
+        result["scoredAt"] = json!(scored_at);
+    }
+    result
+}
+
+fn apply_metadata(
+    thread: &mut Value,
+    cmd: &Value,
+    now: &str,
+    unread_at: Option<Value>,
+) -> Result<&'static str, String> {
+    let now = json!(now);
+    let touch = |thread: &mut Value| {
+        thread["updatedAt"] = now.clone();
+    };
+    let event = match required(cmd, "type")? {
+        "thread.archive" => {
+            thread["archivedAt"] = now.clone();
+            if !thread["guestShare"].is_null() {
+                thread["guestShare"] = Value::Null;
+            }
+            touch(thread);
+            "thread.archived"
+        }
+        "thread.unarchive" => {
+            thread["archivedAt"] = Value::Null;
+            touch(thread);
+            "thread.unarchived"
+        }
+        "thread.delete" => {
+            thread["deletedAt"] = now.clone();
+            touch(thread);
+            "thread.deleted"
+        }
+        "thread.visit" => {
+            let visited = chrono::DateTime::parse_from_rfc3339(required(cmd, "visitedAt")?)
+                .map_err(|_| "Invalid visit timestamp")?
+                .timestamp_millis();
+            let previous = thread["lastVisitedAt"]
+                .as_str()
+                .and_then(|last| chrono::DateTime::parse_from_rfc3339(last).ok());
+            if previous.is_none_or(|last| visited > last.timestamp_millis()) {
+                thread["lastVisitedAt"] = json!(crate::auth::iso(visited));
+            }
+            if cmd["opened"] == true {
+                thread["opens"] = record_open(
+                    &thread["opens"],
+                    cmd["searchQuery"].as_str(),
+                    now.as_str().unwrap(),
+                );
+            }
+            "thread.visit-recorded"
+        }
+        "thread.mark-unread" => {
+            thread["lastVisitedAt"] = unread_at.unwrap_or(Value::Null);
+            if thread["snoozedUntil"]
+                .as_str()
+                .is_some_and(|until| Some(until) <= now.as_str())
+            {
+                let expired = thread["snoozedUntil"].clone();
+                unsnooze(thread, &expired);
+            }
+            "thread.marked-unread"
+        }
+        "thread.snooze" => {
+            required(cmd, "snoozedUntil")?;
+            snooze(thread, &cmd["snoozedUntil"], &now);
+            touch(thread);
+            "thread.snoozed"
+        }
+        "thread.unsnooze" => {
+            if !thread["snoozedUntil"].is_null() {
+                touch(thread);
+            }
+            unsnooze(thread, &now);
+            "thread.unsnoozed"
+        }
+        "thread.auto-settle.set" => {
+            let enabled = cmd["enabled"].as_bool().ok_or("enabled is required")?;
+            if enabled != thread["autoSettleDisabledAt"].is_null() {
+                thread["autoSettleDisabledAt"] = if enabled { Value::Null } else { now.clone() };
+                touch(thread);
+            }
+            "thread.auto-settle-set"
+        }
+        "thread.settle" | "thread.auto-settle" => {
+            if cmd["type"] == "thread.auto-settle"
+                && (!thread["settledOverride"].is_null()
+                    || thread["updatedAt"].as_str() > Some(required(cmd, "snapshotAt")?))
+            {
+                return Err("Thread changed before automatic settlement".into());
+            }
+            let already = thread["settledOverride"] == "settled"
+                && !thread["settledAt"].is_null()
+                && thread["pinnedAt"].is_null();
+            if !already || !thread["snoozedUntil"].is_null() {
+                touch(thread);
+            }
+            thread["settledOverride"] = json!("settled");
+            if !already {
+                thread["settledAt"] = cmd.get("settledAt").unwrap_or(&now).clone();
+            }
+            clear(
+                thread,
+                &[
+                    "unsettledAt",
+                    "pinnedAt",
+                    "pinOrderKey",
+                    "activeOrderKey",
+                    "activeOrderAt",
+                    "snoozedUntil",
+                    "snoozedAt",
+                ],
+            );
+            if thread["limitRecovery"].is_object() {
+                thread["limitRecovery"]["snooze"] = json!(false);
+                thread["limitRecovery"]["autoResume"] = json!(false);
+            }
+            if let Some(links) = thread["pullRequests"].as_array_mut() {
+                for link in links {
+                    if let Some(link) = link.as_object_mut() {
+                        link.remove("watch");
+                    }
+                }
+            }
+            "thread.settled"
+        }
+        "thread.unsettle" => {
+            if thread["settledOverride"] != "active" {
+                touch(thread);
+                thread["unsettledAt"] = cmd.get("restoreUnsettledAt").unwrap_or(&now).clone();
+            }
+            thread["settledOverride"] = json!("active");
+            thread["settledAt"] = Value::Null;
+            "thread.unsettled"
+        }
+        "thread.pin" => {
+            if thread["pinnedAt"].is_null() {
+                thread["pinnedAt"] = now.clone();
+                if let Some(key) = cmd.get("orderKey") {
+                    thread["pinOrderKey"] = key.clone();
+                }
+                touch(thread);
+            }
+            if thread["settledOverride"] == "settled" {
+                thread["settledOverride"] = json!("active");
+                thread["settledAt"] = Value::Null;
+                thread["unsettledAt"] = now.clone();
+                touch(thread);
+            }
+            if !thread["snoozedUntil"].is_null() {
+                touch(thread);
+            }
+            unsnooze(thread, &now);
+            "thread.pinned"
+        }
+        "thread.unpin" => {
+            if !thread["pinnedAt"].is_null() {
+                touch(thread);
+            }
+            clear(thread, &["pinnedAt", "pinOrderKey"]);
+            "thread.unpinned"
+        }
+        "thread.pin.reorder" => {
+            required(cmd, "orderKey")?;
+            if thread["pinOrderKey"] != cmd["orderKey"] {
+                touch(thread);
+            }
+            thread["pinOrderKey"] = cmd["orderKey"].clone();
+            "thread.pin-reordered"
+        }
+        "thread.active.reorder" => {
+            required(cmd, "orderKey")?;
+            thread["activeOrderKey"] = cmd["orderKey"].clone();
+            thread["activeOrderAt"] = now;
+            "thread.active-reordered"
+        }
+        "thread.tag.set" => {
+            let tag = required(cmd, "tag")?;
+            let tagged = cmd["tagged"].as_bool().ok_or("tagged is required")?;
+            let mut tags = thread["tags"].as_array().cloned().unwrap_or_default();
+            if tagged {
+                if !tags.contains(&json!(tag)) {
+                    tags.push(json!(tag));
+                }
+            } else {
+                tags.retain(|candidate| candidate != tag);
+            }
+            thread["tags"] = json!(tags);
+            "thread.tags-updated"
+        }
+        "thread.group.set" => {
+            if cmd
+                .get("expectedGroup")
+                .is_some_and(|expected| *expected != thread["group"])
+            {
+                return Err("Thread group changed".into());
+            }
+            let group = cmd.get("group").ok_or("group is required")?;
+            thread["group"] = group.clone();
+            "thread.tags-updated"
+        }
+        "thread.tool-overrides.set" => {
+            let overrides = cmd
+                .get("toolOverrides")
+                .ok_or("toolOverrides is required")?;
+            thread["toolOverrides"] = overrides.clone();
+            "thread.tool-overrides-updated"
+        }
+        "thread.metadata.update" => {
+            metadata(thread, cmd, &now)?;
+            "thread.metadata-updated"
+        }
+        "thread.title.regeneration.complete" => {
+            if thread["titleRegeneration"]["requestId"] == cmd["requestId"]
+                && !cmd["requestId"].is_null()
+            {
+                if let Some(title) = cmd.get("title") {
+                    thread["title"] = title.clone();
+                    thread["titleRenamed"] = json!(false);
+                }
+                if let Some(outcome) = cmd.get("outcome") {
+                    let mut outcome = outcome.clone();
+                    outcome["requestId"] = cmd["requestId"].clone();
+                    outcome["completedAt"] = now.clone();
+                    thread["lastTitleRegeneration"] = outcome;
+                }
+                thread["titleRegeneration"] = Value::Null;
+                touch(thread);
+            }
+            "thread.metadata-updated"
+        }
+        "thread.runtime-mode.set" => {
+            required(cmd, "runtimeMode")?;
+            copy_field(thread, cmd, "runtimeMode");
+            touch(thread);
+            "thread.runtime-mode-updated"
+        }
+        "thread.interaction-mode.set" => {
+            required(cmd, "interactionMode")?;
+            copy_field(thread, cmd, "interactionMode");
+            touch(thread);
+            "thread.interaction-mode-updated"
+        }
+        "thread.model-selection.set" | "provider.switch" => {
+            let provider = required(&cmd["modelSelection"], "instanceId")?;
+            let switched =
+                thread["providerInstanceId"] != provider || cmd["type"] == "provider.switch";
+            thread["providerInstanceId"] = json!(provider);
+            copy_field(thread, cmd, "modelSelection");
+            if switched {
+                thread["activeProviderThreadId"] = Value::Null;
+            }
+            touch(thread);
+            if switched {
+                "thread.provider-switched"
+            } else {
+                "thread.model-selection-updated"
+            }
+        }
+        "thread.pull-request.link"
+        | "thread.pull-request.unlink"
+        | "thread.pull-request.watch"
+        | "thread.pull-request.sync"
+        | "thread.pull-request-link.sync" => {
+            update_pr(thread, cmd, &now)?;
+            if cmd["type"] == "thread.pull-request-link.sync" {
+                "thread.pull-request-link-updated"
+            } else {
+                "thread.pull-request-synced"
+            }
+        }
+        "thread.guest-share.close" => {
+            if !thread["guestShare"].is_null() {
+                thread["guestShare"] = Value::Null;
+                touch(thread);
+            }
+            "thread.guest-share-updated"
+        }
+        "thread.guest-message.dismiss" => {
+            let id = required(cmd, "guestMessageId")?;
+            let messages = thread["guestShare"]["messages"]
+                .as_array_mut()
+                .ok_or("Thread has no guest link")?;
+            let message = messages
+                .iter_mut()
+                .find(|message| message["id"] == id && message["status"] == "pending")
+                .ok_or("Guest message is no longer pending")?;
+            message["status"] = json!("dismissed");
+            if let Some(message) = message.as_object_mut() {
+                message.remove("attachments");
+            }
+            let mut retained = 0;
+            messages.reverse();
+            messages.retain(|message| {
+                if message["status"] == "pending" {
+                    return true;
+                }
+                retained += 1;
+                retained <= 20
+            });
+            messages.reverse();
+            touch(thread);
+            "thread.guest-share-updated"
+        }
+        "thread.issue.link" | "thread.issue.unlink" => {
+            update_issue(thread, cmd, &now, cmd["type"] == "thread.issue.link");
+            "thread.issue-synced"
+        }
+        _ => return Err("Command has no Rust handler".into()),
+    };
+    Ok(event)
+}
+
+pub(crate) fn sequence(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events WHERE aggregate_kind = 'project' OR (aggregate_kind = 'thread' AND application_event_version = 2)", [], |row| row.get(0))
+}
+
+pub(crate) fn lookup_receipt(
+    conn: &Connection,
+    command: &str,
+    kind: &str,
+    thread: &str,
+) -> Result<Option<i64>, String> {
+    let receipt: Option<(String, String, i64, String)> = conn.query_row(
+        "SELECT command_type, thread_id, result_sequence, status FROM orchestration_v2_command_receipts WHERE command_id = ?1",
+        [command], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional().map_err(sql)?;
+    match receipt {
+        Some((prior_kind, prior_thread, sequence, status)) => {
+            if prior_kind != kind || prior_thread != thread || status != "accepted" {
+                return Err("Command ID already in use".into());
+            }
+            Ok(Some(sequence))
+        }
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn receipt(
+    conn: &Connection,
+    command: &str,
+    kind: &str,
+    thread: &str,
+    now: &str,
+    sequence: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO orchestration_v2_command_receipts (command_id, thread_id, command_type, accepted_at, result_sequence, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'accepted')",
+        params![command, thread, kind, now, sequence],
+    ).map_err(sql)?;
+    Ok(())
+}
+
+pub(crate) fn epoch(value: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|date| date.timestamp_millis())
+}
+
+pub(crate) fn pending_guest(thread: &Value) -> bool {
+    thread["pendingGuestMessageCount"]
+        .as_u64()
+        .unwrap_or_default()
+        > 0
+        || crate::orchestration::list(&thread["guestShare"], "messages")
+            .iter()
+            .any(|message| message["status"] == "pending")
+}
+
+fn group_wake_time(
+    conn: &Connection,
+    thread: &Value,
+    group: &Value,
+    now: &str,
+) -> Result<Option<Value>, String> {
+    let Some(now) = epoch(&json!(now)) else {
+        return Ok(None);
+    };
+    if group["id"].is_null()
+        || thread["group"]["id"] == group["id"]
+        || !thread["archivedAt"].is_null()
+        || !thread["pinnedAt"].is_null()
+        || thread["settledOverride"] == "settled"
+        || !thread["settledAt"].is_null()
+        || epoch(&thread["snoozedUntil"]).is_some_and(|until| until > now)
+        || pending_guest(thread)
+    {
+        return Ok(None);
+    }
+    let id = required(thread, "id")?;
+    let needs_attention: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+             WHERE thread_id=?1 AND status='pending')
+         OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='queued')
+         OR COALESCE((SELECT status='failed' FROM orchestration_v2_projection_runs
+             WHERE thread_id=?1 ORDER BY ordinal DESC LIMIT 1),0)",
+        [id],|row| row.get(0),
+    ).map_err(sql)?;
+    if needs_attention {
+        return Ok(None);
+    }
+    let mut statement = conn.prepare(
+        "SELECT t.payload_json,
+            (SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),
+            (SELECT completed_at FROM orchestration_v2_projection_runs WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),
+            EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests r
+                WHERE r.thread_id=t.thread_id AND r.status='pending' AND
+                 (r.kind!='user_input' OR COALESCE(julianday(json_extract(r.payload_json,'$.createdAt')) >
+                    julianday(json_extract(t.payload_json,'$.snoozedAt')),1)))
+         FROM orchestration_v2_projection_threads t
+         WHERE t.thread_id!=?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL
+           AND json_extract(t.payload_json,'$.group.id')=?2
+           AND json_extract(t.payload_json,'$.settledOverride') IS NOT 'settled'
+           AND json_extract(t.payload_json,'$.settledAt') IS NULL",
+    ).map_err(sql)?;
+    let rows = statement
+        .query_map(params![id, group["id"].as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(sql)?;
+    let mut latest = None;
+    for row in rows {
+        let (raw, status, ended, request) = row.map_err(sql)?;
+        let member: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        let Some(until) = epoch(&member["snoozedUntil"]).filter(|until| *until > now) else {
+            return Ok(None);
+        };
+        let snoozed_at = epoch(&member["snoozedAt"]);
+        if request
+            || pending_guest(&member)
+            || (status.as_deref() == Some("failed")
+                && (snoozed_at.is_none() || epoch(&json!(ended)) > snoozed_at))
+            || crate::orchestration::list(&member, "pendingBackgroundTasks")
+                .iter()
+                .any(|task| {
+                    task["needsUserAction"] == true
+                        && (snoozed_at.is_none()
+                            || task["needsUserActionAt"].is_null()
+                            || epoch(&task["needsUserActionAt"]) > snoozed_at)
+                })
+        {
+            return Ok(None);
+        }
+        latest = Some(latest.map_or(until, |value: i64| value.max(until)));
+    }
+    Ok(latest.map(|time| json!(crate::auth::iso(time))))
+}
+
+impl Database {
+    pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
+        let kind = required(cmd, "type")?;
+        let id = required(cmd, "threadId")?;
+        let command = required(cmd, "commandId")?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        if let Some(sequence) = lookup_receipt(&tx, command, kind, id)? {
+            return Ok(sequence);
+        }
+        let raw: String = tx.query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+            [id], |row| row.get(0),
+        ).optional().map_err(sql)?.ok_or("Thread not found")?;
+        let original: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        let mut thread = original.clone();
+        if kind == "thread.pull-request.sync" {
+            let root: Option<String> = tx.query_row(
+                "SELECT workspace_root FROM projection_projects WHERE project_id=?1 AND deleted_at IS NULL",
+                [required(cmd,"projectId")?],|row| row.get(0),
+            ).optional().map_err(sql)?;
+            let sequence: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM orchestration_v2_events WHERE thread_id=?1",
+                [id],|row|row.get(0),
+            ).map_err(sql)?;
+            if root.as_deref() != cmd["expected"]["workspaceRoot"].as_str()
+                || root.is_none()
+                || !thread["archivedAt"].is_null()
+                || thread["projectId"] != cmd["projectId"]
+                || [
+                    "branch",
+                    "worktreePath",
+                    "linkedPullRequest",
+                    "branchPullRequest",
+                ]
+                .iter()
+                .any(|key| cmd["expected"][*key] != thread[*key])
+                || (cmd.get("linkedPullRequest").is_some()
+                    && cmd["snapshotSequence"]
+                        .as_i64()
+                        .is_none_or(|seen| seen < sequence))
+            {
+                return Err("Thread changed before pull request discovery".into());
+            }
+        }
+        if (kind == "thread.tool-overrides.set" && cmd["toolOverrides"] != thread["toolOverrides"])
+            || (matches!(kind, "thread.model-selection.set" | "provider.switch")
+                && cmd["modelSelection"] != thread["modelSelection"])
+        {
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND status IN ('preparing','starting','running','waiting'))
+                 OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                     WHERE thread_id=?1 AND status='pending')",
+                [id],|row| row.get(0),
+            ).map_err(sql)?;
+            if busy {
+                return Err("Selection can change once the thread's current work finishes".into());
+            }
+        }
+        let mut ignored = false;
+        if cmd["expectedEmpty"] == true || (kind == "thread.delete" && cmd["onlyIfUnused"] == true)
+        {
+            let used: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1)
+                    OR EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ?1)",
+                [id], |row| row.get(0),
+            ).map_err(sql)?;
+            if used && cmd["expectedEmpty"] == true {
+                return Err("Thread is no longer empty".into());
+            }
+            ignored = used;
+        }
+        if let Some(expected) = cmd["expectedLatestRunId"].as_str() {
+            let latest: Option<String> = tx.query_row(
+                "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+                [id], |row| row.get(0),
+            ).optional().map_err(sql)?;
+            if latest.as_deref() != Some(expected) {
+                return Err("Thread has a newer run".into());
+            }
+        }
+        if kind == "thread.snooze" {
+            let time = chrono::DateTime::parse_from_rfc3339(required(cmd, "snoozedUntil")?)
+                .map_err(|_| "Invalid snooze timestamp")?;
+            let current =
+                chrono::DateTime::parse_from_rfc3339(now).map_err(|_| "Invalid server time")?;
+            if time <= current {
+                return Err("Snooze wake time must be in the future".into());
+            }
+            if !thread["archivedAt"].is_null() {
+                return Err("Thread is archived".into());
+            }
+            let blocked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                     WHERE thread_id=?1 AND status='pending' AND kind!='user_input')
+                 OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r
+                     JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId')
+                     WHERE r.thread_id=?1 AND r.status='queued' AND json_extract(m.payload_json,'$.notification') IS NULL
+                     AND json_extract(m.payload_json,'$.delegatedCompletion') IS NULL
+                     AND json_extract(m.payload_json,'$.scheduledTaskId') IS NULL
+                     AND NOT (
+                        COALESCE(julianday(json_extract(?2,'$.resetAt')) > julianday(?3),0)
+                        AND EXISTS(SELECT 1 FROM (
+                            SELECT run_id,status,provider_instance_id FROM orchestration_v2_projection_runs
+                            WHERE thread_id=?1 AND json_extract(payload_json,'$.startedAt') IS NOT NULL
+                            ORDER BY ordinal DESC LIMIT 1
+                        ) latest WHERE latest.status='failed'
+                           AND latest.run_id=json_extract(?2,'$.runId')
+                           AND latest.provider_instance_id=r.provider_instance_id)
+                     ))",
+                params![id,thread["limitRecovery"].to_string(),now],|row| row.get(0),
+            ).map_err(sql)?;
+            if blocked {
+                return Err("Thread has a pending approval or queued run".into());
+            }
+        }
+        let unread_at = if kind == "thread.mark-unread" {
+            tx.query_row(
+                "SELECT MAX(completed_at) FROM orchestration_v2_projection_runs WHERE thread_id = ?1",
+                [id], |row| row.get::<_, Option<String>>(0),
+            ).map_err(sql)?.and_then(|date| chrono::DateTime::parse_from_rfc3339(&date).ok())
+                .map(|date| json!(crate::auth::iso(date.timestamp_millis().saturating_sub(1))))
+        } else {
+            None
+        };
+        if kind == "thread.mark-unread" && unread_at.is_none() {
+            return Err("Thread has no completed run to mark unread".into());
+        }
+        if kind == "thread.auto-settle" {
+            let recent_queued_wake: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='queued')
+                 AND COALESCE((SELECT ABS((julianday(?2)-julianday(completed_at))*86400)<120
+                     FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND json_extract(payload_json,'$.startedAt') IS NOT NULL
+                     ORDER BY ordinal DESC LIMIT 1),0)",
+                params![id,now], |row| row.get(0),
+            ).map_err(sql)?;
+            if recent_queued_wake {
+                return Err("Thread has a queued run that may still start".into());
+            }
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                    AND status IN ('preparing','starting','running','waiting'))
+                 OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                     WHERE thread_id=?1 AND status='pending')",
+                [id],|row| row.get(0),
+            ).map_err(sql)?;
+            if busy
+                || !thread["pinnedAt"].is_null()
+                || !thread["archivedAt"].is_null()
+                || !thread["autoSettleDisabledAt"].is_null()
+                || pending_guest(&thread)
+            {
+                return Err("Thread is no longer eligible for automatic settlement".into());
+            }
+        }
+        let group_wake = if kind == "thread.group.set" {
+            group_wake_time(&tx, &original, &cmd["group"], now)?
+        } else {
+            None
+        };
+        let event = if ignored {
+            "thread.deleted"
+        } else {
+            apply_metadata(&mut thread, cmd, now, unread_at)?
+        };
+        if let Some(until) = group_wake {
+            snooze(&mut thread, &until, &json!(now));
+        }
+        if matches!(
+            kind,
+            "thread.guest-message.dismiss" | "thread.guest-share.close"
+        ) {
+            crate::orchestration_attachments::cleanup_guest(
+                &tx,
+                id,
+                &original["guestShare"],
+                &thread["guestShare"],
+            )?;
+        }
+        if thread["modelSelection"] != original["modelSelection"]
+            && thread["modelSelection"].is_object()
+        {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_runs SET provider_instance_id=?2,
+                   payload_json=json_set(payload_json,'$.modelSelection',json(?3),'$.providerInstanceId',?2)
+                 WHERE thread_id=?1 AND status='queued'
+                    AND json_extract(payload_json,'$.rs3FollowsThreadSelection')=1",
+                params![id,thread["providerInstanceId"].as_str(),thread["modelSelection"].to_string()],
+            ).map_err(sql)?;
+        }
+        let sequence = if thread != original {
+            tx.execute(
+                "UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, archived_at = ?4,
+                    deleted_at = ?5, runtime_mode = ?6, interaction_mode = ?7, provider_instance_id = ?8,
+                    active_provider_thread_id = CASE WHEN ?9 THEN NULL ELSE active_provider_thread_id END,
+                    payload_json = ?10 WHERE thread_id = ?1",
+                params![id, thread["title"].as_str(), thread["updatedAt"].as_str(), thread["archivedAt"].as_str(),
+                    thread["deletedAt"].as_str(), thread["runtimeMode"].as_str(), thread["interactionMode"].as_str(),
+                    thread["providerInstanceId"].as_str(), event == "thread.provider-switched" || original["worktreePath"] != thread["worktreePath"], thread.to_string()],
+            ).map_err(sql)?;
+            let payload = match event {
+                "thread.visit-recorded" => {
+                    let mut payload = json!({"lastVisitedAt":thread["lastVisitedAt"]});
+                    copy_field(&mut payload, &thread, "opens");
+                    payload
+                }
+                "thread.pull-request-link-updated" => {
+                    crate::orchestration::list(&thread, "pullRequests")
+                        .iter()
+                        .find(|link| pr_key(link) == pr_key(cmd))
+                        .cloned()
+                        .ok_or("Pull request not found")?
+                }
+                _ => thread,
+            };
+            Database::append_thread_event(&tx, id, event, command, now, &payload).map_err(sql)?
+        } else {
+            sequence(&tx).map_err(sql)?
+        };
+        let sequence = if kind == "thread.metadata.update" && cmd["continuation"].is_object() {
+            let input = &cmd["continuation"];
+            let message = required(input, "messageId")?;
+            let raw: String = tx.query_row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",[id],|row|row.get(0)).map_err(sql)?;
+            let current: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+            let (sequence, _) = Database::insert_user_turn(
+                &tx, &current, id, message, input, command, "queued", now,
+            )?;
+            sequence
+        } else {
+            sequence
+        };
+        receipt(&tx, command, kind, id, now, sequence)?;
+        tx.commit().map_err(sql)?;
+        Ok(sequence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_promotes_settled_thread_and_clears_snooze() {
+        let mut thread = json!({"id":"thread", "settledOverride":"settled","settledAt":"then","snoozedUntil":"later"});
+        let event = apply_metadata(
+            &mut thread,
+            &json!({"type":"thread.pin","orderKey":"key"}),
+            "now",
+            None,
+        )
+        .unwrap();
+        assert_eq!(event, "thread.pinned");
+        assert_eq!(thread["settledOverride"], "active");
+        assert_eq!(thread["pinnedAt"], "now");
+        assert_eq!(thread["pinOrderKey"], "key");
+        assert_eq!(thread["lastSnoozeWakeAt"], "now");
+        assert!(thread["settledAt"].is_null() && thread["snoozedUntil"].is_null());
+    }
+
+    #[test]
+    fn pull_request_keys_unify_forge_aliases() {
+        let key =
+            |host, repository| pr_key(&json!({"host":host,"repository":repository,"number":5}));
+        assert_eq!(
+            key("source.tanstack.com", "@Org/Repo.private"),
+            key("source.tanstack.com", "org/repo")
+        );
+        assert_eq!(
+            key("altssh.gitlab.com", "org/subgroup/repo.git"),
+            key("gitlab.com", "org/subgroup/repo")
+        );
+        assert_eq!(
+            key("altssh.bitbucket.org", "org/repo.git"),
+            key("bitbucket.org", "org/repo")
+        );
+        assert_eq!(
+            key("ssh.dev.azure.com", "v3/org/project/repo.git"),
+            key("org.visualstudio.com", "project/_git/repo.git")
+        );
+    }
+
+    #[test]
+    fn pull_request_sync_rejects_stale_workspace_and_preserves_a_legacy_branch_link() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00.000Z";
+        db.mutate_project(
+            &json!({"type":"project.create","commandId":"project","projectId":"p",
+            "workspaceRoot":".","title":"Project"}),
+            now,
+        )
+        .unwrap();
+        let branch = json!({"projectId":"p","repository":"team/repo","number":1,"url":"https://git.cafe/team/repo/pull/1"});
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","branch":"main",
+            "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+            "updatedAt":now,"branchPullRequest":branch}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let mut sync = json!({"type":"thread.pull-request.sync","threadId":"t","commandId":"sync","projectId":"p",
+            "snapshotSequence":db.max_sequence(),"expected":{"workspaceRoot":"other","branch":"main",
+            "worktreePath":null,"linkedPullRequest":null,"branchPullRequest":branch},"branchPullRequest":branch});
+        assert!(db.thread_command(&sync, now).is_err());
+        sync["expected"]["workspaceRoot"] = json!(".");
+        db.thread_command(&sync, now).unwrap();
+        db.thread_command(
+            &json!({"type":"thread.pull-request.link","threadId":"t","commandId":"link",
+            "host":"git.cafe","repository":"team/repo","number":2,
+            "url":"https://git.cafe/team/repo/pull/2","source":"manual"}),
+            now,
+        )
+        .unwrap();
+        let thread = db.thread_payload("t").unwrap();
+        assert_eq!(
+            thread["pullRequests"][0]["url"],
+            "https://git.cafe/team/repo/pulls/1"
+        );
+        assert_eq!(
+            thread["pullRequests"][1]["url"],
+            "https://git.cafe/team/repo/pulls/2"
+        );
+    }
+
+    #[test]
+    fn joining_a_sleeping_group_inherits_its_latest_wake() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00.000Z";
+        let latest = "2026-01-02T10:00:00.000Z";
+        let group = json!({"id":"group","title":"Test group"});
+        for (id, until) in [
+            ("first", Some("2026-01-01T11:00:00.000Z")),
+            ("second", Some(latest)),
+            ("joining", None),
+        ] {
+            db.create_thread(&json!({"id":id,"projectId":"project","title":"Test",
+                "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+                "updatedAt":now,"group":until.map(|_|group.clone()),"snoozedUntil":until}),id,now).unwrap();
+        }
+        db.thread_command(&json!({"type":"thread.group.set","commandId":"join","threadId":"joining","group":group}),now).unwrap();
+        assert_eq!(
+            db.thread_payload("joining").unwrap()["snoozedUntil"],
+            latest
+        );
+    }
+
+    #[test]
+    fn metadata_checks_workspace_and_preserves_receipt_sequence() {
+        let db = Database::open_in_memory();
+        db.create_thread(&json!({"id":"thread","projectId":"project","title":"Old","providerInstanceId":"codex",
+            "runtimeMode":"full-access","interactionMode":"default","updatedAt":"2026-01-01","branch":"main"}), "create", "2026-01-01").unwrap();
+        let bad = json!({"type":"thread.metadata.update","commandId":"bad","threadId":"thread","title":"New","expectedBranch":"other"});
+        assert!(db.thread_command(&bad, "2026-01-02").is_err());
+        let good = json!({"type":"thread.metadata.update","commandId":"good","threadId":"thread","title":"New",
+            "expectedBranch":"main","branch":"topic"});
+        let sequence = db.thread_command(&good, "2026-01-02").unwrap();
+        assert_eq!(db.thread_command(&good, "2026-01-03").unwrap(), sequence);
+        let thread = db.thread_payload("thread").unwrap();
+        assert_eq!(thread["title"], "New");
+        assert_eq!(thread["branch"], "topic");
+        assert_eq!(thread["updatedAt"], "2026-01-02");
+    }
+}
