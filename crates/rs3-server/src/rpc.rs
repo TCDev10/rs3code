@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-enum Out {
+pub(crate) enum Out {
     Text(String),
     Close,
 }
@@ -85,10 +85,10 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
 
 /// Request ids are echoed back exactly as received (numbers stay numbers).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ReqId(String);
+pub(crate) struct ReqId(String);
 
 impl ReqId {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.0).unwrap_or(Value::Null)
     }
 }
@@ -100,18 +100,29 @@ fn request_id(m: &Value) -> Option<ReqId> {
     }
 }
 
-fn success(id: &ReqId, value: Value) -> Out {
+pub(crate) fn success(id: &ReqId, value: Value) -> Out {
     Out::Text(
         json!({ "_tag": "Exit", "requestId": id.json(), "exit": { "_tag": "Success", "value": value } })
             .to_string(),
     )
 }
 
-fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
+pub(crate) fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
     Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
 }
 
-fn defect(id: &ReqId, message: String) -> Out {
+pub(crate) fn fail(id: &ReqId, error: Value) -> Out {
+    Out::Text(
+        json!({
+            "_tag": "Exit",
+            "requestId": id.json(),
+            "exit": { "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] }
+        })
+        .to_string(),
+    )
+}
+
+pub(crate) fn defect(id: &ReqId, message: String) -> Out {
     Out::Text(
         json!({
             "_tag": "Exit",
@@ -302,9 +313,6 @@ fn handle_request(
         }
         "preview.list" => {
             let _ = tx.send(success(&id, json!({ "sessions": [], "serverEpoch": "rs3-server", "revision": 0 })));
-        }
-        "peerLinks.names" => {
-            let _ = tx.send(success(&id, json!({ "links": [] })));
         }
         "server.getProviderRuntimeModeLimits" => {
             let _ = tx.send(success(&id, json!({ "limits": [] })));
@@ -638,6 +646,9 @@ fn handle_request(
                 })],
             ));
             streams.insert(id, tokio::spawn(async {}));
+        }
+        other if crate::integrations::handles_rpc(other) => {
+            crate::integrations::handle_rpc(state, tx, streams, id, other, payload);
         }
         other if is_stream_method(other) => {
             // Unknown stream: send an empty first chunk is unsafe, so fail the

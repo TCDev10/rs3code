@@ -24,7 +24,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
-        .fallback(static_or_not_found)
+        .fallback(fallback)
         .with_state(state)
 }
 
@@ -349,7 +349,15 @@ async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap,
     }
 }
 
-async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+async fn fallback(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+    let path = percent_decode(req.uri().path());
+    if crate::integrations::handles_http(&path) {
+        return crate::integrations::http(state, req).await;
+    }
+    static_or_not_found(state, req.uri().clone()).await
+}
+
+async fn static_or_not_found(state: Arc<AppState>, uri: Uri) -> Response {
     let path = percent_decode(uri.path());
     if let Some((status, mime, bytes)) = crate::assets::serve(&state, &path) {
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
