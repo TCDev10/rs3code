@@ -14,6 +14,8 @@ pub struct Bootstrap {
     pub t3_home: String,
     #[serde(default)]
     pub desktop_bootstrap_token: Option<String>,
+    #[serde(default)]
+    pub desktop_readiness_secret: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -48,6 +50,9 @@ impl Bootstrap {
             host: default_host(),
             t3_home,
             desktop_bootstrap_token: std::env::var("RS3_BOOTSTRAP_TOKEN").ok(),
+            desktop_readiness_secret: std::env::var("RS3_DESKTOP_READINESS_SECRET")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         }
     }
 }
