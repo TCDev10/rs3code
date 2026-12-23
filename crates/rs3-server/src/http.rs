@@ -57,7 +57,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
         .merge(crate::orchestration_http::routes())
-        .route("/api/attachments/upload/{token}", post(crate::claude::attachment_upload))
+        .route("/api/attachments/upload/{*token}", post(attachment_upload))
         .fallback(static_or_not_found)
         .with_state(state)
 }
@@ -442,6 +442,37 @@ async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap,
             }
         }
         Err(message) => json_response(StatusCode::BAD_REQUEST, json!({ "error": message })),
+    }
+}
+
+async fn attachment_upload(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let kind = state
+        .auth
+        .verify_token(&token)
+        .and_then(|claims| claims.get("kind").and_then(Value::as_str).map(str::to_string));
+    if kind.as_deref() == Some("attachment-upload") {
+        let content_length = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let body = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let (status, detail) = crate::assets::store_upload(&state, &token, content_length, &body);
+        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if status == 204 {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            (code, detail).into_response()
+        }
+    } else {
+        crate::claude::attachment_upload(State(state), axum::extract::Path(token), request).await
     }
 }
 

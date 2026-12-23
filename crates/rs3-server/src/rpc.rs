@@ -385,9 +385,6 @@ fn handle_request(
             let _ = tx.send(chunk(&id, vec![Value::Null]));
             streams.insert(id, tokio::spawn(async {}));
         }
-        "workspace.taskFolder" => {
-            let _ = tx.send(success(&id, json!({ "taskFolder": null })));
-        }
         "subscribeDeviceState" => {
             let _ = tx.send(chunk(
                 &id,
@@ -524,6 +521,16 @@ fn handle_request(
         }
         "assets.createUrl" => {
             match crate::assets::create_url(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        method if crate::workspace_files::handles(method) => {
+            match crate::workspace_files::dispatch(state, method, &payload) {
                 Ok(v) => {
                     let _ = tx.send(success(&id, v));
                 }

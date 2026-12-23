@@ -73,6 +73,7 @@ mod triage;
 mod updates;
 mod usage;
 mod vcs;
+mod workspace_files;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -49,6 +49,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
 hex = "0.4"
 notify = "6"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+regex = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
