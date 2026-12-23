@@ -186,7 +186,20 @@ fn start_turn(
     let run_id = result.2.clone();
     let text = text.to_string();
     tokio::spawn(async move {
-        let outcome = run_codex(&state2, &thread_id2, &cwd, model.as_deref(), effort.as_deref(), &runtime_mode, native.as_deref(), &text).await;
+        let outcome = if crate::providers::thread_uses_other_provider(&state2, &thread_id2) {
+            crate::providers::run_provider_turn(
+                &state2,
+                &thread_id2,
+                &cwd,
+                model.as_deref(),
+                &runtime_mode,
+                native.as_deref(),
+                &text,
+            )
+            .await
+        } else {
+            run_codex(&state2, &thread_id2, &cwd, model.as_deref(), effort.as_deref(), &runtime_mode, native.as_deref(), &text).await
+        };
         let (reply, status) = match outcome {
             Ok(reply) => (reply, "completed"),
             Err(err) => (format!("Codex failed: {err}"), "failed"),

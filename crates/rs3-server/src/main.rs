@@ -10,6 +10,7 @@ mod bootstrap;
 mod db;
 mod discovered;
 mod http;
+mod providers;
 mod rpc;
 mod settings;
 mod state;
