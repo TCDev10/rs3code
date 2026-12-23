@@ -235,7 +235,10 @@ async fn ws_upgrade(
                 .await;
         });
     }
-    ws.on_upgrade(move |socket| rpc::handle_socket(state, socket))
+    let session_id = authenticate(&state, &headers)
+        .map(|s| s.session_id)
+        .unwrap_or_else(|| "local".into());
+    ws.on_upgrade(move |socket| rpc::handle_socket(state, socket, session_id))
 }
 
 pub fn find_static_dir() -> Option<PathBuf> {

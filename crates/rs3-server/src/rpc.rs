@@ -12,7 +12,7 @@ enum Out {
     Close,
 }
 
-pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
+pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, session_id: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
 
@@ -69,7 +69,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
                     eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
-                    handle_request(&state, &tx, &mut streams, id, &method, payload);
+                    handle_request(&state, &tx, &mut streams, id, &method, payload, &session_id);
                 }
                 _ => {}
             }
@@ -129,7 +129,12 @@ fn handle_request(
     id: ReqId,
     method: &str,
     payload: Value,
+    session_id: &str,
 ) {
+    if crate::providers::handles_rpc(method) {
+        dispatch_provider_rpc(state, tx, streams, id, method, payload, session_id);
+        return;
+    }
     match method {
         "server.probe" => {
             let _ = tx.send(success(&id, json!({ "serverTime": iso(crate::auth::now_ms()) })));
@@ -656,6 +661,98 @@ fn handle_request(
             ));
         }
     }
+}
+
+fn dispatch_provider_rpc(
+    state: &Arc<AppState>,
+    tx: &mpsc::UnboundedSender<Out>,
+    streams: &mut HashMap<ReqId, tokio::task::JoinHandle<()>>,
+    id: ReqId,
+    method: &str,
+    payload: Value,
+    session_id: &str,
+) {
+    let state = state.clone();
+    let tx = tx.clone();
+    let method = method.to_string();
+    let owner = session_id.to_string();
+    if method == "subscribeServerConfig"
+        || method == "provider.auth.subscribe"
+        || method == "provider.install.subscribe"
+        || method == "provider.chatgpt.handoff.subscribe"
+    {
+        let tx2 = tx.clone();
+        let id2 = id.clone();
+        let method2 = method.clone();
+        let handle = tokio::spawn(async move {
+            match crate::providers::dispatch(&state, &owner, &method2, payload).await {
+                Ok(crate::providers::RpcOut::Stream(first) | crate::providers::RpcOut::Value(first)) => {
+                    let chunk_value = if method2 == "subscribeServerConfig" {
+                        first
+                    } else {
+                        first
+                    };
+                    if tx2.send(chunk(&id2, vec![chunk_value])).is_err() {
+                        return;
+                    }
+                    if method2 == "subscribeServerConfig" {
+                        let mut settings = state.settings.changes.subscribe();
+                        let mut providers = state.providers.changes.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(settings) = settings.recv() => {
+                                    let event = json!({ "version": 1, "type": "settingsUpdated", "payload": { "settings": settings } });
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                Ok(_) = providers.recv() => {
+                                    let event = json!({ "version": 1, "type": "snapshot", "config": state.providers.server_config(&state).await });
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                else => break,
+                            }
+                        }
+                    } else if method2 == "provider.auth.subscribe" {
+                        let mut events = state.providers.manage.auth_events.subscribe();
+                        loop {
+                            match events.recv().await {
+                                Ok(event) => {
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    } else if method2 == "provider.install.subscribe" {
+                        let mut events = state.providers.manage.install_events.subscribe();
+                        loop {
+                            match events.recv().await {
+                                Ok(event) => {
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                Err(message) => {
+                    let _ = tx2.send(defect(&id2, message));
+                }
+            }
+        });
+        streams.insert(id, handle);
+        return;
+    }
+    tokio::spawn(async move {
+        match crate::providers::dispatch(&state, &owner, &method, payload).await {
+            Ok(crate::providers::RpcOut::Value(value) | crate::providers::RpcOut::Stream(value)) => {
+                let _ = tx.send(success(&id, value));
+            }
+            Err(message) => {
+                let _ = tx.send(defect(&id, message));
+            }
+        }
+    });
 }
 
 fn is_stream_method(method: &str) -> bool {
