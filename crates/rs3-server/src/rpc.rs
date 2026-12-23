@@ -329,9 +329,6 @@ fn handle_request(
         "worktreeSetup.cancel" => {
             let _ = tx.send(success(&id, json!({ "cancelled": false })));
         }
-        "workspace.taskFolder" => {
-            let _ = tx.send(success(&id, json!({ "taskFolder": null })));
-        }
         "subscribeDeviceState" => {
             let _ = tx.send(chunk(
                 &id,
@@ -535,6 +532,46 @@ fn handle_request(
         }
         "assets.createUrl" => {
             match crate::assets::create_url(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        "assets.persistChatAttachments" => {
+            match crate::assets::persist_chat_attachments(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        "attachments.createUploadUrl" => {
+            match crate::assets::create_upload_url(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        "attachments.delete" => {
+            match crate::assets::delete_attachment(state, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        method if crate::workspace_files::handles(method) => {
+            match crate::workspace_files::dispatch(state, method, &payload) {
                 Ok(v) => {
                     let _ = tx.send(success(&id, v));
                 }

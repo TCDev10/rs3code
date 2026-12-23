@@ -24,6 +24,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .route("/api/attachments/upload/{*token}", post(attachment_upload))
         .fallback(static_or_not_found)
         .with_state(state)
 }
@@ -346,6 +347,25 @@ async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap,
             }
         }
         Err(message) => json_response(StatusCode::BAD_REQUEST, json!({ "error": message })),
+    }
+}
+
+async fn attachment_upload(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let (status, detail) = crate::assets::store_upload(&state, &token, content_length, &body);
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == 204 {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (code, detail).into_response()
     }
 }
 
