@@ -24,11 +24,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .route("/api/attachments/upload/{token}", post(crate::claude::attachment_upload))
         .fallback(static_or_not_found)
         .with_state(state)
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     let mut res = (status, body.to_string()).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -211,13 +212,10 @@ async fn ws_upgrade(
     headers: HeaderMap,
     req: axum::extract::Request,
 ) -> Response {
-    let ticket_ok = query
-        .get("wsTicket")
-        .map(|t| state.auth.check_ticket(t))
-        .unwrap_or(false);
-    if !ticket_ok && authenticate(&state, &headers).is_none() {
+    let Some(owner) = query.get("wsTicket").and_then(|ticket| crate::claude::ticket_owner(&state, ticket))
+        .or_else(|| authenticate(&state, &headers).map(|session| session.session_id)) else {
         return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
-    }
+    };
     let protocol_ok = query.get("orchestrationProtocol").map(String::as_str) == Some("2");
     let (mut parts, body) = req.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
@@ -235,7 +233,7 @@ async fn ws_upgrade(
                 .await;
         });
     }
-    ws.on_upgrade(move |socket| rpc::handle_socket(state, socket))
+    ws.on_upgrade(move |socket| rpc::handle_socket(state, socket, owner))
 }
 
 pub fn find_static_dir() -> Option<PathBuf> {
@@ -351,6 +349,7 @@ async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap,
 
 async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = percent_decode(uri.path());
+    if let Some(response) = crate::claude::attachment_download(&state, &path).await { return response; }
     if let Some((status, mime, bytes)) = crate::assets::serve(&state, &path) {
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         return (code, [(header::CONTENT_TYPE, mime)], bytes).into_response();
