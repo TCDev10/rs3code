@@ -22,6 +22,7 @@ mod codex_store;
 #[path = "providers/claude.rs"]
 mod claude;
 mod db;
+mod devices;
 mod diagnostics;
 mod discovered;
 mod dpop;
@@ -57,6 +58,7 @@ mod orchestration_title;
 mod orchestration_wire;
 mod orchestration_work;
 mod orchestration_workspace;
+mod preview;
 mod project_clone;
 mod prompt_suggestions;
 mod providers;
@@ -75,6 +77,7 @@ mod triage;
 mod updates;
 mod usage;
 mod vcs;
+mod voice;
 mod workspace_files;
 
 use std::path::PathBuf;

@@ -270,13 +270,8 @@ fn handle_request(
                 dispatch_provider_rpc(state, tx, streams, id, method, payload, owner);
             }
         }
-        "preview.reportProfiles" => {
-            let _ = tx.send(success(&id, Value::Null));
-        }
-        "subscribePreviewEvents" => {
-            // Stay open without emitting: these streams only carry later changes.
-            streams.insert(id, tokio::spawn(async {}));
-        }
+        method if crate::preview::handle_rpc(state, tx, streams, id.clone(), method, payload.clone()) => {}
+        method if crate::devices::handle_rpc(state, tx, streams, id.clone(), method, payload.clone()) => {}
         "filesystem.browse" => {
             let partial = payload.get("partialPath").and_then(Value::as_str).unwrap_or("~");
             match browse_filesystem(partial, payload.get("cwd").and_then(Value::as_str)) {
@@ -356,9 +351,6 @@ fn handle_request(
                     let _ = tx.send(defect(&id, format!("cannot read {}: {e}", path.display())));
                 }
             }
-        }
-        "preview.list" => {
-            let _ = tx.send(success(&id, json!({ "sessions": [], "serverEpoch": "rs3-server", "revision": 0 })));
         }
         "peerLinks.names" => {
             let _ = tx.send(success(&id, json!({ "links": [] })));
@@ -466,23 +458,6 @@ fn handle_request(
                 }
             });
         }
-        "subscribeDeviceState" => {
-            let _ = tx.send(chunk(
-                &id,
-                vec![json!({
-                    "hostStatus": "disabled",
-                    "hostStatuses": {},
-                    "hosts": [],
-                    "devices": [],
-                    "sessions": [],
-                    "onboardingCompleted": false,
-                    "agentAccessEnabled": false,
-                    "hubBasePath": "",
-                    "revision": 0,
-                })],
-            ));
-            streams.insert(id, tokio::spawn(async {}));
-        }
         "subscribeDiscoveredLocalServers" => {
             let configured: Vec<String> = payload
                 .get("configuredUrls")
@@ -510,10 +485,6 @@ fn handle_request(
                 }
             });
             streams.insert(id, handle);
-        }
-        "subscribeHtmlPreviewTheme" => {
-            // Stay open without emitting until this area is implemented.
-            streams.insert(id, tokio::spawn(async {}));
         }
         "subscribeTerminalMetadata" => {
             let _ = tx.send(chunk(&id, vec![crate::terminal::metadata_snapshot(&state.terminals)]));

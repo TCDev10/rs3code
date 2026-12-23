@@ -36,6 +36,9 @@ pub struct AppState {
     pub scheduled_changes: tokio::sync::broadcast::Sender<Value>,
     pub prompt_suggestions: Arc<crate::prompt_suggestions::PromptSuggestions>,
     pub webhook_runtime: Arc<crate::scheduled_tasks::WebhookRuntime>,
+    pub preview: Arc<crate::preview::Preview>,
+    pub devices: Arc<crate::devices::Devices>,
+    pub voice: Arc<crate::voice::Voice>,
     config_template: Value,
     environment_template: Value,
 }
@@ -112,6 +115,9 @@ impl AppState {
             scheduled_changes: tokio::sync::broadcast::channel(64).0,
             prompt_suggestions: Arc::new(crate::prompt_suggestions::PromptSuggestions::new()),
             webhook_runtime: Arc::new(crate::scheduled_tasks::WebhookRuntime::new()),
+            preview: Arc::new(crate::preview::Preview::new()),
+            devices: Arc::new(crate::devices::Devices::new()),
+            voice: Arc::new(crate::voice::Voice::new()),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
