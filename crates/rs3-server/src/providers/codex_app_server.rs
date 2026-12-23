@@ -492,10 +492,11 @@ impl Actor {
         self.stopping = None;
         self.stream_flush = None;
         if let Some(turn) = self.turn.take() {
+            let run_id = turn.run["id"].as_str().map(str::to_owned);
             if status == "failed" {
                 let _ = self.set_hold(true, None);
             }
-            if let Some(run_id) = turn.run["id"].as_str() {
+            if let Some(run_id) = run_id.as_deref() {
                 let _ = crate::orchestration_checkpoints::capture(
                     &self.state,
                     &self.thread,
@@ -506,6 +507,15 @@ impl Actor {
             let _ = turn.finish(&self.state.db, status);
             self.session_status("ready");
             self.publish_current();
+            if status == "completed" {
+                if let Some(run_id) = run_id {
+                    crate::prompt_suggestions::sample_after_completed_turn(
+                        self.state.clone(),
+                        self.thread.clone(),
+                        run_id,
+                    );
+                }
+            }
         }
     }
 

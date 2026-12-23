@@ -32,6 +32,10 @@ pub struct AppState {
     pub core: crate::server_core::ServerCore,
     pub mcp_oauth: crate::mcp_oauth::McpOAuth,
     pub connect_keys: crate::connect::ConnectKeys,
+    /// Scheduled-task list snapshots, broadcast after every mutation or run.
+    pub scheduled_changes: tokio::sync::broadcast::Sender<Value>,
+    pub prompt_suggestions: Arc<crate::prompt_suggestions::PromptSuggestions>,
+    pub webhook_runtime: Arc<crate::scheduled_tasks::WebhookRuntime>,
     config_template: Value,
     environment_template: Value,
 }
@@ -105,6 +109,9 @@ impl AppState {
             core,
             mcp_oauth,
             connect_keys,
+            scheduled_changes: tokio::sync::broadcast::channel(64).0,
+            prompt_suggestions: Arc::new(crate::prompt_suggestions::PromptSuggestions::new()),
+            webhook_runtime: Arc::new(crate::scheduled_tasks::WebhookRuntime::new()),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }

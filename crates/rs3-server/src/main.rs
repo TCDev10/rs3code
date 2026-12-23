@@ -58,9 +58,11 @@ mod orchestration_wire;
 mod orchestration_work;
 mod orchestration_workspace;
 mod project_clone;
+mod prompt_suggestions;
 mod providers;
 mod rpc;
 mod rpc_out;
+mod scheduled_tasks;
 mod secrets;
 mod server_core;
 mod settings;
@@ -153,6 +155,8 @@ async fn run(bootstrap: bootstrap::Bootstrap) -> Result<(), String> {
             }
         });
     }
+    crate::scheduled_tasks::start_scheduler(app_state.clone());
+    crate::scheduled_tasks::recover_running(app_state.clone());
 
     let addr = format!("{}:{}", bootstrap.host, bootstrap.port);
     let listener = tokio::net::TcpListener::bind(&addr)

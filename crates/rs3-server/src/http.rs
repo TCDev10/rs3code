@@ -58,6 +58,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/mutate", post(projects_mutate))
         .merge(crate::orchestration_http::routes())
         .route("/api/attachments/upload/{*token}", post(attachment_upload))
+        .route(
+            "/api/hooks/{hook_id}/{token}",
+            get(crate::scheduled_tasks::handle_webhook)
+                .post(crate::scheduled_tasks::handle_webhook)
+                .put(crate::scheduled_tasks::handle_webhook)
+                .patch(crate::scheduled_tasks::handle_webhook),
+        )
         .fallback(static_or_not_found)
         .with_state(state)
 }

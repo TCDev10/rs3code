@@ -210,6 +210,7 @@ pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value
             sequence
         };
         claims.keep();
+        state.prompt_suggestions.clear(&thread_id);
         if input["generateTitle"] == true && prior.is_none() && !reused {
             crate::orchestration_title::generate(state, &thread_id, command, Some(&dispatch));
         }
@@ -268,6 +269,9 @@ pub async fn dispatch_command(state: &Arc<AppState>, incoming: &Value) -> Result
     };
     if result.is_ok() {
         claims.keep();
+        if kind == "message.dispatch" {
+            state.prompt_suggestions.clear(&thread_id);
+        }
         if kind == "thread.delete" {
             state.codex.retire(&thread_id);
         }
