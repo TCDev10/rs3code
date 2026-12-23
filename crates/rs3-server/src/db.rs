@@ -9,6 +9,62 @@ pub struct Database {
     conn: Mutex<Connection>,
 }
 
+#[derive(Clone, Debug)]
+pub struct AuthSessionRow {
+    pub session_id: String,
+    pub subject: String,
+    pub scopes: String,
+    pub method: String,
+    pub client_label: Option<String>,
+    pub client_ip_address: Option<String>,
+    pub client_user_agent: Option<String>,
+    pub client_device_type: String,
+    pub client_os: Option<String>,
+    pub client_browser: Option<String>,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub proof_key_thumbprint: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairingLinkRow {
+    pub id: String,
+    pub credential: String,
+    pub method: String,
+    pub scopes: String,
+    pub subject: String,
+    pub label: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+    pub proof_key_thumbprint: Option<String>,
+    pub requires_connect_approval: bool,
+    pub requested_client_json: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairingLinkStatus {
+    pub link: PairingLinkRow,
+    pub consumed_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub connect_approved: bool,
+}
+
+fn pairing_link_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairingLinkRow> {
+    Ok(PairingLinkRow {
+        id: r.get(0)?,
+        credential: r.get(1)?,
+        method: r.get(2)?,
+        scopes: r.get(3)?,
+        subject: r.get(4)?,
+        label: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+        proof_key_thumbprint: r.get(8)?,
+        requires_connect_approval: r.get::<_, i64>(9)? != 0,
+        requested_client_json: r.get(10)?,
+    })
+}
+
 impl Database {
     /// Opens <t3Home>/userdata/statev2.sqlite, the same file the TypeScript
     /// server uses. A missing or empty file gets the full current schema.
@@ -90,6 +146,355 @@ impl Database {
             None => true,
             Some(revoked_at) => revoked_at.is_none(),
         }
+    }
+
+    pub fn insert_auth_session(&self, row: &AuthSessionRow) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO auth_sessions (
+                session_id, subject, scopes, method, client_label, client_ip_address,
+                client_user_agent, client_device_type, client_os, client_browser,
+                issued_at, expires_at, proof_key_thumbprint
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                row.session_id,
+                row.subject,
+                row.scopes,
+                row.method,
+                row.client_label,
+                row.client_ip_address,
+                row.client_user_agent,
+                row.client_device_type,
+                row.client_os,
+                row.client_browser,
+                row.issued_at,
+                row.expires_at,
+                row.proof_key_thumbprint,
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn session_proof_key(&self, session_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT proof_key_thumbprint FROM auth_sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    pub fn revoke_session(&self, session_id: &str, revoked_at: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+            params![session_id, revoked_at],
+        )
+        .map(|n| n > 0)
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_sessions_except(&self, session_id: &str, revoked_at: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id <> ?1 AND revoked_at IS NULL",
+            params![session_id, revoked_at],
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_sessions_by_proof_key(
+        &self,
+        proof_key_thumbprint: &str,
+        revoked_at: &str,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?2 WHERE proof_key_thumbprint = ?1 AND revoked_at IS NULL",
+            params![proof_key_thumbprint, revoked_at],
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn replace_active_sessions_for_subject_method(
+        &self,
+        subject: &str,
+        method: &str,
+        revoked_at: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?3 WHERE subject = ?1 AND method = ?2 AND revoked_at IS NULL",
+            params![subject, method, revoked_at],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn insert_pairing_link(&self, row: &PairingLinkRow) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO auth_pairing_links (
+                id, credential, method, scopes, subject, label, created_at, expires_at,
+                proof_key_thumbprint, requires_connect_approval
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.id,
+                row.credential,
+                row.method,
+                row.scopes,
+                row.subject,
+                row.label,
+                row.created_at,
+                row.expires_at,
+                row.proof_key_thumbprint,
+                if row.requires_connect_approval { 1 } else { 0 },
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn consume_pairing_link(
+        &self,
+        credential: &str,
+        proof_key_thumbprint: Option<&str>,
+        requested_scopes: Option<&[String]>,
+        required_scopes: Option<&[String]>,
+        allowed_subject: Option<&str>,
+        now: &str,
+    ) -> Result<Option<PairingLinkRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let requested_json = requested_scopes
+            .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "[]".into()))
+            .unwrap_or_else(|| "[]".into());
+        let required_json = required_scopes
+            .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "[]".into()))
+            .unwrap_or_else(|| "[]".into());
+        let requested_flag = if requested_scopes.is_some() { 1 } else { 0 };
+        let mut stmt = conn
+            .prepare(
+                "UPDATE auth_pairing_links
+                 SET consumed_at = ?1
+                 WHERE credential = ?2
+                   AND revoked_at IS NULL
+                   AND consumed_at IS NULL
+                   AND expires_at > ?1
+                   AND (
+                     subject NOT LIKE 'mcp-approval:%'
+                     OR subject = ?3
+                   )
+                   AND (
+                     proof_key_thumbprint IS NULL
+                     OR proof_key_thumbprint = ?4
+                   )
+                   AND (
+                     requires_connect_approval = 0
+                     OR proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices)
+                   )
+                   AND (?5 = 0 OR EXISTS (
+                     SELECT 1 FROM json_each(?6) AS requested
+                     WHERE requested.value IN (SELECT value FROM json_each(auth_pairing_links.scopes))
+                   ))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM json_each(?7) AS required
+                     WHERE required.value NOT IN (SELECT value FROM json_each(auth_pairing_links.scopes))
+                   )
+                 RETURNING id, credential, method, scopes, subject, label, created_at, expires_at,
+                           proof_key_thumbprint, requires_connect_approval, requested_client_json",
+            )
+            .map_err(|e| e.to_string())?;
+        let row = stmt
+            .query_row(
+                params![
+                    now,
+                    credential,
+                    allowed_subject,
+                    proof_key_thumbprint,
+                    requested_flag,
+                    requested_json,
+                    required_json,
+                ],
+                pairing_link_from_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    pub fn pairing_link_by_credential(&self, credential: &str) -> Result<Option<PairingLinkStatus>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, credential, method, scopes, subject, label, created_at, expires_at,
+                    proof_key_thumbprint, requires_connect_approval, requested_client_json,
+                    consumed_at, revoked_at,
+                    EXISTS (
+                      SELECT 1 FROM auth_connect_devices
+                      WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
+                    )
+             FROM auth_pairing_links WHERE credential = ?1",
+            params![credential],
+            |r| {
+                Ok(PairingLinkStatus {
+                    link: pairing_link_from_row(r)?,
+                    consumed_at: r.get(11)?,
+                    revoked_at: r.get(12)?,
+                    connect_approved: r.get::<_, i64>(13)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_pairing_link(&self, id: &str, revoked_at: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_pairing_links SET revoked_at = ?2
+             WHERE id = ?1 AND revoked_at IS NULL AND consumed_at IS NULL",
+            params![id, revoked_at],
+        )
+        .map(|n| n > 0)
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn record_connect_request_client(&self, pairing_link_id: &str, client_json: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_pairing_links SET requested_client_json = ?2 WHERE id = ?1",
+            params![pairing_link_id, client_json],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn approve_connect_request(&self, pairing_link_id: &str, approved_at: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let thumb: Option<String> = conn
+            .query_row(
+                "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
+                 SELECT proof_key_thumbprint, requested_client_json, ?2
+                 FROM auth_pairing_links
+                 WHERE id = ?1
+                   AND requires_connect_approval = 1
+                   AND proof_key_thumbprint IS NOT NULL
+                   AND revoked_at IS NULL
+                   AND consumed_at IS NULL
+                   AND expires_at > ?2
+                 ON CONFLICT (proof_key_thumbprint) DO UPDATE
+                   SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)
+                 RETURNING proof_key_thumbprint",
+                params![pairing_link_id, approved_at],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(thumb.is_some())
+    }
+
+    pub fn trust_connect_device(
+        &self,
+        proof_key_thumbprint: &str,
+        client_json: Option<&str>,
+        approved_at: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (proof_key_thumbprint) DO UPDATE
+               SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
+            params![proof_key_thumbprint, client_json, approved_at],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn is_connect_device_trusted(&self, proof_key_thumbprint: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
+            params![proof_key_thumbprint],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub fn find_pending_connect(&self, proof_key_thumbprint: &str, now: &str) -> Option<(String, String)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, credential FROM auth_pairing_links
+             WHERE proof_key_thumbprint = ?1
+               AND requires_connect_approval = 1
+               AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?2
+             ORDER BY created_at DESC LIMIT 1",
+            params![proof_key_thumbprint, now],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn revoke_connect_device(&self, proof_key_thumbprint: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?1",
+            params![proof_key_thumbprint],
+        )
+        .map(|n| n > 0)
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_connect_devices_except(&self, keep: Option<&str>) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        match keep {
+            Some(keep) => conn.execute(
+                "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint <> ?1",
+                params![keep],
+            ),
+            None => conn.execute("DELETE FROM auth_connect_devices", []),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn revoke_unspent_links_by_proof_key(
+        &self,
+        proof_key_thumbprint: Option<&str>,
+        keep_proof_key_thumbprint: Option<&str>,
+        include_unbound: bool,
+        revoked_at: &str,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE auth_pairing_links
+             SET revoked_at = ?1
+             WHERE revoked_at IS NULL
+               AND consumed_at IS NULL
+               AND (
+                 (
+                   proof_key_thumbprint IS NOT NULL
+                   AND (?2 IS NULL OR proof_key_thumbprint = ?2)
+                   AND proof_key_thumbprint IS NOT ?3
+                 )
+                 OR (proof_key_thumbprint IS NULL AND ?4 = 1)
+               )",
+            params![
+                revoked_at,
+                proof_key_thumbprint,
+                keep_proof_key_thumbprint,
+                if include_unbound { 1 } else { 0 },
+            ],
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn environment_id(&self, t3_home: &Path) -> String {
