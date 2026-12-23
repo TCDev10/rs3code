@@ -223,6 +223,10 @@ impl Database {
                  WHERE thread_id=?1 AND status='pending' ORDER BY created_at ASC LIMIT 1",
                 params![thread_id], |r| r.get::<_,String>(0),
             ).optional().ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok());
+            let has_plan: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_plans WHERE thread_id=?1 AND kind='proposed_plan' AND status='active')",
+                params![thread_id], |r| r.get(0),
+            ).unwrap_or(false);
             let Some(obj) = v.as_object_mut() else { continue; };
             let (run_id, status, completed, requested) = latest.as_ref()
                 .map(|(id,status,completed,requested)| (Some(id), status.as_str(), completed.as_ref(), Some(requested)))
@@ -242,7 +246,7 @@ impl Database {
                 "text":message["text"].as_str().unwrap_or_default().chars().take(240).collect::<String>(),
             }))));
             obj.insert("latestUserMessageAt".into(), json!(latest_user));
-            obj.entry("hasActionableProposedPlan".to_string()).or_insert(json!(false));
+            obj.insert("hasActionableProposedPlan".into(), json!(has_plan));
             obj.insert("itemCount".into(), json!(item_count));
             obj.insert("visibleItemCount".into(), json!(item_count));
             for key in ["branch", "worktreePath", "forkedFrom", "activeProviderThreadId", "archivedAt", "settledOverride", "settledAt", "deletedAt"] {

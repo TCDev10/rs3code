@@ -163,11 +163,10 @@ fn handle_request(
                 vec![json!({ "version": 1, "type": "snapshot", "config": state.server_config() })],
             ));
             let mut changes = state.settings.changes.subscribe();
-            let tx2 = tx.clone();
-            let id2 = id.clone();
+            let mut catalog = state.codex.catalog.changes.subscribe();
+            let (state, tx2, id2) = (state.clone(), tx.clone(), id.clone());
             let handle = tokio::spawn(async move {
-                while let Ok(settings) = changes.recv().await {
-                    let event = json!({ "version": 1, "type": "settingsUpdated", "payload": { "settings": settings } });
+                while let Some(event) = crate::codex_catalog::config_change(&state, &mut changes, &mut catalog).await {
                     if tx2.send(chunk(&id2, vec![event])).is_err() {
                         break;
                     }
@@ -176,20 +175,11 @@ fn handle_request(
             streams.insert(id, handle);
         }
         "server.refreshProviders" => {
-            // Providers are served from the cached statuses; no live checks yet.
-            let providers = if payload.get("modelCatalogOnly").and_then(Value::as_bool) == Some(true)
-                || payload.get("limitsOnly").and_then(Value::as_bool) == Some(true)
-                || payload.get("omitProviders").and_then(Value::as_bool) == Some(true)
-            {
-                json!([])
-            } else {
-                state
-                    .server_config()
-                    .get("providers")
-                    .cloned()
-                    .unwrap_or_else(|| json!([]))
-            };
-            let _ = tx.send(success(&id, json!({ "providers": providers })));
+            let (state, tx) = (state.clone(), tx.clone());
+            tokio::spawn(async move {
+                let result = crate::codex_catalog::refresh(&state, &payload).await;
+                let _ = tx.send(success(&id, result));
+            });
         }
         "preview.reportProfiles" => {
             let _ = tx.send(success(&id, Value::Null));
@@ -543,6 +533,7 @@ fn handle_request(
         }
         "orchestration.subscribeThread" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let mut changes = state.thread_changes.subscribe();
             match state.db.thread_projection(&thread_id) {
                 Some(projection) => {
                     let _ = tx.send(chunk(
@@ -556,7 +547,6 @@ fn handle_request(
                     if payload.get("requestCompletionMarker").and_then(Value::as_bool) == Some(true) {
                         let _ = tx.send(chunk(&id, vec![json!({ "kind": "synchronized" })]));
                     }
-                    let mut changes = state.thread_changes.subscribe();
                     let tx2 = tx.clone();
                     let id2 = id.clone();
                     let handle = tokio::spawn(async move {
@@ -602,9 +592,27 @@ fn handle_request(
             crate::orchestration_work::subscribe_command_output(state, tx, streams, id, payload);
         }
         "orchestration.forceStopThread" => {
-            let _ = tx.send(match crate::orchestration_runs::force_stop(state, &payload) {
-                Ok(value) => success(&id, value),
-                Err(message) => failure(&id, crate::orchestration::query_error(method, &payload, message)),
+            let (state, tx) = (state.clone(), tx.clone());
+            let method = method.to_string();
+            tokio::spawn(async move {
+                let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let codex = state.db.thread_payload(thread_id).is_some_and(|thread| {
+                    crate::codex_app_server::is_codex(
+                        &state,
+                        thread["providerInstanceId"].as_str().unwrap_or(""),
+                    )
+                });
+                let result = if codex {
+                    crate::codex_app_server::force_stop(&state, &payload).await
+                } else {
+                    crate::orchestration_runs::force_stop(&state, &payload)
+                };
+                let _ = tx.send(match result {
+                    Ok(value) => success(&id, value),
+                    Err(message) => {
+                        failure(&id, crate::orchestration::query_error(&method, &payload, message))
+                    }
+                });
             });
         }
         "orchestration.searchThreadStream" => {

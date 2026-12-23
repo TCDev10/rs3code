@@ -9,6 +9,14 @@ mod auth;
 mod bootstrap;
 mod codex_session;
 mod claude_session;
+#[path = "providers/codex_app_server.rs"]
+mod codex_app_server;
+#[path = "providers/codex_catalog.rs"]
+mod codex_catalog;
+#[path = "providers/codex_projection.rs"]
+mod codex_projection;
+#[path = "providers/codex_store.rs"]
+mod codex_store;
 mod db;
 mod discovered;
 mod http;

@@ -46,7 +46,7 @@ pub(crate) fn thread_cwd(state: &AppState, thread: &Value) -> String {
 }
 
 /// Handles orchestration.launchThread. Returns the RPC result.
-pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, String> {
+pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, String> {
     use crate::orchestration::{list, required};
     use crate::orchestration_commands::lookup_receipt;
     use sha2::{Digest, Sha256};
@@ -56,15 +56,32 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
     let command = required(input, "commandId")?;
     let project = required(input, "projectId")?;
     let project_record = state.db.project(project).ok_or("Project not found")?;
-    let model = input
-        .get("modelSelection")
-        .ok_or("modelSelection is required")?;
+    let default_model = json!({ "instanceId": "codex", "model": "gpt-6-luna" });
+    let model = input.get("modelSelection").unwrap_or(&default_model);
     let provider = required(model, "instanceId")?;
     crate::orchestration::assert_provider_enabled(state, project, provider)?;
     required(model, "model")?;
-    let title = required(input, "title")?;
-    let runtime = required(input, "runtimeMode")?;
-    let interaction = required(input, "interactionMode")?;
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("New thread");
+    let runtime = input
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("full-access");
+    let interaction = input
+        .get("interactionMode")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("default");
+    let default_strategy = json!({ "type": "root" });
+    let workspace_strategy = input
+        .get("workspaceStrategy")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&default_strategy);
+    let codex = crate::codex_app_server::is_codex(state, provider);
     if let Some(message) = input.get("initialMessage") {
         if message["text"].as_str().is_none() {
             return Err("Initial message text is required".into());
@@ -86,7 +103,9 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         if dispatch["messageId"].is_null() {
             dispatch["messageId"] = json!(format!("{thread_id}:{command}:initial-message"));
         }
-        dispatch["dispatchMode"] = json!({"type":"queue_after_active"});
+        if !codex {
+            dispatch["dispatchMode"] = json!({"type":"queue_after_active"});
+        }
         dispatch
     });
     if initial.as_ref().is_some_and(|message| {
@@ -98,7 +117,11 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         return Err("Uploaded attachments need a thread id at launch.".into());
     }
     let claims = if let Some(dispatch) = initial.as_mut() {
-        crate::orchestration_attachments::command(state, dispatch)?
+        if codex {
+            Default::default()
+        } else {
+            crate::orchestration_attachments::command(state, dispatch)?
+        }
     } else {
         Default::default()
     };
@@ -141,13 +164,13 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
             state,
             &thread_id,
             &project_record,
-            &input["workspaceStrategy"],
+            workspace_strategy,
         )?;
         let mut thread = json!({
             "createdBy": "user",
             "creationSource": input.get("creationSource").cloned().unwrap_or(json!("web")),
             "id": thread_id, "projectId": project, "title": title,
-            "providerInstanceId": provider, "modelSelection": model,
+            "providerInstanceId": provider, "modelSelection": model.clone(),
             "runtimeMode":runtime, "interactionMode":interaction,
             "branch":workspace.branch, "worktreePath":workspace.path, "rs3TrackedWorktrees":workspace.tracked, "activeProviderThreadId":null,
             "lineage": { "parentThreadId": null, "relationshipToParent": null, "rootThreadId": thread_id },
@@ -165,14 +188,23 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
         if input["generateTitle"] == true && initial.is_some() {
             thread["titleRegeneration"] = json!({"requestId":command,"startedAt":now});
         }
-        state
-            .db
-            .create_launched_thread(&thread, command, &now, initial.as_ref())?
+        state.db.create_launched_thread(
+            &thread,
+            command,
+            &now,
+            if codex { None } else { initial.as_ref() },
+        )?
     };
+    drop(_launch);
     if let Some(dispatch) = initial {
-        sequence = crate::orchestration_runs::dispatch_message(state, &dispatch)?;
+        sequence = if codex {
+            crate::codex_app_server::dispatch(state, &dispatch).await?
+        } else {
+            let sequence = crate::orchestration_runs::dispatch_message(state, &dispatch)?;
+            crate::orchestration_runs::activate_queued(state, &thread_id)?;
+            sequence
+        };
         claims.keep();
-        crate::orchestration_runs::activate_queued(state, &thread_id)?;
         if input["generateTitle"] == true && prior.is_none() && !reused {
             crate::orchestration_title::generate(state, &thread_id, command, Some(&dispatch));
         }
@@ -190,7 +222,7 @@ pub fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value, Stri
 }
 
 /// Handles orchestration.dispatchCommand.
-pub fn dispatch_command(state: &Arc<AppState>, incoming: &Value) -> Result<Value, String> {
+pub async fn dispatch_command(state: &Arc<AppState>, incoming: &Value) -> Result<Value, String> {
     let mut normalized = incoming.clone();
     crate::orchestration_guest::attribute(state, &mut normalized)?;
     if normalized["type"] == "message.dispatch" {
@@ -199,13 +231,44 @@ pub fn dispatch_command(state: &Arc<AppState>, incoming: &Value) -> Result<Value
             return Err("Delegated result delivery is managed by the server".into());
         }
     }
-    let claims = crate::orchestration_attachments::command(state, &mut normalized)?;
-    let result = dispatch_claimed(state, &normalized);
+    let kind = normalized
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let thread_id = normalized
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let codex = crate::codex_app_server::handles(&kind)
+        && state.db.thread_payload(&thread_id).is_some_and(|thread| {
+            crate::codex_app_server::is_codex(
+                state,
+                thread["providerInstanceId"].as_str().unwrap_or(""),
+            )
+        });
+    let claims = if codex && matches!(kind.as_str(), "message.dispatch" | "queued-run.edit") {
+        Default::default()
+    } else {
+        crate::orchestration_attachments::command(state, &mut normalized)?
+    };
+    let result = if kind == "thread.create" {
+        create_from_command(state, &normalized).await
+    } else if codex {
+        let sequence = crate::codex_app_server::dispatch(state, &normalized).await?;
+        Ok(json!({ "sequence": sequence }))
+    } else {
+        dispatch_claimed(state, &normalized)
+    };
     if result.is_ok() {
         claims.keep();
+        if kind == "thread.delete" {
+            state.codex.retire(&thread_id);
+        }
         if matches!(
-            normalized["type"].as_str(),
-            Some("thread.guest-message.dismiss" | "thread.guest-share.close" | "queued-run.edit")
+            kind.as_str(),
+            "thread.guest-message.dismiss" | "thread.guest-share.close" | "queued-run.edit"
         ) {
             let _ = crate::orchestration_attachments::drain_cleanup(state);
         }
@@ -231,7 +294,7 @@ fn dispatch_claimed(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String>
         return Ok(json!({"sequence":sequence}));
     }
     if kind == "thread.create" {
-        return create_from_command(state, cmd);
+        return Err("thread.create must be handled asynchronously".into());
     }
     let thread_id = cmd
         .get("threadId")
@@ -281,14 +344,14 @@ fn dispatch_claimed(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String>
     Ok(json!({ "sequence": sequence }))
 }
 
-fn create_from_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String> {
+async fn create_from_command(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String> {
     let mut launch = cmd.clone();
     launch["workspaceStrategy"] = if cmd["worktreePath"].is_null() {
         json!({"type":"root", "branch":cmd["branch"]})
     } else {
         json!({"type":"existing_worktree", "branch":cmd["branch"], "worktreePath":cmd["worktreePath"]})
     };
-    let result = launch_thread(state, &launch)?;
+    let result = launch_thread(state, &launch).await?;
     Ok(json!({"sequence":result["sequence"]}))
 }
 

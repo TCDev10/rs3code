@@ -295,12 +295,14 @@ pub(crate) fn command_rpc(
     use crate::rpc::{failure, success};
     let state = std::sync::Arc::clone(state);
     let tx = tx.clone();
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let reply = if launch {
             crate::threads::launch_thread(&state, &input)
+                .await
                 .map_err(|message| launch_error(&input, message))
         } else {
             crate::threads::dispatch_command(&state, &input)
+                .await
                 .map_err(|message| dispatch_error(&input, message))
         };
         let _ = tx.send(match reply {

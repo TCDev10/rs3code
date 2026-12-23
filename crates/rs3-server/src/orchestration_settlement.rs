@@ -132,7 +132,8 @@ fn sweep(state: &Arc<AppState>) {
         let command = json!({"type":"thread.auto-settle","threadId":id,
             "commandId":format!("rs3:settle:{}",uuid::Uuid::new_v4()),
             "snapshotAt":thread["updatedAt"],"settledAt":crate::auth::iso(activity)});
-        let _ = crate::threads::dispatch_command(state, &command);
+        let _ = tokio::runtime::Handle::current()
+            .block_on(crate::threads::dispatch_command(state, &command));
     }
 }
 
