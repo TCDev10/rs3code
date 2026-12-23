@@ -7,9 +7,13 @@
 mod assets;
 mod auth;
 mod bootstrap;
+mod connect;
 mod db;
 mod discovered;
+mod dpop;
 mod http;
+mod http_auth;
+mod mcp_oauth;
 mod rpc;
 mod settings;
 mod state;

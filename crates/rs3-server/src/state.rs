@@ -24,6 +24,8 @@ pub struct AppState {
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub terminals: Arc<crate::terminal::Terminals>,
+    pub mcp_oauth: crate::mcp_oauth::McpOAuth,
+    pub connect_keys: crate::connect::ConnectKeys,
     config_template: Value,
     environment_template: Value,
 }
@@ -66,6 +68,8 @@ impl AppState {
         static_dir: Option<PathBuf>,
     ) -> Self {
         let environment_id = db.environment_id(&t3_home);
+        let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&t3_home).expect("mcp oauth key");
+        let connect_keys = crate::connect::ConnectKeys::load(&t3_home).expect("connect signing key");
         Self {
             bootstrap,
             t3_home,
@@ -78,6 +82,8 @@ impl AppState {
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             terminals: Arc::new(crate::terminal::Terminals::new()),
+            mcp_oauth,
+            connect_keys,
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }

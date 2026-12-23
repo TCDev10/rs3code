@@ -19,8 +19,35 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/.well-known/t3/environment", get(environment))
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
-        .route("/oauth/token", post(oauth_token))
-        .route("/api/auth/websocket-ticket", post(websocket_ticket))
+        .route("/oauth/token", post(crate::http_auth::oauth_token))
+        .route("/api/auth/websocket-ticket", post(crate::http_auth::websocket_ticket))
+        .route("/api/auth/websocket-ticket/{use}", post(crate::http_auth::websocket_ticket_for))
+        .route("/api/auth/pairing-token", post(crate::http_auth::pairing_token))
+        .route("/api/auth/pairing-links/revoke", post(crate::http_auth::revoke_pairing_link))
+        .route("/api/auth/clients/revoke", post(crate::http_auth::revoke_client))
+        .route("/api/auth/clients/revoke-others", post(crate::http_auth::revoke_other_clients))
+        .route("/api/auth/connect-devices/approve", post(crate::http_auth::approve_connect_device))
+        .route("/api/auth/connect-devices/revoke", post(crate::http_auth::revoke_connect_device))
+        .route("/.well-known/oauth-protected-resource", get(crate::http_auth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/mcp", get(crate::http_auth::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(crate::http_auth::authorization_server))
+        .route("/oauth/mcp/register", post(crate::http_auth::mcp_register))
+        .route("/oauth/mcp/authorize", get(crate::http_auth::mcp_authorize))
+        .route("/oauth/mcp/approval", post(crate::http_auth::mcp_approval))
+        .route("/oauth/mcp/decision", post(crate::http_auth::mcp_decision))
+        .route("/oauth/mcp/token", post(crate::http_auth::mcp_token))
+        .route("/oauth/mcp/revoke", post(crate::http_auth::mcp_revoke))
+        .route("/api/connect/link-proof", post(crate::http_auth::connect_link_proof))
+        .route("/api/connect/relay-config", post(crate::http_auth::connect_relay_config))
+        .route("/api/connect/link-state", get(crate::http_auth::connect_link_state))
+        .route("/api/connect/reachability", post(crate::http_auth::connect_reachability))
+        .route("/api/connect/unlink", post(crate::http_auth::connect_unlink))
+        .route("/api/connect/preferences", post(crate::http_auth::connect_preferences))
+        .route("/api/connect/live-activity-preference", post(crate::http_auth::connect_live_activity))
+        .route("/api/t3-connect/health", post(crate::http_auth::t3_connect_health))
+        .route("/api/t3-connect/mint-credential", post(crate::http_auth::t3_connect_mint))
+        .route("/api/peer-link/client-pairing", post(crate::http_auth::peer_client_pairing))
+        .route("/callback", get(crate::http_auth::callback))
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
@@ -28,7 +55,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub fn json_response(status: StatusCode, body: Value) -> Response {
     let mut res = (status, body.to_string()).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -56,6 +83,9 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Session> {
     if let Some(authz) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(token) = authz.strip_prefix("Bearer ").or_else(|| authz.strip_prefix("DPoP ")) {
             if let Some(s) = state.auth.session_from_token(token.trim(), &state.db) {
+                if s.subject == crate::auth::MCP_CLIENT_SUBJECT {
+                    return None;
+                }
                 return Some(s);
             }
         }
@@ -102,13 +132,19 @@ async fn browser_session(State(state): State<Arc<AppState>>, body: String) -> Re
         .ok()
         .and_then(|v| v.get("credential").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
-    if !state.auth.check_bootstrap(&credential) {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({ "error": "invalid_credential" }),
-        );
-    }
-    let (session, token) = state.auth.new_session("browser-session-cookie");
+    let (session, token) = if state.auth.check_bootstrap(&credential) {
+        state.auth.new_session("browser-session-cookie")
+    } else {
+        match crate::http_auth::consume_pairing_for_browser(&state, &credential) {
+            Some(issued) => issued,
+            None => {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": "invalid_credential" }),
+                );
+            }
+        }
+    };
     record_session(&state, &session);
     let mut res = json_response(
         StatusCode::OK,
@@ -137,7 +173,7 @@ async fn browser_session(State(state): State<Arc<AppState>>, body: String) -> Re
     res
 }
 
-fn form_decode(input: &str) -> HashMap<String, String> {
+pub fn form_decode(input: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for pair in input.split('&') {
         if pair.is_empty() {
@@ -167,43 +203,6 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn oauth_token(State(state): State<Arc<AppState>>, body: String) -> Response {
-    let form = if body.trim_start().starts_with('{') {
-        serde_json::from_str::<HashMap<String, String>>(&body).unwrap_or_default()
-    } else {
-        form_decode(&body)
-    };
-    let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
-    if grant != "urn:ietf:params:oauth:grant-type:token-exchange" {
-        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "unsupported_grant_type" }));
-    }
-    let subject = form.get("subject_token").map(String::as_str).unwrap_or("");
-    if !state.auth.check_bootstrap(subject) {
-        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
-    }
-    let (session, token) = state.auth.new_session("bearer-access-token");
-    record_session(&state, &session);
-    json_response(
-        StatusCode::OK,
-        json!({
-            "access_token": token,
-            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-            "token_type": "Bearer",
-            "expires_in": SESSION_TTL_MS / 1000 - 1,
-            "scope": PERMISSIONS.join(" "),
-        }),
-    )
-}
-
-async fn websocket_ticket(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    match authenticate(&state, &headers) {
-        Some(session) => {
-            let (ticket, exp) = state.auth.issue_ticket(&session.session_id);
-            json_response(StatusCode::OK, json!({ "ticket": ticket, "expiresAt": iso(exp) }))
-        }
-        None => json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })),
-    }
-}
 
 async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
