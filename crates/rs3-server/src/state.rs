@@ -28,6 +28,7 @@ pub struct AppState {
     pub codex: crate::codex_app_server::Sessions,
     pub claude: crate::claude::Claude,
     pub providers: Arc<crate::providers::ProviderHub>,
+    pub core: crate::server_core::ServerCore,
     config_template: Value,
     environment_template: Value,
 }
@@ -78,6 +79,7 @@ impl AppState {
         if db.claude_recover().is_err() {
             eprintln!("[rs3-server] could not settle Claude runs from the previous process");
         }
+        let core = crate::server_core::ServerCore::new(&t3_home).expect("server core");
         Self {
             bootstrap,
             t3_home,
@@ -94,6 +96,7 @@ impl AppState {
             codex: Default::default(),
             claude: crate::claude::Claude::new(),
             providers: Arc::new(crate::providers::ProviderHub::new()),
+            core,
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
@@ -158,9 +161,8 @@ impl AppState {
         cfg["settings"] = self.settings.current();
         cfg["cwd"] = json!(Self::path_string(&cwd));
         cfg["hostname"] = json!(hostname());
-        cfg["keybindingsConfigPath"] = json!(Self::path_string(
-            &self.t3_home.join("userdata").join("keybindings.json")
-        ));
+        cfg["keybindings"] = self.core.keybindings.resolved();
+        cfg["keybindingsConfigPath"] = json!(self.core.keybindings.config_path());
         cfg["scratchWorkspaceRoot"] =
             json!(Self::path_string(&self.t3_home.join("scratch-workspaces")));
         cfg["newProjectsRoot"] = json!(format!(
@@ -255,12 +257,10 @@ impl AppState {
         }
         crate::codex_catalog::apply(self, &mut cfg);
         if let Some(obs) = cfg.get_mut("observability").and_then(Value::as_object_mut) {
-            let logs = self
-                .t3_home
-                .parent()
-                .map(|p| p.join("logs"))
-                .unwrap_or_else(|| self.t3_home.join("logs"));
-            obs.insert("logsDirectoryPath".into(), json!(Self::path_string(&logs)));
+            obs.insert(
+                "logsDirectoryPath".into(),
+                json!(Self::path_string(&self.t3_home.join("userdata").join("logs"))),
+            );
         }
         self.claude.merge_config(&mut cfg);
         cfg

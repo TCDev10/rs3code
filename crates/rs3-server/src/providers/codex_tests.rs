@@ -37,6 +37,7 @@ impl TestHome {
                 host: "127.0.0.1".into(),
                 t3_home: self.0.to_string_lossy().into(),
                 desktop_bootstrap_token: None,
+                desktop_readiness_secret: None,
             },
             self.0.clone(),
             Database::open_in_memory(),

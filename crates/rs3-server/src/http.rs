@@ -20,6 +20,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     crate::orchestration_settlement::start(&state);
     Router::new()
         .route("/.well-known/t3/environment", get(environment))
+        .route("/.well-known/t3/desktop-readiness", get(desktop_readiness))
+        .route("/api/observability/v1/traces", post(otlp_traces))
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
         .route("/oauth/token", post(oauth_token))
@@ -44,6 +46,92 @@ pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
 
 async fn environment(State(state): State<Arc<AppState>>) -> Response {
     json_response(StatusCode::OK, state.environment())
+}
+
+async fn desktop_readiness(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    match crate::server_core::desktop_readiness_response(&state.bootstrap, query.get("challenge").map(String::as_str)) {
+        Some(proof) => proof.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+const OTLP_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+async fn otlp_traces(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let Some(session) = authenticate(&state, &headers) else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "_tag": "EnvironmentAuthInvalidError",
+                "code": "auth_invalid",
+                "reason": "missing_credential",
+                "traceId": "rs3-otlp",
+            }),
+        );
+    };
+    if !state.db.session_has_scope(&session.session_id, "orchestration:operate") {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "_tag": "EnvironmentScopeRequiredError",
+                "code": "insufficient_scope",
+                "requiredScope": "orchestration:operate",
+                "traceId": "rs3-otlp",
+            }),
+        );
+    }
+    let decoded = match decode_otlp_body(&headers, &body) {
+        Ok(bytes) => bytes,
+        Err(OtlpBodyError::TooLarge) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(OtlpBodyError::Invalid) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Ok(json) = serde_json::from_slice::<Value>(&decoded) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let state2 = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::server_core::record_and_forward_traces(&state2, &json);
+    })
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+enum OtlpBodyError {
+    TooLarge,
+    Invalid,
+}
+
+fn decode_otlp_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, OtlpBodyError> {
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if encoding.eq_ignore_ascii_case("gzip") {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(body);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > OTLP_MAX_BODY_BYTES {
+                        return Err(OtlpBodyError::TooLarge);
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(_) => return Err(OtlpBodyError::Invalid),
+            }
+        }
+        return Ok(out);
+    }
+    if body.len() > OTLP_MAX_BODY_BYTES {
+        return Err(OtlpBodyError::TooLarge);
+    }
+    Ok(body.to_vec())
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -100,6 +188,7 @@ fn record_session(state: &AppState, session: &Session) {
     ) {
         eprintln!("[rs3-server] failed to store session: {err}");
     }
+    state.core.notify_auth();
 }
 
 async fn browser_session(State(state): State<Arc<AppState>>, body: String) -> Response {

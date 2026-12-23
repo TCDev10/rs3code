@@ -7,6 +7,7 @@
 mod assets;
 mod auth;
 mod bootstrap;
+mod cloud;
 mod codex_session;
 mod claude_session;
 #[path = "providers/codex_app_server.rs"]
@@ -20,8 +21,11 @@ mod codex_store;
 #[path = "providers/claude.rs"]
 mod claude;
 mod db;
+mod diagnostics;
 mod discovered;
 mod http;
+mod keybindings;
+mod maintenance;
 mod orchestration;
 mod orchestration_attachments;
 mod orchestration_checkpoints;
@@ -47,10 +51,16 @@ mod orchestration_work;
 mod orchestration_workspace;
 mod providers;
 mod rpc;
+mod secrets;
+mod server_core;
 mod settings;
 mod state;
 mod terminal;
 mod threads;
+mod tools;
+mod triage;
+mod updates;
+mod usage;
 mod vcs;
 
 use std::path::PathBuf;
@@ -121,6 +131,16 @@ async fn run(bootstrap: bootstrap::Bootstrap) -> Result<(), String> {
         settings,
         static_dir,
     ));
+    crate::server_core::publish_startup_lifecycle(&app_state);
+    {
+        let sampler = app_state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let _ = sampler.core.diagnostics.refresh();
+            }
+        });
+    }
 
     let addr = format!("{}:{}", bootstrap.host, bootstrap.port);
     let listener = tokio::net::TcpListener::bind(&addr)

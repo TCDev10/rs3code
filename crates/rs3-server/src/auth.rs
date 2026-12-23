@@ -198,6 +198,10 @@ impl Auth {
 
     /// Accepts tickets issued by this process, and signed websocket tokens
     /// issued by a previous run with the same signing key.
+    pub fn check_ticket(&self, ticket: &str) -> bool {
+        self.ticket_session_id(ticket).is_some()
+    }
+
     pub fn ticket_session_id(&self, ticket: &str) -> Option<String> {
         if let Some(t) = self.tickets.lock().unwrap().get(ticket) {
             return (t.expires_at_ms > now_ms()).then(|| t.session_id.clone());

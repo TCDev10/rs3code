@@ -26,6 +26,7 @@ fn test_state() -> (Arc<AppState>, PathBuf) {
         host: "127.0.0.1".into(),
         t3_home: home.to_string_lossy().into_owned(),
         desktop_bootstrap_token: None,
+        desktop_readiness_secret: None,
     };
     let state = Arc::new(AppState::new(bootstrap, home.clone(), db, auth, settings, None));
     (state, home)

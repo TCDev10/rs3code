@@ -68,7 +68,12 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, owner: Strin
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    handle_request(&state, &tx, &mut streams, id, &owner, &method, payload);
+                    if method == "secrets.answerRequest" || method == "server.checkSecretSource" {
+                        eprintln!("[rs3-server] rpc request {}: {method}", id.0);
+                    } else {
+                        eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
+                    }
+                    handle_request(&state, &tx, &mut streams, id, &owner, &method, payload, &owner);
                 }
                 _ => {}
             }
@@ -87,7 +92,7 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, owner: Strin
 pub(crate) struct ReqId(String);
 
 impl ReqId {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.0).unwrap_or(Value::Null)
     }
 }
@@ -126,6 +131,17 @@ pub(crate) fn defect(id: &ReqId, message: String) -> Out {
     )
 }
 
+pub(crate) fn fail(id: &ReqId, error: Value) -> Out {
+    Out::Text(
+        json!({
+            "_tag": "Exit",
+            "requestId": id.json(),
+            "exit": { "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] }
+        })
+        .to_string(),
+    )
+}
+
 fn handle_request(
     state: &Arc<AppState>,
     tx: &mpsc::UnboundedSender<Out>,
@@ -134,7 +150,13 @@ fn handle_request(
     owner: &str,
     method: &str,
     payload: Value,
+    session_id: &str,
 ) {
+    if crate::server_core::handles(method) {
+        let rpc_client_id = id.0.clone();
+        crate::server_core::handle(state, tx, streams, id, method, payload, session_id, &rpc_client_id);
+        return;
+    }
     match method {
         "server.probe" => {
             let _ = tx.send(success(&id, json!({ "serverTime": iso(crate::auth::now_ms()) })));
@@ -157,9 +179,6 @@ fn handle_request(
             let settings = state.settings.apply_patch(&patch);
             let _ = tx.send(success(&id, settings));
         }
-        "server.reportClientActivity" => {
-            let _ = tx.send(success(&id, Value::Null));
-        }
         "orchestration.subscribeShell" => {
             crate::orchestration_shell::subscribe(state,tx,streams,id,payload);
         }
@@ -173,6 +192,7 @@ fn handle_request(
             let mut catalog = state.codex.catalog.changes.subscribe();
             let mut claude = state.claude.subscribe_providers();
             let mut others = state.providers.changes.subscribe();
+            let mut keybindings = state.core.keybindings.changes.subscribe();
             let (state, tx2, id2) = (state.clone(), tx.clone(), id.clone());
             let handle = tokio::spawn(async move {
                 if state.providers.try_snapshots().map(|s| s.is_empty()).unwrap_or(true) {
@@ -209,6 +229,18 @@ fn handle_request(
                                         break;
                                     }
                                 }
+                                Err(_) => break,
+                            }
+                        }
+                        change = keybindings.recv() => {
+                            match change {
+                                Ok(payload) => {
+                                    let event = json!({ "version": 1, "type": "keybindingsUpdated", "payload": payload });
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                 Err(_) => break,
                             }
                         }
@@ -273,7 +305,7 @@ fn handle_request(
         "preview.reportProfiles" => {
             let _ = tx.send(success(&id, Value::Null));
         }
-        "subscribePreviewEvents" | "subscribeProjectClones" | "subscribeAuthAccess" => {
+        "subscribePreviewEvents" | "subscribeProjectClones" => {
             // Stay open without emitting: these streams only carry later changes.
             streams.insert(id, tokio::spawn(async {}));
         }
@@ -713,22 +745,6 @@ fn handle_request(
         "orchestration.searchThreadStream" => {
             crate::orchestration_search::subscribe(state,tx,streams,id,payload);
         }
-        "subscribeServerLifecycle" => {
-            let _ = tx.send(chunk(
-                &id,
-                vec![json!({
-                    "version": 1,
-                    "sequence": 1,
-                    "type": "welcome",
-                    "payload": {
-                        "environment": state.environment(),
-                        "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()),
-                        "projectName": "rs3code",
-                    }
-                })],
-            ));
-            streams.insert(id, tokio::spawn(async {}));
-        }
         other if crate::providers::handles_rpc(other) => {
             dispatch_provider_rpc(state, tx, streams, id, other, payload, owner);
         }
@@ -848,6 +864,13 @@ fn is_stream_method(method: &str) -> bool {
         || method.contains(".subscribe")
         || method.ends_with(".attach")
         || method.ends_with(".observe")
+        || matches!(
+            method,
+            "server.updateServerWithProgress"
+                | "server.getStorageCleanupReport"
+                | "server.getDatabaseStorage"
+                | "cloud.installRelayClient"
+        )
 }
 
 fn home_dir() -> std::path::PathBuf {
