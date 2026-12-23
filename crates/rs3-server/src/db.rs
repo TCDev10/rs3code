@@ -840,6 +840,261 @@ impl Database {
         .ok()
         .flatten()
     }
+
+    pub fn linked_pull_request_threads(&self, host: &str, repository: &str, number: i64) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT t.thread_id, t.project_id, t.title, t.archived_at,
+                    (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+                      OR json_extract(t.payload_json, '$.settledOverride') IS 'settled') AS settled
+             FROM orchestration_v2_projection_threads AS t
+             JOIN json_each(t.payload_json, '$.pullRequests') AS link
+             WHERE t.deleted_at IS NULL
+               AND lower(json_extract(link.value, '$.host')) = lower(?1)
+               AND lower(json_extract(link.value, '$.repository')) = lower(?2)
+               AND json_extract(link.value, '$.number') = ?3
+               AND json_extract(link.value, '$.source') != 'stack-dismissed'
+             ORDER BY t.updated_at DESC, t.thread_id ASC",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![host, repository, number], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "projectId": r.get::<_, String>(1)?,
+                "title": r.get::<_, String>(2)?,
+                "archivedAt": r.get::<_, Option<String>>(3)?,
+                "settled": r.get::<_, i64>(4)? != 0,
+            }))
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    pub fn linked_issue_threads(&self, tracker: &str, host: &str, scope: &str, key: &str) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT t.thread_id, t.project_id, t.title, t.archived_at,
+                    (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+                      OR json_extract(t.payload_json, '$.settledOverride') IS 'settled') AS settled
+             FROM orchestration_v2_projection_threads AS t
+             JOIN json_each(t.payload_json, '$.issues') AS link
+             WHERE t.deleted_at IS NULL
+               AND json_extract(link.value, '$.tracker') = ?1
+               AND lower(json_extract(link.value, '$.host')) = lower(?2)
+               AND lower(json_extract(link.value, '$.scope')) = lower(?3)
+               AND json_extract(link.value, '$.key') = ?4
+             ORDER BY t.updated_at DESC, t.thread_id ASC",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![tracker, host, scope, key], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "projectId": r.get::<_, String>(1)?,
+                "title": r.get::<_, String>(2)?,
+                "archivedAt": r.get::<_, Option<String>>(3)?,
+                "settled": r.get::<_, i64>(4)? != 0,
+            }))
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    pub fn files_viewed(
+        &self,
+        provider: &str,
+        host: &str,
+        repository: &str,
+        number: i64,
+        viewer: &str,
+    ) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT path FROM pull_request_files_viewed
+             WHERE provider = ?1 AND host = ?2 AND repository = ?3 AND number = ?4 AND viewer = ?5",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![provider, host, repository, number, viewer], |r| {
+            Ok(json!({ "path": r.get::<_, String>(0)?, "state": "viewed" }))
+        }) {
+            out.extend(rows.flatten());
+        }
+        out
+    }
+
+    pub fn set_file_viewed(
+        &self,
+        provider: &str,
+        host: &str,
+        repository: &str,
+        number: i64,
+        viewer: &str,
+        path: &str,
+        viewed: bool,
+        revision: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        if viewed {
+            conn.execute(
+                "INSERT OR REPLACE INTO pull_request_files_viewed
+                 (provider, host, repository, number, viewer, path, revision, viewed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    provider,
+                    host,
+                    repository,
+                    number,
+                    viewer,
+                    path,
+                    revision,
+                    crate::auth::iso(crate::auth::now_ms())
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "DELETE FROM pull_request_files_viewed
+                 WHERE provider = ?1 AND host = ?2 AND repository = ?3 AND number = ?4 AND viewer = ?5 AND path = ?6",
+                params![provider, host, repository, number, viewer, path],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn review_guide(&self, host: &str, repository: &str, number: i64) -> Option<Value> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT guide_json FROM pull_request_review_guides WHERE host = ?1 AND repository = ?2 AND number = ?3",
+            params![host, repository, number],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn put_review_guide(
+        &self,
+        host: &str,
+        repository: &str,
+        number: i64,
+        guide: &Value,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO pull_request_review_guides (host, repository, number, guide_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![host, repository, number, guide.to_string()],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn issue_tracker_binding(&self, project_id: &str) -> Option<Value> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT tracker, scope, additional_scopes, account_id FROM issue_tracker_bindings WHERE project_id = ?1",
+            params![project_id],
+            |r| {
+                let additional: String = r.get(2)?;
+                let mut v = json!({
+                    "tracker": r.get::<_, String>(0)?,
+                    "scope": r.get::<_, String>(1)?,
+                });
+                let extra: Value = serde_json::from_str(&additional).unwrap_or(json!([]));
+                if extra.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    v["additionalScopes"] = extra;
+                }
+                if let Some(account) = r.get::<_, Option<String>>(3)? {
+                    v["accountId"] = json!(account);
+                }
+                Ok(v)
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn issue_tracker_bindings(&self) -> Vec<(String, Value)> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare("SELECT project_id FROM issue_tracker_bindings") else {
+            return out;
+        };
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .ok()
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        drop(stmt);
+        drop(conn);
+        for id in ids {
+            if let Some(binding) = self.issue_tracker_binding(&id) {
+                out.push((id, binding));
+            }
+        }
+        out
+    }
+
+    pub fn bind_issue_tracker(&self, project_id: &str, binding: &Value) -> Result<(), String> {
+        let tracker = binding.get("tracker").and_then(Value::as_str).unwrap_or("");
+        let scope = binding.get("scope").and_then(Value::as_str).unwrap_or("");
+        if tracker.is_empty() || scope.is_empty() {
+            return Err("binding requires tracker and scope".into());
+        }
+        let additional = binding
+            .get("additionalScopes")
+            .cloned()
+            .unwrap_or(json!([]))
+            .to_string();
+        let account = binding.get("accountId").and_then(Value::as_str);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO issue_tracker_bindings
+             (project_id, tracker, scope, updated_at, additional_scopes, account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                project_id,
+                tracker,
+                scope,
+                crate::auth::iso(crate::auth::now_ms()),
+                additional,
+                account
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn unbind_issue_tracker(&self, project_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM issue_tracker_bindings WHERE project_id = ?1",
+            params![project_id],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn clear_issue_tracker_bindings(&self, tracker: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM issue_tracker_bindings WHERE tracker = ?1",
+            params![tracker],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

@@ -533,6 +533,87 @@ fn handle_request(
             let _ = state.vcs_refresh.send(());
             let _ = tx.send(success(&id, Value::Null));
         }
+        method if crate::review::is_method(method) => {
+            match crate::review::handle(state, method, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        method if crate::pull_requests::is_stream(method) && method == "pullRequests.subscribeRefreshes" => {
+            let scoped = payload.get("scoped").and_then(Value::as_bool) == Some(true);
+            let first = if scoped {
+                json!({ "revision": 0, "streamId": state.environment_id })
+            } else {
+                json!(0)
+            };
+            let _ = tx.send(chunk(&id, vec![first]));
+            let mut refresh = state.pull_request_refresh.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match refresh.recv().await {
+                        Ok(event) => {
+                            let value = if scoped {
+                                event
+                            } else {
+                                event.get("revision").cloned().unwrap_or(json!(0))
+                            };
+                            if tx2.send(chunk(&id2, vec![value])).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+            streams.insert(id, handle);
+        }
+        "pullRequests.subscribeLinkedThreadRefreshes" => {
+            let _ = tx.send(chunk(&id, vec![json!(0)]));
+            let mut refresh = state.linked_thread_refresh.subscribe();
+            let tx2 = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match refresh.recv().await {
+                        Ok(event) => {
+                            if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+            streams.insert(id, handle);
+        }
+        method if crate::pull_requests::is_method(method) => {
+            match crate::pull_requests::handle(state, method, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
+        method if crate::issues::is_method(method) => {
+            match crate::issues::handle(state, method, &payload) {
+                Ok(v) => {
+                    let _ = tx.send(success(&id, v));
+                }
+                Err(e) => {
+                    let _ = tx.send(defect(&id, e));
+                }
+            }
+        }
         "assets.createUrl" => {
             match crate::assets::create_url(state, &payload) {
                 Ok(v) => {
