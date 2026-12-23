@@ -25,6 +25,10 @@ pub struct AppState {
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub turns: crate::orchestration_runs::Turns,
     pub git: Arc<crate::git_runtime::GitRuntime>,
+    /// Pull request refresh events for subscribeRefreshes.
+    pub pull_request_refresh: tokio::sync::broadcast::Sender<Value>,
+    /// Linked-thread refresh ticks for pullRequests.subscribeLinkedThreadRefreshes.
+    pub linked_thread_refresh: tokio::sync::broadcast::Sender<Value>,
     pub terminals: Arc<crate::terminal::Terminals>,
     pub codex: crate::codex_app_server::Sessions,
     pub claude: crate::claude::Claude,
@@ -105,6 +109,8 @@ impl AppState {
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             turns: crate::orchestration_runs::Turns::default(),
             git: Arc::new(crate::git_runtime::GitRuntime::new()),
+            pull_request_refresh: tokio::sync::broadcast::channel(64).0,
+            linked_thread_refresh: tokio::sync::broadcast::channel(64).0,
             terminals: Arc::new(crate::terminal::Terminals::new()),
             codex: Default::default(),
             claude: crate::claude::Claude::new(),

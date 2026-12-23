@@ -70,6 +70,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/voice/synthesis/audio", get(crate::voice::synthesis_audio))
         .route("/api/voice/{*rest}", any(crate::voice::http))
         .route("/api/device-hub/{*rest}", any(crate::devices::hub))
+        .route("/api/pull-requests/diff", post(pull_requests_diff))
         .fallback(static_or_not_found)
         .with_state(state)
 }
@@ -485,6 +486,24 @@ async fn attachment_upload(
         }
     } else {
         crate::claude::attachment_upload(State(state), axum::extract::Path(token), request).await
+    }
+}
+
+async fn pull_requests_diff(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" })),
+    };
+    match crate::pull_requests::diff_http(&state, &payload) {
+        Ok(v) => json_response(StatusCode::OK, v),
+        Err(message) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": message })),
     }
 }
 
