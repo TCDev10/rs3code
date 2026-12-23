@@ -969,6 +969,15 @@ impl Database {
         ).optional().ok().flatten()
     }
 
+    pub fn remember_native_thread(&self, thread_id: &str, native: &str) {
+        let conn = self.conn.lock().unwrap();
+        let native_ref = format!("rs3-native:{native}");
+        let _ = conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?2, payload_json=json_set(payload_json,'$.activeProviderThreadId',?2) WHERE thread_id=?1",
+            params![thread_id, native_ref],
+        );
+    }
+
     pub fn set_native_thread_id(&self, thread_id: &str, run: &str, native: &str, cwd:&str) {
         let mut conn = self.conn.lock().unwrap();
         let Ok(tx)=conn.transaction() else { return; };

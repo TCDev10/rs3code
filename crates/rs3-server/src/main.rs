@@ -45,6 +45,7 @@ mod orchestration_title;
 mod orchestration_wire;
 mod orchestration_work;
 mod orchestration_workspace;
+mod providers;
 mod rpc;
 mod settings;
 mod state;

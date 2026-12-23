@@ -27,6 +27,7 @@ pub struct AppState {
     pub terminals: Arc<crate::terminal::Terminals>,
     pub codex: crate::codex_app_server::Sessions,
     pub claude: crate::claude::Claude,
+    pub providers: Arc<crate::providers::ProviderHub>,
     config_template: Value,
     environment_template: Value,
 }
@@ -92,6 +93,7 @@ impl AppState {
             terminals: Arc::new(crate::terminal::Terminals::new()),
             codex: Default::default(),
             claude: crate::claude::Claude::new(),
+            providers: Arc::new(crate::providers::ProviderHub::new()),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
@@ -125,6 +127,27 @@ impl AppState {
     }
 
     pub fn server_config(&self) -> Value {
+        let mut cfg = self.server_config_base();
+        if let Ok(snapshots) = self.providers.try_snapshots() {
+            if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
+                for provider in providers {
+                    let Some(id) = provider.get("instanceId").and_then(Value::as_str) else { continue };
+                    if let Some(live) = snapshots.get(id) {
+                        if let Some(obj) = provider.as_object_mut() {
+                            for key in ["enabled", "installed", "version", "status", "auth", "checkedAt", "message", "models", "slashCommands", "skills"] {
+                                if let Some(v) = live.get(key) {
+                                    obj.insert(key.to_string(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
+    pub fn server_config_base(&self) -> Value {
         let mut cfg = self.config_template.clone();
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))

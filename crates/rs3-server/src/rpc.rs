@@ -141,7 +141,13 @@ fn handle_request(
         }
         "server.getConfig" => {
             crate::claude::Claude::ensure_probed(state);
-            let _ = tx.send(success(&id, state.server_config()));
+            let (state, tx, id) = (state.clone(), tx.clone(), id.clone());
+            tokio::spawn(async move {
+                if state.providers.try_snapshots().map(|s| s.is_empty()).unwrap_or(true) {
+                    state.providers.refresh_all(&state).await;
+                }
+                let _ = tx.send(success(&id, state.server_config()));
+            });
         }
         "server.getSettings" => {
             let _ = tx.send(success(&id, state.settings.current()));
@@ -166,8 +172,16 @@ fn handle_request(
             let mut changes = state.settings.changes.subscribe();
             let mut catalog = state.codex.catalog.changes.subscribe();
             let mut claude = state.claude.subscribe_providers();
+            let mut others = state.providers.changes.subscribe();
             let (state, tx2, id2) = (state.clone(), tx.clone(), id.clone());
             let handle = tokio::spawn(async move {
+                if state.providers.try_snapshots().map(|s| s.is_empty()).unwrap_or(true) {
+                    state.providers.refresh_all(&state).await;
+                    let event = json!({"version":1,"type":"providerStatuses","payload":{"providers":state.server_config()["providers"]}});
+                    if tx2.send(chunk(&id2, vec![event])).is_err() {
+                        return;
+                    }
+                }
                 loop {
                     tokio::select! {
                         event = crate::codex_catalog::config_change(&state, &mut changes, &mut catalog) => {
@@ -187,6 +201,17 @@ fn handle_request(
                                 Err(_) => break,
                             }
                         }
+                        change = others.recv() => {
+                            match change {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    let event = json!({"version":1,"type":"providerStatuses","payload":{"providers":state.server_config()["providers"]}});
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
             });
@@ -196,6 +221,11 @@ fn handle_request(
             let (state, tx) = (state.clone(), tx.clone());
             tokio::spawn(async move {
                 crate::claude::Claude::ensure_probed(&state);
+                if let Some(instance_id) = payload.get("instanceId").and_then(Value::as_str) {
+                    state.providers.refresh_instance(&state, instance_id).await;
+                } else {
+                    state.providers.refresh_all(&state).await;
+                }
                 let workspace = crate::claude::refresh_live(&state, &payload).await;
                 let mut result = crate::codex_catalog::refresh(&state, &payload).await;
                 if let Some((instance, fields)) = workspace {
@@ -215,17 +245,29 @@ fn handle_request(
         "attachments.createUploadUrl" | "attachments.delete" | "assets.persistChatAttachments" => {
             crate::claude::attachment_rpc(state, tx, id, method, payload)
         }
-        "provider.consumeResetCredit" => crate::claude::reset_credit_rpc(state, tx, id, payload),
+        "provider.consumeResetCredit" => {
+            let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+            if crate::claude::is_claude_instance(state, instance_id) {
+                crate::claude::reset_credit_rpc(state, tx, id, payload);
+            } else {
+                dispatch_provider_rpc(state, tx, streams, id, method, payload, owner);
+            }
+        }
         method if method.starts_with("provider.auth.") => {
-            if let Some(handle) = crate::claude::auth_rpc(
-                state,
-                tx,
-                id.clone(),
-                owner,
-                &method["provider.auth.".len()..],
-                payload,
-            ) {
-                streams.insert(id, handle);
+            let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+            if crate::claude::is_claude_instance(state, instance_id) {
+                if let Some(handle) = crate::claude::auth_rpc(
+                    state,
+                    tx,
+                    id.clone(),
+                    owner,
+                    &method["provider.auth.".len()..],
+                    payload,
+                ) {
+                    streams.insert(id, handle);
+                }
+            } else {
+                dispatch_provider_rpc(state, tx, streams, id, method, payload, owner);
             }
         }
         "preview.reportProfiles" => {
@@ -328,7 +370,13 @@ fn handle_request(
             let _ = tx.send(success(&id, json!({ "links": [] })));
         }
         "server.getProviderRuntimeModeLimits" => {
-            let _ = tx.send(success(&id, crate::claude::runtime_mode_limits(state, &payload)));
+            let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+            let limits = if crate::claude::is_claude_instance(state, instance_id) {
+                crate::claude::runtime_mode_limits(state, &payload)
+            } else {
+                crate::providers::runtime_mode_limits(state, &payload)
+            };
+            let _ = tx.send(success(&id, limits));
         }
         "scheduledTasks.subscribe" => {
             let tz = std::env::var("TZ").unwrap_or_default();
@@ -681,6 +729,9 @@ fn handle_request(
             ));
             streams.insert(id, tokio::spawn(async {}));
         }
+        other if crate::providers::handles_rpc(other) => {
+            dispatch_provider_rpc(state, tx, streams, id, other, payload, owner);
+        }
         other if is_stream_method(other) => {
             // Unknown stream: send an empty first chunk is unsafe, so fail the
             // request with a defect the client surfaces instead of hanging.
@@ -698,6 +749,98 @@ fn handle_request(
             ));
         }
     }
+}
+
+fn dispatch_provider_rpc(
+    state: &Arc<AppState>,
+    tx: &mpsc::UnboundedSender<Out>,
+    streams: &mut HashMap<ReqId, tokio::task::JoinHandle<()>>,
+    id: ReqId,
+    method: &str,
+    payload: Value,
+    owner: &str,
+) {
+    let state = state.clone();
+    let tx = tx.clone();
+    let method = method.to_string();
+    let owner = owner.to_string();
+    if method == "subscribeServerConfig"
+        || method == "provider.auth.subscribe"
+        || method == "provider.install.subscribe"
+        || method == "provider.chatgpt.handoff.subscribe"
+    {
+        let tx2 = tx.clone();
+        let id2 = id.clone();
+        let method2 = method.clone();
+        let handle = tokio::spawn(async move {
+            match crate::providers::dispatch(&state, &owner, &method2, payload).await {
+                Ok(crate::providers::RpcOut::Stream(first) | crate::providers::RpcOut::Value(first)) => {
+                    let chunk_value = if method2 == "subscribeServerConfig" {
+                        first
+                    } else {
+                        first
+                    };
+                    if tx2.send(chunk(&id2, vec![chunk_value])).is_err() {
+                        return;
+                    }
+                    if method2 == "subscribeServerConfig" {
+                        let mut settings = state.settings.changes.subscribe();
+                        let mut providers = state.providers.changes.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(settings) = settings.recv() => {
+                                    let event = json!({ "version": 1, "type": "settingsUpdated", "payload": { "settings": settings } });
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                Ok(_) = providers.recv() => {
+                                    let event = json!({ "version": 1, "type": "snapshot", "config": state.providers.server_config(&state).await });
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                else => break,
+                            }
+                        }
+                    } else if method2 == "provider.auth.subscribe" {
+                        let mut events = state.providers.manage.auth_events.subscribe();
+                        loop {
+                            match events.recv().await {
+                                Ok(event) => {
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    } else if method2 == "provider.install.subscribe" {
+                        let mut events = state.providers.manage.install_events.subscribe();
+                        loop {
+                            match events.recv().await {
+                                Ok(event) => {
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                Err(message) => {
+                    let _ = tx2.send(defect(&id2, message));
+                }
+            }
+        });
+        streams.insert(id, handle);
+        return;
+    }
+    tokio::spawn(async move {
+        match crate::providers::dispatch(&state, &owner, &method, payload).await {
+            Ok(crate::providers::RpcOut::Value(value) | crate::providers::RpcOut::Stream(value)) => {
+                let _ = tx.send(success(&id, value));
+            }
+            Err(message) => {
+                let _ = tx.send(defect(&id, message));
+            }
+        }
+    });
 }
 
 fn is_stream_method(method: &str) -> bool {

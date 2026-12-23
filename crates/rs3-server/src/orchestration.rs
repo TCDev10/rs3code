@@ -171,6 +171,15 @@ pub(crate) fn provider_driver(state: &AppState, instance: &str) -> Option<&'stat
     {
         "codex" => Some("codex"),
         "claudeAgent" => Some("claudeAgent"),
+        "cursor" => Some("cursor"),
+        "fx" => Some("fx"),
+        "opencode" => Some("opencode"),
+        "antigravity" => Some("antigravity"),
+        "kiro" => Some("kiro"),
+        "pi" => Some("pi"),
+        "muse" => Some("muse"),
+        "acpRegistry" => Some("acpRegistry"),
+        other if other.starts_with("acp:") => Some("acpRegistry"),
         _ => None,
     }
 }

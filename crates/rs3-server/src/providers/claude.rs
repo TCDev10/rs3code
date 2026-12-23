@@ -96,6 +96,10 @@ impl Claude {
     }
 }
 
+pub(crate) fn is_claude_instance(state: &AppState, instance_id: &str) -> bool {
+    Instance::from_settings(&state.settings.current(), instance_id).is_some()
+}
+
 pub(crate) fn runtime_mode_limits(state: &AppState, payload: &Value) -> Value {
     let limit = string(payload, "instanceId")
         .and_then(|id| Instance::from_settings(&state.settings.current(), id))

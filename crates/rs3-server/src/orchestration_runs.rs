@@ -1171,6 +1171,20 @@ fn spawn(
             "claudeAgent" => {
                 crate::claude_session::run(&state, &thread, args, cancel, controls).await
             }
+            driver if crate::providers::OTHER_DRIVERS.contains(&driver) => {
+                tokio::select! {
+                    _ = cancel => None,
+                    reply = crate::providers::run_provider_turn(
+                        &state,
+                        &thread,
+                        &args.cwd,
+                        args.model.as_deref(),
+                        &args.runtime_mode,
+                        args.native.as_deref(),
+                        &args.text,
+                    ) => Some(reply),
+                }
+            }
             _ => Some(Err("The selected provider is unavailable".into())),
         };
         let _ = checkpoint(false).await;
