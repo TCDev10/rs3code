@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-enum Out {
+pub(crate) enum Out {
     Text(String),
     Close,
 }
 
-pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
+pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, session_id: String) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
 
@@ -68,8 +68,12 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     let Some(id) = request_id(&m) else { continue };
                     let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
-                    handle_request(&state, &tx, &mut streams, id, &method, payload);
+                    if method == "secrets.answerRequest" || method == "server.checkSecretSource" {
+                        eprintln!("[rs3-server] rpc request {}: {method}", id.0);
+                    } else {
+                        eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
+                    }
+                    handle_request(&state, &tx, &mut streams, id, &method, payload, &session_id);
                 }
                 _ => {}
             }
@@ -85,10 +89,10 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
 
 /// Request ids are echoed back exactly as received (numbers stay numbers).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ReqId(String);
+pub(crate) struct ReqId(String);
 
 impl ReqId {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_str(&self.0).unwrap_or(Value::Null)
     }
 }
@@ -100,23 +104,34 @@ fn request_id(m: &Value) -> Option<ReqId> {
     }
 }
 
-fn success(id: &ReqId, value: Value) -> Out {
+pub(crate) fn success(id: &ReqId, value: Value) -> Out {
     Out::Text(
         json!({ "_tag": "Exit", "requestId": id.json(), "exit": { "_tag": "Success", "value": value } })
             .to_string(),
     )
 }
 
-fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
+pub(crate) fn chunk(id: &ReqId, values: Vec<Value>) -> Out {
     Out::Text(json!({ "_tag": "Chunk", "requestId": id.json(), "values": values }).to_string())
 }
 
-fn defect(id: &ReqId, message: String) -> Out {
+pub(crate) fn defect(id: &ReqId, message: String) -> Out {
     Out::Text(
         json!({
             "_tag": "Exit",
             "requestId": id.json(),
             "exit": { "_tag": "Failure", "cause": [{ "_tag": "Die", "defect": message }] }
+        })
+        .to_string(),
+    )
+}
+
+pub(crate) fn fail(id: &ReqId, error: Value) -> Out {
+    Out::Text(
+        json!({
+            "_tag": "Exit",
+            "requestId": id.json(),
+            "exit": { "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] }
         })
         .to_string(),
     )
@@ -129,7 +144,13 @@ fn handle_request(
     id: ReqId,
     method: &str,
     payload: Value,
+    session_id: &str,
 ) {
+    if crate::server_core::handles(method) {
+        let rpc_client_id = id.0.clone();
+        crate::server_core::handle(state, tx, streams, id, method, payload, session_id, &rpc_client_id);
+        return;
+    }
     match method {
         "server.probe" => {
             let _ = tx.send(success(&id, json!({ "serverTime": iso(crate::auth::now_ms()) })));
@@ -144,9 +165,6 @@ fn handle_request(
             let patch = payload.get("patch").cloned().unwrap_or(Value::Null);
             let settings = state.settings.apply_patch(&patch);
             let _ = tx.send(success(&id, settings));
-        }
-        "server.reportClientActivity" => {
-            let _ = tx.send(success(&id, Value::Null));
         }
         "orchestration.subscribeShell" => {
             let mut values = vec![state.shell_snapshot()];
@@ -210,7 +228,7 @@ fn handle_request(
         "preview.reportProfiles" => {
             let _ = tx.send(success(&id, Value::Null));
         }
-        "subscribePreviewEvents" | "subscribeProjectClones" | "subscribeAuthAccess" => {
+        "subscribePreviewEvents" | "subscribeProjectClones" => {
             // Stay open without emitting: these streams only carry later changes.
             streams.insert(id, tokio::spawn(async {}));
         }
@@ -623,22 +641,6 @@ fn handle_request(
                 }),
             ));
         }
-        "subscribeServerLifecycle" => {
-            let _ = tx.send(chunk(
-                &id,
-                vec![json!({
-                    "version": 1,
-                    "sequence": 1,
-                    "type": "welcome",
-                    "payload": {
-                        "environment": state.environment(),
-                        "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()),
-                        "projectName": "rs3code",
-                    }
-                })],
-            ));
-            streams.insert(id, tokio::spawn(async {}));
-        }
         other if is_stream_method(other) => {
             // Unknown stream: send an empty first chunk is unsafe, so fail the
             // request with a defect the client surfaces instead of hanging.
@@ -663,6 +665,13 @@ fn is_stream_method(method: &str) -> bool {
         || method.contains(".subscribe")
         || method.ends_with(".attach")
         || method.ends_with(".observe")
+        || matches!(
+            method,
+            "server.updateServerWithProgress"
+                | "server.getStorageCleanupReport"
+                | "server.getDatabaseStorage"
+                | "cloud.installRelayClient"
+        )
 }
 
 fn home_dir() -> std::path::PathBuf {

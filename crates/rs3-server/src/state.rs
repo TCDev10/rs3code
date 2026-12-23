@@ -24,6 +24,7 @@ pub struct AppState {
     /// Bumped when a client asks to refresh git status; VCS streams re-send.
     pub vcs_refresh: tokio::sync::broadcast::Sender<()>,
     pub terminals: Arc<crate::terminal::Terminals>,
+    pub core: crate::server_core::ServerCore,
     config_template: Value,
     environment_template: Value,
 }
@@ -66,6 +67,7 @@ impl AppState {
         static_dir: Option<PathBuf>,
     ) -> Self {
         let environment_id = db.environment_id(&t3_home);
+        let core = crate::server_core::ServerCore::new(&t3_home).expect("server core");
         Self {
             bootstrap,
             t3_home,
@@ -78,6 +80,7 @@ impl AppState {
             thread_changes: tokio::sync::broadcast::channel(1024).0,
             vcs_refresh: tokio::sync::broadcast::channel(16).0,
             terminals: Arc::new(crate::terminal::Terminals::new()),
+            core,
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }
@@ -121,8 +124,8 @@ impl AppState {
         cfg["settings"] = self.settings.current();
         cfg["cwd"] = json!(Self::path_string(&cwd));
         cfg["hostname"] = json!(hostname());
-        cfg["keybindingsConfigPath"] =
-            json!(Self::path_string(&self.t3_home.join("userdata").join("keybindings.json")));
+        cfg["keybindings"] = self.core.keybindings.resolved();
+        cfg["keybindingsConfigPath"] = json!(self.core.keybindings.config_path());
         cfg["scratchWorkspaceRoot"] =
             json!(Self::path_string(&self.t3_home.join("scratch-workspaces")));
         cfg["newProjectsRoot"] = json!(format!("{home}{}rs3code-projects", std::path::MAIN_SEPARATOR));
@@ -181,12 +184,10 @@ impl AppState {
             }
         }
         if let Some(obs) = cfg.get_mut("observability").and_then(Value::as_object_mut) {
-            let logs = self
-                .t3_home
-                .parent()
-                .map(|p| p.join("logs"))
-                .unwrap_or_else(|| self.t3_home.join("logs"));
-            obs.insert("logsDirectoryPath".into(), json!(Self::path_string(&logs)));
+            obs.insert(
+                "logsDirectoryPath".into(),
+                json!(Self::path_string(&self.t3_home.join("userdata").join("logs"))),
+            );
         }
         cfg
     }

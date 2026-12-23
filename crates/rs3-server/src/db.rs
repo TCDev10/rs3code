@@ -840,6 +840,218 @@ impl Database {
         .ok()
         .flatten()
     }
+
+    pub fn storage_pages(&self) -> Result<(u64, u64, bool), String> {
+        let conn = self.conn.lock().unwrap();
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(0);
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap_or(0);
+        let auto: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
+        Ok((
+            (page_count.max(0) as u64) * (page_size.max(0) as u64),
+            (free.max(0) as u64) * (page_size.max(0) as u64),
+            auto == 2,
+        ))
+    }
+
+    pub fn auto_vacuum(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_pairing_links(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT id, scopes, subject, label, created_at, expires_at FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL ORDER BY created_at DESC";
+        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        });
+        let Ok(rows) = rows else { return Vec::new() };
+        rows.flatten()
+            .filter(|(_, _, subject, _, _, _)| {
+                subject != "administrative-bootstrap" && !subject.starts_with("mcp-approval:")
+            })
+            .map(|(id, scopes, subject, label, created, expires)| {
+                let permissions = parse_scopes(&scopes);
+                let mut link = json!({
+                    "id": id,
+                    "scopes": crate::server_core::legacy_scopes(&permissions),
+                    "permissions": permissions,
+                    "subject": subject,
+                    "createdAt": created,
+                    "expiresAt": expires,
+                });
+                if let Some(label) = label.filter(|s| !s.is_empty()) {
+                    link["label"] = json!(label);
+                }
+                link
+            })
+            .collect()
+    }
+
+    pub fn list_client_sessions(&self, current_session_id: &str) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at FROM auth_sessions WHERE revoked_at IS NULL ORDER BY issued_at DESC";
+        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+            ))
+        });
+        let Ok(rows) = rows else { return Vec::new() };
+        rows.flatten()
+            .map(|(session_id, subject, scopes, method, label, ip, ua, device, os, browser, issued, expires, last)| {
+                let permissions = parse_scopes(&scopes);
+                let mut client = json!({ "deviceType": if device.is_empty() { "unknown" } else { device.as_str() } });
+                if let Some(v) = label.filter(|s| !s.is_empty()) { client["label"] = json!(v); }
+                if let Some(v) = ip.filter(|s| !s.is_empty()) { client["ipAddress"] = json!(v); }
+                if let Some(v) = ua.filter(|s| !s.is_empty()) { client["userAgent"] = json!(v); }
+                if let Some(v) = os.filter(|s| !s.is_empty()) { client["os"] = json!(v); }
+                if let Some(v) = browser.filter(|s| !s.is_empty()) { client["browser"] = json!(v); }
+                json!({
+                    "sessionId": session_id,
+                    "subject": subject,
+                    "scopes": crate::server_core::legacy_scopes(&permissions),
+                    "permissions": permissions,
+                    "method": method,
+                    "client": client,
+                    "issuedAt": issued,
+                    "expiresAt": expires,
+                    "lastConnectedAt": last,
+                    "connected": last.is_some(),
+                    "current": session_id == current_session_id,
+                })
+            })
+            .collect()
+    }
+
+    pub fn list_connect_devices(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT proof_key_thumbprint, client_json, approved_at FROM auth_connect_devices";
+        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        });
+        let Ok(rows) = rows else { return Vec::new() };
+        rows.flatten()
+            .map(|(thumb, client_json, approved)| {
+                let code = thumb.chars().take(6).collect::<String>().to_uppercase();
+                let mut device = json!({
+                    "proofKeyThumbprint": thumb,
+                    "verificationCode": if code.is_empty() { "------".into() } else { code },
+                    "approvedAt": approved,
+                });
+                if let Some(raw) = client_json {
+                    if let Ok(client) = serde_json::from_str::<Value>(&raw) {
+                        device["client"] = client;
+                    }
+                }
+                device
+            })
+            .collect()
+    }
+
+    pub fn turn_item(&self, thread_id: &str, turn_item_id: &str) -> Option<(String, String, String, String, Value)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT type, status, COALESCE(run_id, ''), COALESCE(node_id, ''), payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?2",
+            params![thread_id, turn_item_id],
+            |r| {
+                let payload: String = r.get(4)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    serde_json::from_str(&payload).unwrap_or(Value::Null),
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn update_turn_item(&self, thread_id: &str, turn_item_id: &str, payload: &Value, status: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE orchestration_v2_projection_turn_items SET payload_json = ?3, status = ?4, updated_at = ?5 WHERE thread_id = ?1 AND turn_item_id = ?2",
+            params![thread_id, turn_item_id, payload.to_string(), status, crate::auth::iso(crate::auth::now_ms())],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn run_terminal(&self, run_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM orchestration_v2_projection_runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        matches!(
+            status.as_deref(),
+            Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled")
+        )
+    }
+
+    pub fn insert_agent_feedback(
+        &self,
+        id: &str,
+        thread_id: &str,
+        run_id: &str,
+        created_at: &str,
+        kind: &str,
+        subject: &str,
+        expected: &str,
+        actual: &str,
+        workaround: &str,
+        user_requested: bool,
+        trace: Option<&str>,
+        source: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_feedback (id, thread_id, run_id, created_at, kind, subject, expected, actual, workaround, user_requested, trace, source, sent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+            params![id, thread_id, run_id, created_at, kind, subject, expected, actual, workaround, if user_requested { 1 } else { 0 }, trace, source],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn parse_scopes(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| {
+        crate::auth::PERMISSIONS.iter().map(|s| (*s).to_string()).collect()
+    })
 }
 
 #[cfg(test)]
