@@ -362,6 +362,99 @@ impl Database {
                         params![project_id, sv, now],
                     ).map_err(err)?;
                 }
+                if let Some(v) = m.get("scripts") {
+                    conn.execute(
+                        "UPDATE projection_projects SET scripts_json = ?2, updated_at = ?3 WHERE project_id = ?1",
+                        params![project_id, v.to_string(), now],
+                    ).map_err(err)?;
+                }
+                if let Some(v) = m.get("faviconPath") {
+                    let sv = if v.is_null() { None } else { v.as_str().map(str::to_string) };
+                    conn.execute(
+                        "UPDATE projection_projects SET favicon_path = ?2, updated_at = ?3 WHERE project_id = ?1",
+                        params![project_id, sv, now],
+                    ).map_err(err)?;
+                }
+                if let Some(v) = m.get("defaultThreadEnvMode") {
+                    let sv = if v.is_null() { None } else { v.as_str().map(str::to_string) };
+                    conn.execute(
+                        "UPDATE projection_projects SET default_thread_env_mode = ?2, updated_at = ?3 WHERE project_id = ?1",
+                        params![project_id, sv, now],
+                    ).map_err(err)?;
+                }
+                if m.get("trackedFolders").is_some()
+                    || m.get("trackFolders").is_some()
+                    || m.get("untrackFolders").is_some()
+                {
+                    let current: String = conn
+                        .query_row(
+                            "SELECT tracked_folders_json FROM projection_projects WHERE project_id = ?1",
+                            params![project_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "[]".into());
+                    let mut folders: Vec<Value> =
+                        serde_json::from_str(&current).unwrap_or_default();
+                    if let Some(list) = m.get("trackedFolders").and_then(Value::as_array) {
+                        folders = list.clone();
+                    }
+                    if let Some(remove) = m.get("untrackFolders").and_then(Value::as_array) {
+                        let drop: Vec<&str> = remove.iter().filter_map(Value::as_str).collect();
+                        folders.retain(|f| {
+                            f.get("path")
+                                .and_then(Value::as_str)
+                                .map(|p| !drop.contains(&p))
+                                .unwrap_or(true)
+                        });
+                    }
+                    if let Some(add) = m.get("trackFolders").and_then(Value::as_array) {
+                        for folder in add {
+                            let path = folder.get("path").and_then(Value::as_str).unwrap_or("");
+                            if path.is_empty() {
+                                continue;
+                            }
+                            if !folders.iter().any(|f| f.get("path").and_then(Value::as_str) == Some(path))
+                            {
+                                folders.push(folder.clone());
+                            }
+                        }
+                    }
+                    conn.execute(
+                        "UPDATE projection_projects SET tracked_folders_json = ?2, updated_at = ?3 WHERE project_id = ?1",
+                        params![project_id, Value::Array(folders).to_string(), now],
+                    )
+                    .map_err(err)?;
+                }
+                if let Some(pinned) = m.get("pinned").and_then(Value::as_bool) {
+                    if pinned {
+                        conn.execute(
+                            "UPDATE projection_projects SET pinned_at = COALESCE(pinned_at, ?2), updated_at = ?2 WHERE project_id = ?1",
+                            params![project_id, now],
+                        )
+                        .map_err(err)?;
+                    } else {
+                        conn.execute(
+                            "UPDATE projection_projects SET pinned_at = NULL, updated_at = ?2 WHERE project_id = ?1",
+                            params![project_id, now],
+                        )
+                        .map_err(err)?;
+                    }
+                }
+                if let Some(archived) = m.get("archived").and_then(Value::as_bool) {
+                    if archived {
+                        conn.execute(
+                            "UPDATE projection_projects SET archived_at = COALESCE(archived_at, ?2), updated_at = ?2 WHERE project_id = ?1",
+                            params![project_id, now],
+                        )
+                        .map_err(err)?;
+                    } else {
+                        conn.execute(
+                            "UPDATE projection_projects SET archived_at = NULL, updated_at = ?2 WHERE project_id = ?1",
+                            params![project_id, now],
+                        )
+                        .map_err(err)?;
+                    }
+                }
                 let seq = Self::append_project_event(&conn, &project_id, "project.meta-updated", &command_id, now, m).map_err(err)?;
                 Ok((seq, false))
             }
@@ -839,6 +932,174 @@ impl Database {
         .optional()
         .ok()
         .flatten()
+    }
+
+    pub fn thread_payloads(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for row in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&row) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn move_thread_workspace(
+        &self,
+        thread_id: &str,
+        project_id: &str,
+        worktree_path: Option<&str>,
+        now: &str,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| format!("thread {thread_id} not found"))?;
+        let mut thread: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        thread["projectId"] = json!(project_id);
+        thread["worktreePath"] = match worktree_path {
+            Some(p) => json!(p),
+            None => Value::Null,
+        };
+        thread["updatedAt"] = json!(now);
+        if thread.get("branch").is_some() {
+            thread["branch"] = Value::Null;
+        }
+        if thread.get("branchPullRequest").is_some() {
+            thread["branchPullRequest"] = Value::Null;
+        }
+        conn.execute(
+            "UPDATE orchestration_v2_projection_threads SET project_id = ?2, updated_at = ?3, payload_json = ?4 WHERE thread_id = ?1",
+            params![thread_id, project_id, now, thread.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        Self::append_thread_event(
+            &conn,
+            thread_id,
+            "thread.metadata-updated",
+            &format!("thread-workspace-move:{thread_id}:{now}"),
+            now,
+            &thread,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn find_task_folder(&self, candidates: &[String]) -> Result<Option<Value>, String> {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let n = candidates.len();
+        let first = (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+        let second = (n + 1..=n * 2)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT root, project_id, project_root, anchor, project_path, project_is_worktree, repositories_json
+             FROM task_folders
+             WHERE root IN ({first}) OR real_root IN ({second})
+             ORDER BY length(root) DESC
+             LIMIT 1"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let params: Vec<&dyn rusqlite::types::ToSql> = candidates
+            .iter()
+            .map(|c| c as &dyn rusqlite::types::ToSql)
+            .chain(candidates.iter().map(|c| c as &dyn rusqlite::types::ToSql))
+            .collect();
+        let row = stmt
+            .query_row(params.as_slice(), |r| {
+                let repos: String = r.get(6)?;
+                Ok(json!({
+                    "root": r.get::<_, String>(0)?,
+                    "projectId": r.get::<_, String>(1)?,
+                    "projectRoot": r.get::<_, String>(2)?,
+                    "anchor": r.get::<_, String>(3)?,
+                    "projectPath": r.get::<_, String>(4)?,
+                    "projectIsWorktree": r.get::<_, i64>(5)? != 0,
+                    "repositories": serde_json::from_str::<Value>(&repos).unwrap_or(json!([])),
+                }))
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    pub fn put_task_folder(&self, folder: &Value, now: &str) -> Result<(), String> {
+        let root = folder.get("root").and_then(Value::as_str).ok_or("task folder root missing")?;
+        let real_root = std::fs::canonicalize(root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| root.to_string());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO task_folders (root, real_root, project_id, project_root, anchor, project_path, project_is_worktree, repositories_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(root) DO UPDATE SET real_root = excluded.real_root, project_path = excluded.project_path, project_is_worktree = excluded.project_is_worktree, repositories_json = excluded.repositories_json",
+            params![
+                root,
+                real_root,
+                folder.get("projectId").and_then(Value::as_str).unwrap_or(""),
+                folder.get("projectRoot").and_then(Value::as_str).unwrap_or(""),
+                folder.get("anchor").and_then(Value::as_str).unwrap_or(""),
+                folder.get("projectPath").and_then(Value::as_str).unwrap_or(""),
+                if folder.get("projectIsWorktree").and_then(Value::as_bool) == Some(true) { 1 } else { 0 },
+                folder.get("repositories").cloned().unwrap_or_else(|| json!([])).to_string(),
+                now,
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn layout_command_hash(&self, project_id: &str, kind: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT command_hash FROM layout_command_approvals WHERE project_id = ?1 AND kind = ?2",
+            params![project_id, kind],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_layout_command_approval(
+        &self,
+        project_id: &str,
+        kind: &str,
+        command_hash: Option<&str>,
+        now: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        match command_hash {
+            None => conn
+                .execute(
+                    "DELETE FROM layout_command_approvals WHERE project_id = ?1 AND kind = ?2",
+                    params![project_id, kind],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Some(hash) => conn
+                .execute(
+                    "INSERT INTO layout_command_approvals (project_id, kind, command_hash, approved_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(project_id, kind) DO UPDATE SET command_hash = excluded.command_hash, approved_at = excluded.approved_at",
+                    params![project_id, kind, hash, now],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        }
     }
 }
 
