@@ -24,6 +24,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .route(
+            "/api/hooks/{hook_id}/{token}",
+            get(crate::scheduled_tasks::handle_webhook)
+                .post(crate::scheduled_tasks::handle_webhook)
+                .put(crate::scheduled_tasks::handle_webhook)
+                .patch(crate::scheduled_tasks::handle_webhook),
+        )
         .fallback(static_or_not_found)
         .with_state(state)
 }

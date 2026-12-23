@@ -52,6 +52,12 @@ impl Database {
         }
     }
 
+    /// Runs `f` with the SQLite connection. Used by feature modules that own their tables.
+    pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
+    }
+
     pub fn insert_session(
         &self,
         session_id: &str,
