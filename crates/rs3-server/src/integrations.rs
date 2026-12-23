@@ -525,7 +525,9 @@ pub fn insert_thread(state: &AppState, thread: &Value) {
 }
 
 pub fn workflows_dir(state: &AppState) -> PathBuf {
-    state.t3_home.join("workflows")
+    std::env::var_os("T3CODE_WORKFLOWS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.t3_home.join("workflows"))
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

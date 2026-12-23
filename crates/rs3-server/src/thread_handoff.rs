@@ -23,20 +23,144 @@ fn thread_of(state: &AppState, thread_id: &str) -> Result<Value, RpcError> {
 }
 
 fn is_fenced(thread: &Value) -> bool {
-    thread
-        .get("linkOrigin")
-        .and_then(|v| v.get("access"))
-        .and_then(Value::as_str)
-        .map(|a| a != "full-access")
-        .unwrap_or(false)
+    let Some(origin) = thread.get("linkOrigin") else {
+        return false;
+    };
+    origin.get("adopted").and_then(Value::as_bool) != Some(true)
+        && origin.get("access").and_then(Value::as_str) != Some("full-access")
+}
+
+const MAX_HANDOFF_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
+const DEFAULT_CONTINUATION: &str =
+    "This thread was just moved here from another machine, with its conversation and its uncommitted work. Continue where it left off.";
+
+struct PackedCheckout {
+    bundle_path: std::path::PathBuf,
+    bundle_bytes: u64,
+    branch: Option<String>,
+    tip: String,
+    snapshot: String,
+}
+
+fn git_env() -> [(&'static str, &'static str); 4] {
+    [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("GCM_INTERACTIVE", "never"),
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
+    ]
+}
+
+fn git_cmd(cwd: &str, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(cwd).args(args);
+    for (key, value) in git_env() {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
+fn git_out(cwd: &str, args: &[&str]) -> Result<String, String> {
+    let output = git_cmd(cwd, args)
+        .output()
+        .map_err(|_| "Git could not run.".to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn git_can_pack(cwd: &str) -> bool {
-    std::process::Command::new("git")
-        .args(["-C", cwd, "rev-parse", "--verify", "HEAD"])
+    git_out(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok()
+}
+
+fn pack_checkout(cwd: &str, handoff_id: &str, out_dir: &std::path::Path) -> Result<PackedCheckout, String> {
+    if !git_can_pack(cwd) {
+        return Err("This thread's folder is not a Git repository with a commit, so it cannot move.".into());
+    }
+    let top = git_out(cwd, &["rev-parse", "--show-toplevel"])?;
+    let tip = git_out(&top, &["rev-parse", "HEAD"])?;
+    let branch = git_cmd(&top, &["symbolic-ref", "--quiet", "HEAD"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let name = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            name.strip_prefix("refs/heads/").map(str::to_string).or(Some(name))
+        })
+        .filter(|name| !name.is_empty());
+    let git_dir = git_out(&top, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    let index_path = std::path::Path::new(&git_dir).join(format!("t3-handoff-index-{handoff_id}"));
+    let snapshot = (|| {
+        let read_tree = git_cmd(&top, &["read-tree", &tip])
+            .env("GIT_INDEX_FILE", &index_path)
+            .output()
+            .map_err(|_| "The working tree could not be read.".to_string())?;
+        if !read_tree.status.success() {
+            return Err("The working tree could not be read.".into());
+        }
+        let added = git_cmd(&top, &["add", "--all", "--", ":/"])
+            .env("GIT_INDEX_FILE", &index_path)
+            .output()
+            .map_err(|_| "The working tree could not be read.".to_string())?;
+        if !added.status.success() {
+            return Err(String::from_utf8_lossy(&added.stderr).trim().to_string());
+        }
+        let tree_out = git_cmd(&top, &["write-tree"])
+            .env("GIT_INDEX_FILE", &index_path)
+            .output()
+            .map_err(|_| "The working tree could not be written.".to_string())?;
+        if !tree_out.status.success() {
+            return Err("The working tree could not be written.".into());
+        }
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        let commit = git_cmd(
+            &top,
+            &["commit-tree", &tree, "-p", &tip, "-m", &format!("T3 Code handoff {handoff_id}")],
+        )
+        .env("GIT_INDEX_FILE", &index_path)
+        .env("GIT_AUTHOR_NAME", "T3 Code")
+        .env("GIT_AUTHOR_EMAIL", "t3code@users.noreply.github.com")
+        .env("GIT_COMMITTER_NAME", "T3 Code")
+        .env("GIT_COMMITTER_EMAIL", "t3code@users.noreply.github.com")
+        .output()
+        .map_err(|_| "The handoff snapshot could not be written.".to_string())?;
+        if !commit.status.success() {
+            return Err("The handoff snapshot could not be written.".into());
+        }
+        Ok(String::from_utf8_lossy(&commit.stdout).trim().to_string())
+    })();
+    let _ = std::fs::remove_file(&index_path);
+    let _ = std::fs::remove_file(format!("{}.lock", index_path.display()));
+    let snapshot = snapshot?;
+    let snapshot_ref = format!("refs/t3/handoff/{handoff_id}/snapshot");
+    git_out(&top, &["update-ref", &snapshot_ref, &snapshot])?;
+    let bundle_path = out_dir.join(format!("{handoff_id}.bundle"));
+    let has_origin = git_out(&top, &["remote", "get-url", "origin"]).is_ok();
+    let mut args = vec!["bundle", "create", bundle_path.to_str().unwrap_or(""), &snapshot_ref];
+    if has_origin {
+        args.extend(["--not", "--remotes=origin"]);
+    }
+    let bundled = git_cmd(&top, &args).output();
+    let _ = git_cmd(&top, &["update-ref", "-d", &snapshot_ref]).output();
+    let bundled = bundled.map_err(|_| "The bundle was not written.".to_string())?;
+    if !bundled.status.success() {
+        return Err("The bundle was not written.".into());
+    }
+    let bundle_bytes = std::fs::metadata(&bundle_path)
+        .map(|m| m.len())
+        .map_err(|_| "The bundle was not written.".to_string())?;
+    if bundle_bytes > MAX_HANDOFF_BUNDLE_BYTES {
+        let _ = std::fs::remove_file(&bundle_path);
+        return Err("The work is too large to move. Push the branch, then try again.".into());
+    }
+    Ok(PackedCheckout {
+        bundle_path,
+        bundle_bytes,
+        branch,
+        tip,
+        snapshot,
+    })
 }
 
 fn thread_cwd(state: &AppState, thread: &Value) -> Option<String> {
@@ -283,26 +407,120 @@ async fn depart(
         .cloned()
         .or_else(|| thread.get("projectId").cloned())
         .unwrap_or(Value::Null);
-    let imported = peer_links::call_peer_tool(
-        state,
-        environment_id,
-        "t3_thread_import",
-        json!({
-            "source": {
-                "environmentId": state.environment_id,
-                "threadId": thread_id,
-                "handoffId": moving.get("handoffId"),
-            },
-            "projectId": project_id,
-            "title": thread.get("title").cloned().unwrap_or(json!("Moved thread")),
-            "modelSelection": thread.get("modelSelection").cloned().unwrap_or(json!({ "instanceId": "codex", "model": "gpt-6-luna" })),
-            "runtimeMode": thread.get("runtimeMode").cloned().unwrap_or(json!("full-access")),
-            "interactionMode": thread.get("interactionMode").cloned().unwrap_or(json!("default")),
-            "messages": messages,
-            "continuationPrompt": "This thread was moved here with its conversation. Continue where it left off.",
-        }),
-    )
-    .await?;
+    let handoff_id = moving
+        .get("handoffId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cwd = thread_cwd(state, &thread);
+    let packed = if let Some(cwd) = cwd.as_deref().filter(|c| !c.is_empty()) {
+        let dir = std::env::temp_dir().join(format!("t3-handoff-{handoff_id}"));
+        std::fs::create_dir_all(&dir).map_err(|_| "No temp space for the move.".to_string())?;
+        match pack_checkout(cwd, &handoff_id, &dir) {
+            Ok(packed) => Some((dir, packed)),
+            Err(message) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(message);
+            }
+        }
+    } else {
+        None
+    };
+    let mut args = json!({
+        "source": {
+            "environmentId": state.environment_id,
+            "threadId": thread_id,
+            "handoffId": handoff_id,
+        },
+        "projectId": project_id,
+        "title": thread.get("title").cloned().unwrap_or(json!("Moved thread")),
+        "modelSelection": thread.get("modelSelection").cloned().unwrap_or(json!({ "instanceId": "codex", "model": "gpt-6-luna" })),
+        "runtimeMode": thread.get("runtimeMode").cloned().unwrap_or(json!("full-access")),
+        "interactionMode": thread.get("interactionMode").cloned().unwrap_or(json!("default")),
+        "messages": messages,
+        "continuationPrompt": if packed.is_some() {
+            DEFAULT_CONTINUATION
+        } else {
+            "This thread was moved here with its conversation. Continue where it left off."
+        },
+    });
+    if let Some((dir, packed)) = packed {
+        let upload = peer_links::call_peer_tool(
+            state,
+            environment_id,
+            "t3_attachment_prepare_upload",
+            json!({
+                "upload": {
+                    "type": "file",
+                    "name": format!("{}.bundle", packed.snapshot.chars().take(12).collect::<String>()),
+                    "mimeType": "application/x-git-bundle",
+                    "sizeBytes": packed.bundle_bytes,
+                }
+            }),
+        )
+        .await;
+        let uploaded = match upload {
+            Ok(prepared) => {
+                let relative = prepared
+                    .get("relativeUrl")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        prepared
+                            .get("uploadUrl")
+                            .and_then(Value::as_str)
+                            .and_then(|url| url.strip_prefix(&origin).map(str::to_string))
+                    });
+                match relative {
+                    Some(path) => {
+                        let bytes = std::fs::read(&packed.bundle_path).ok();
+                        match bytes {
+                            Some(bytes) => {
+                                let url = if path.starts_with("http") {
+                                    path
+                                } else {
+                                    format!("{origin}{path}")
+                                };
+                                state
+                                    .integrations
+                                    .http
+                                    .post(url)
+                                    .header("content-type", "application/x-git-bundle")
+                                    .body(bytes)
+                                    .send()
+                                    .await
+                                    .ok()
+                                    .and_then(|res| {
+                                        if res.status().as_u16() == 204 {
+                                            prepared
+                                                .get("attachmentId")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                }
+            }
+            Err(_) => None,
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let Some(attachment_id) = uploaded else {
+            return Err("The linked environment stopped answering mid-upload.".into());
+        };
+        args["bundle"] = json!({
+            "attachmentId": attachment_id,
+            "branch": packed.branch,
+            "tip": packed.tip,
+            "snapshot": packed.snapshot,
+        });
+    }
+    let imported = peer_links::call_peer_tool(state, environment_id, "t3_thread_import", args).await?;
     let remote_id = imported
         .get("threadId")
         .or_else(|| imported.pointer("/thread/id"))
@@ -389,9 +607,13 @@ pub fn adopt(state: &AppState, input: &Value) -> Result<Value, RpcError> {
             "This thread was not moved here from a linked environment.",
         ));
     }
-    thread.as_object_mut().map(|o| o.remove("linkOrigin"));
-    thread["updatedAt"] = json!(now_iso());
-    save_thread_payload(state, thread_id, &thread).map_err(|e| handoff_error("failed", e))?;
+    if thread.pointer("/linkOrigin/adopted").and_then(Value::as_bool) != Some(true) {
+        if let Some(origin) = thread.get_mut("linkOrigin").and_then(Value::as_object_mut) {
+            origin.insert("adopted".into(), json!(true));
+        }
+        thread["updatedAt"] = json!(now_iso());
+        save_thread_payload(state, thread_id, &thread).map_err(|e| handoff_error("failed", e))?;
+    }
     Ok(json!({}))
 }
 
@@ -434,6 +656,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopt_marks_imported_thread() {
+        let (_home, state) = test_state();
+        insert_thread(
+            &state,
+            &json!({
+                "id": "thread:import:abc",
+                "projectId": "p1",
+                "title": "Moved",
+                "providerInstanceId": "codex",
+                "createdAt": now_iso(),
+                "updatedAt": now_iso(),
+                "linkOrigin": { "environmentId": "env-peer", "access": "read-only" },
+            }),
+        );
+        adopt(&state, &json!({ "threadId": "thread:import:abc" })).unwrap();
+        let thread = state.db.thread_payload("thread:import:abc").unwrap();
+        assert_eq!(thread["linkOrigin"]["adopted"], json!(true));
+        assert_eq!(thread["linkOrigin"]["access"], "read-only");
+        assert!(!is_fenced(&thread));
+    }
+
+    #[tokio::test]
     async fn cancel_without_move_is_refused() {
         let (_home, state) = test_state();
         insert_thread(
@@ -447,10 +691,55 @@ mod tests {
                 "updatedAt": now_iso(),
             }),
         );
-        let err = cancel(&state, &json!({ "threadId": "thread-2" })).unwrap_err();
+        let err =         cancel(&state, &json!({ "threadId": "thread-2" })).unwrap_err();
         match err {
             RpcError::Fail(v) => assert_eq!(v["reason"], "refused"),
             _ => panic!("fail"),
         }
+    }
+
+    #[test]
+    fn packs_uncommitted_work() {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rs3-pack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        run(&["init"]);
+        std::fs::write(dir.join("tracked.txt"), "one\n").unwrap();
+        run(&["add", "tracked.txt"]);
+        run(&["commit", "-m", "base"]);
+        std::fs::write(dir.join("tracked.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("extra.txt"), "loose\n").unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let packed = pack_checkout(dir.to_str().unwrap(), "pack1", &out).unwrap();
+        assert_ne!(packed.snapshot, packed.tip);
+        assert!(packed.bundle_path.exists());
+        let listed = std::process::Command::new("git")
+            .args(["bundle", "list-heads"])
+            .arg(&packed.bundle_path)
+            .output()
+            .unwrap();
+        let heads = String::from_utf8_lossy(&listed.stdout);
+        assert!(heads.contains(&packed.snapshot), "{heads}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

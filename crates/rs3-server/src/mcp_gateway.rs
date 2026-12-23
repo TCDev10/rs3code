@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const MODEL_CONTEXT_MAX: usize = 32 * 1024;
+const MODEL_CONTEXT_MAX: usize = 16 * 1024;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 fn app_error(thread_id: &str, reason: &str) -> RpcError {
@@ -34,6 +34,59 @@ fn sign_in_error(server: &str, detail: impl Into<String>) -> RpcError {
     )
 }
 
+fn bounded_name(value: &Value) -> Option<&str> {
+    let text = value.as_str()?;
+    if text.trim().is_empty() || text.len() > 256 {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn read_mcp_app_reference(value: &Value) -> Option<(String, String)> {
+    let attachment = value.get("attachmentId").and_then(bounded_name)?;
+    let server = value.get("server").and_then(bounded_name)?;
+    let tool = value.get("tool").and_then(bounded_name)?;
+    let resource = value.get("resourceUri").and_then(Value::as_str)?;
+    if attachment.is_empty() || resource.len() > 4096 || !resource.starts_with("ui://") {
+        return None;
+    }
+    Some((server.to_string(), tool.to_string()))
+}
+
+fn find_t3_mcp_app(value: &Value, depth: u8) -> Option<(String, String)> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(app) = value.get("t3McpApp").and_then(read_mcp_app_reference) {
+        return Some(app);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+            return find_t3_mcp_app(&parsed, depth + 1);
+        }
+        return None;
+    }
+    if let Some(nested) = value.get("structuredContent").or_else(|| value.get("content")) {
+        if let Some(app) = find_t3_mcp_app(nested, depth + 1) {
+            return Some(app);
+        }
+    }
+    if let Some(items) = value.as_array() {
+        for item in items.iter().take(32) {
+            if let Some(app) = find_t3_mcp_app(item, depth + 1) {
+                return Some(app);
+            }
+            if let Some(text) = item.get("text") {
+                if let Some(app) = find_t3_mcp_app(text, depth + 1) {
+                    return Some(app);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn mcp_app_from_item(item: &Value) -> Option<(String, String)> {
     if item.get("type").and_then(Value::as_str) != Some("dynamic_tool") {
         return None;
@@ -42,16 +95,10 @@ fn mcp_app_from_item(item: &Value) -> Option<(String, String)> {
     if !tool_name.contains('.') && !tool_name.starts_with("mcp__") {
         return None;
     }
-    let output = item.get("output")?;
-    let app = output
-        .get("mcpApp")
-        .or_else(|| output.pointer("/_meta/mcpApp"))
-        .or_else(|| output.get("app"))?;
-    let server = app.get("server").and_then(Value::as_str)?;
-    let tool = app.get("tool").and_then(Value::as_str)?;
+    let (server, tool) = find_t3_mcp_app(item.get("output")?, 0)?;
     let claude = format!("mcp__{server}__{tool}");
     if tool_name == format!("{server}.{tool}") || tool_name == claude {
-        Some((server.to_string(), tool.to_string()))
+        Some((server, tool))
     } else {
         None
     }
@@ -200,7 +247,7 @@ pub fn app_update_context(state: &AppState, input: &Value) -> Result<Value, RpcE
     if text.len() > MODEL_CONTEXT_MAX {
         return Err(app_error(thread_id, "request-failed"));
     }
-    if text.is_empty() {
+    if text.trim().is_empty() {
         state
             .db
             .with_conn(|conn| {
@@ -792,7 +839,14 @@ mod tests {
                             "type": "dynamic_tool",
                             "toolName": "bank.transfer",
                             "providerThreadId": "pt-1",
-                            "output": { "mcpApp": { "server": "bank", "tool": "transfer" } }
+                            "output": {
+                                "t3McpApp": {
+                                    "attachmentId": "att-1",
+                                    "server": "bank",
+                                    "tool": "transfer",
+                                    "resourceUri": "ui://bank/transfer.html"
+                                }
+                            }
                         })
                         .to_string()
                     ],

@@ -137,27 +137,50 @@ fn counts_value(state: &AppState) -> Value {
     if !enabled(state) {
         return json!({ "needsYou": 0, "active": 0, "total": 0 });
     }
-    let runs = list_runs(state);
-    let questions = questions(state);
-    let needs = runs.iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("paused")).count()
-        + questions.len();
-    let active = runs
-        .iter()
-        .filter(|r| {
-            matches!(
-                r.get("status").and_then(Value::as_str),
-                Some("running" | "waiting" | "paused")
-            )
-        })
-        .count();
-    let total: i64 = state
+    state
         .db
         .with_conn(|conn| {
-            conn.query_row("SELECT count(*) FROM workflow_runs", [], |r| r.get(0))
-                .map_err(|e| e.to_string())
+            let questions: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workflow_waits WHERE request_json IS NOT NULL AND signalled_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let paused: i64 = conn
+                .query_row("SELECT COUNT(*) FROM workflow_runs WHERE status = 'paused'", [], |r| r.get(0))
+                .unwrap_or(0);
+            let active: i64 = conn
+                .query_row("SELECT COUNT(*) FROM workflow_runs WHERE ended_at IS NULL", [], |r| r.get(0))
+                .unwrap_or(0);
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
+                .unwrap_or(0);
+            Ok(json!({ "needsYou": questions + paused, "active": active, "total": total }))
         })
-        .unwrap_or(0);
-    json!({ "needsYou": needs, "active": active, "total": total })
+        .unwrap_or_else(|_| json!({ "needsYou": 0, "active": 0, "total": 0 }))
+}
+
+fn changed_list(previous: &[Value], next: &[Value], key: &dyn Fn(&Value) -> String) -> (Vec<Value>, Vec<String>) {
+    let mut prev = std::collections::HashMap::new();
+    for item in previous {
+        prev.insert(key(item), item);
+    }
+    let mut changed = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in next {
+        let id = key(item);
+        seen.insert(id.clone());
+        if prev.get(&id) != Some(&item) {
+            changed.push(item.clone());
+        }
+    }
+    let removed = previous
+        .iter()
+        .map(key)
+        .filter(|id| !seen.contains(id))
+        .collect();
+    (changed, removed)
 }
 
 pub fn subscribe(
@@ -180,12 +203,42 @@ pub fn subscribe(
                     let next = snapshot(&state);
                     if next != last {
                         let frame = if changes {
+                            let last_runs = last.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let next_runs = next.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let last_questions = last
+                                .get("questions")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let next_questions = next
+                                .get("questions")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let (runs, removed) = changed_list(&last_runs, &next_runs, &|run| {
+                                run.get("runId").and_then(Value::as_str).unwrap_or("").to_string()
+                            });
+                            let (questions, closed_ids) =
+                                changed_list(&last_questions, &next_questions, &|question| {
+                                    format!(
+                                        "{}\0{}",
+                                        question.get("runId").and_then(Value::as_str).unwrap_or(""),
+                                        question.get("name").and_then(Value::as_str).unwrap_or("")
+                                    )
+                                });
+                            let closed = closed_ids
+                                .into_iter()
+                                .filter_map(|id| {
+                                    let (run_id, name) = id.split_once('\0')?;
+                                    Some(json!({ "runId": run_id, "name": name }))
+                                })
+                                .collect::<Vec<_>>();
                             json!({
                                 "_tag": "changed",
-                                "runs": next.get("runs").cloned().unwrap_or(json!([])),
-                                "removed": [],
-                                "questions": next.get("questions").cloned().unwrap_or(json!([])),
-                                "closed": [],
+                                "runs": runs,
+                                "removed": removed,
+                                "questions": questions,
+                                "closed": closed,
                             })
                         } else {
                             next.clone()

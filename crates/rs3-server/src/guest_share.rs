@@ -477,13 +477,35 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             return access_response("unavailable");
         }
         let (tx, rx) = mpsc::unbounded_channel::<String>();
-        if let Some(output) = body.pointer("/item/output").and_then(Value::as_str) {
+        let running = !matches!(
+            body.pointer("/item/status").and_then(Value::as_str),
+            Some("completed" | "failed" | "cancelled" | "interrupted")
+        );
+        let text = body
+            .pointer("/item/output")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let _ = tx.send(format!(
+            "data: {}\n\n",
+            json!({
+                "kind": "replace",
+                "text": text,
+                "truncated": false,
+                "running": running,
+            })
+        ));
+        if running {
             let _ = tx.send(format!(
                 "data: {}\n\n",
-                json!({ "type": "output", "text": output })
+                json!({
+                    "kind": "replace",
+                    "text": text,
+                    "truncated": false,
+                    "running": false,
+                })
             ));
         }
-        let _ = tx.send(format!("data: {}\n\n", json!({ "type": "done" })));
         sse_response(rx)
     } else if path == "/api/guest/render" && method == axum::http::Method::GET {
         let (thread_id, _, _, _) = match verified {
