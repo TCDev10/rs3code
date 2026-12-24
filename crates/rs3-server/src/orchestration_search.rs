@@ -341,59 +341,196 @@ pub(crate) fn stream(
     Ok(())
 }
 
-fn quality(text: &str, words: &[&str], exact: bool) -> Option<(f64, usize)> {
-    let (text, offsets) = fold(text, true);
-    let phrase = words.join(" ");
-    let mut score = 0.0;
-    let mut first = usize::MAX;
-    let mut end = 0;
-    for word in words {
-        let mut best = None::<(f64, usize)>;
-        for (index, _) in text.match_indices(word) {
-            let before = text[..index]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-            let after = text[index + word.len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
-            let weight = if before {
-                0.3
-            } else if after {
-                0.8
-            } else {
-                1.0
-            };
-            if best.is_none_or(|(weight_before, _)| weight > weight_before) {
-                best = Some((weight, index));
+/// Message search tokens: searchable ("long") words, and shorter ones that only narrow.
+fn message_tokens(query: &str) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
+    let trimmed = query.trim();
+    let quote = |c: char| matches!(c, '"' | '\u{201c}' | '\u{201d}');
+    let chars = trimmed.chars().collect::<Vec<_>>();
+    let exact = trimmed.encode_utf16().count() > 2
+        && chars.first().copied().is_some_and(quote)
+        && chars.last().copied().is_some_and(quote);
+    let unwrapped = trimmed.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\u{60}' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'
+            )
+    });
+    let words = fold(unwrapped, true)
+        .0
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let cjk = |c: char| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ac00}'..='\u{d7af}');
+    let searchable = |token: &String| {
+        let length = token.chars().count();
+        length >= 3 || (length == 2 && token.chars().any(cjk))
+    };
+    let long = words.iter().filter(|w| searchable(w)).cloned().collect();
+    let short = words.iter().filter(|w| !searchable(w)).cloned().collect();
+    (long, short, words, exact)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+/// A commit SHA or UUID part: seven or more hex characters with a digit.
+fn hex_id(run: &str) -> bool {
+    run.chars().count() >= 7
+        && run.chars().all(|c| c.is_ascii_hexdigit())
+        && run.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Places of a token in folded text, with the best quality: 1 whole word, 0.8 prefix, 0.3 inside.
+fn token_places(text: &str, token: &str) -> Option<(Vec<usize>, f64)> {
+    let mut places = Vec::new();
+    let mut quality: f64 = 0.;
+    for (index, _) in text.match_indices(token) {
+        let end = index + token.len();
+        // A hit inside a hex id, past its start, is not a word.
+        let mut run_start = index;
+        while let Some(c) = text[..run_start]
+            .chars()
+            .next_back()
+            .filter(|c| is_word_char(*c))
+        {
+            run_start -= c.len_utf8();
+        }
+        let mut run_end = end;
+        while let Some(c) = text[run_end..].chars().next().filter(|c| is_word_char(*c)) {
+            run_end += c.len_utf8();
+        }
+        if run_start < index && hex_id(&text[run_start..run_end]) {
+            continue;
+        }
+        let before = text[..index].chars().next_back().is_some_and(is_word_char);
+        let after = text[end..].chars().next().is_some_and(is_word_char);
+        let found = if before {
+            0.3
+        } else if after {
+            0.8
+        } else {
+            1.0
+        };
+        if found > quality {
+            quality = found;
+            places.clear();
+        }
+        if found == quality {
+            places.push(index);
+        }
+    }
+    (!places.is_empty()).then_some((places, quality))
+}
+
+/// The shortest stretch holding one place of each word.
+fn shortest_span(places: &[Vec<usize>]) -> (usize, usize) {
+    let mut hits = places
+        .iter()
+        .enumerate()
+        .flat_map(|(word, at)| at.iter().map(move |index| (*index, word)))
+        .collect::<Vec<_>>();
+    hits.sort();
+    let mut counts = vec![0usize; places.len()];
+    let mut covered = 0;
+    let mut best = (hits.first().map_or(0, |hit| hit.0), usize::MAX);
+    let mut left = 0;
+    for &(index, word) in &hits {
+        counts[word] += 1;
+        if counts[word] == 1 {
+            covered += 1;
+        }
+        while covered == places.len() {
+            let (first, first_word) = hits[left];
+            if index - first < best.1 {
+                best = (first, index - first);
             }
-            if weight == 1.0 {
+            counts[first_word] -= 1;
+            if counts[first_word] == 0 {
+                covered -= 1;
+            }
+            left += 1;
+        }
+    }
+    best
+}
+
+/// Where the words sit side by side as whole words; an exact query allows up to 16
+/// whitespace characters between two words, without a blank line.
+fn phrase_start(text: &str, words: &[String], exact: bool) -> Option<usize> {
+    if words.len() < 2 {
+        return None;
+    }
+    let first = &words[0];
+    for (start, _) in text.match_indices(first.as_str()) {
+        if text[..start].chars().next_back().is_some_and(is_word_char) {
+            continue;
+        }
+        let mut end = start + first.len();
+        let mut ok = true;
+        for word in &words[1..] {
+            let rest = &text[end..];
+            let gap = rest.len() - rest.trim_start_matches(char::is_whitespace).len();
+            let between = &rest[..gap];
+            if gap == 0
+                || (exact && (between.chars().count() > 16 || between.matches('\n').count() > 1))
+            {
+                ok = false;
                 break;
             }
+            let next = end + gap;
+            if !text[next..].starts_with(word.as_str()) {
+                ok = false;
+                break;
+            }
+            end = next + word.len();
         }
-        let (weight, index) = best?;
-        score += weight;
-        first = first.min(index);
-        end = end.max(index + word.len());
+        if ok && !text[end..].chars().next().is_some_and(is_word_char) {
+            return Some(start);
+        }
     }
-    if first == usize::MAX {
+    None
+}
+
+/// Grades a message against the query like the TypeScript message matcher.
+fn quality(text: &str, query: &str) -> Option<(f64, usize)> {
+    let (long, short, words, exact) = message_tokens(query);
+    if long.is_empty() {
         return None;
     }
-    score /= words.len() as f64;
-    if words.len() > 1 {
-        if let Some(start) = text.find(&phrase) {
-            score += 0.25;
-            first = start;
-        } else if exact {
+    let (text, offsets) = fold(text, true);
+    let mut quality: f64 = 1.;
+    let mut positions = Vec::new();
+    for token in long.iter().chain(short.iter()) {
+        let (places, found) = token_places(&text, token)?;
+        if found == 0.3 && token.chars().count() < 4 {
             return None;
-        } else if end.saturating_sub(first) <= phrase.len() + 40 {
-            score += 0.1;
         }
-    } else if exact && score < 1.0 {
+        if long.contains(token) {
+            quality = quality.min(found);
+        }
+        positions.push(places);
+    }
+    let byte_offset = |index: usize| offsets[index.min(offsets.len() - 1)];
+    if let Some(start) = phrase_start(&text, &words, exact) {
+        return Some((quality + 0.25, byte_offset(start)));
+    }
+    if exact && (words.len() > 1 || quality < 1.) {
         return None;
     }
-    Some((score, offsets[first]))
+    let near = shortest_span(&positions);
+    let graded = if long.len() > 1 && near.1 <= 60 {
+        quality + 0.1
+    } else {
+        quality
+    };
+    let start = if !short.is_empty() && near.1 > 60 {
+        shortest_span(&positions[..long.len()]).0
+    } else {
+        near.0
+    };
+    Some((graded, byte_offset(start)))
 }
 
 fn safe_search_text(text: &str) -> String {
@@ -689,7 +826,7 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
                 .remove("text")
                 .unwrap_or_default();
             let text = safe_search_text(raw.as_str().unwrap_or_default());
-            let Some((score, offset)) = quality(&text, &words, exact) else {
+            let Some((score, offset)) = quality(&text, required(input, "query")?) else {
                 continue;
             };
             let current = matches.get_mut(&id);
@@ -905,11 +1042,8 @@ mod tests {
         let parts =
             markdown("Try **fresh** [coffee](https://private.example/path)\n\nParagraph two");
         assert_eq!(parts, ["Try fresh coffee", "Paragraph two"]);
-        assert_eq!(
-            quality("Have caf\u{e9} today", &["cafe"], false),
-            Some((1.0, 5))
-        );
-        assert!(quality(&parts.join(" "), &["private"], false).is_none());
+        assert_eq!(quality("Have caf\u{e9} today", "cafe"), Some((1.0, 5)));
+        assert!(quality(&parts.join(" "), "private").is_none());
     }
     #[test]
     fn search_index_tracks_persisted_messages_and_project_filters() {
