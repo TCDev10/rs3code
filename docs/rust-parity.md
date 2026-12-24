@@ -20,8 +20,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 39   | 26      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
-| Feature areas                                          | 24    | 17   | 7       | 0          | 0       |
-| **Total**                                              | 474   | 411  | 62      | 0          | 1       |
+| Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
+| **Total**                                              | 474   | 412  | 61      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
