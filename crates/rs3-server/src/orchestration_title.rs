@@ -270,17 +270,28 @@ pub(crate) fn generate(
                 linked.as_deref(),
                 &context.attachments,
             );
-            let title = crate::text_generation::generate_for_selection(
-                &state,
-                selection,
-                Some(&cwd),
-                &prompt,
-                crate::text_generation::OutputKind::Title,
-                row["projectId"].as_str(),
-            )
-            .await
-            .ok()
-            .and_then(|reply| title_from_reply(&reply));
+            // Initial titles retry twice with exponential backoff unless the
+            // provider refused, as the TypeScript regeneration service does.
+            let mut attempt = 0u32;
+            let generated = loop {
+                let result = crate::text_generation::generate_for_selection(
+                    &state,
+                    selection,
+                    Some(&cwd),
+                    &prompt,
+                    crate::text_generation::OutputKind::Title,
+                    row["projectId"].as_str(),
+                )
+                .await;
+                match result {
+                    Err(error) if initial.is_some() && attempt < 2 && !provider_refusal(&error) => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+                    }
+                    other => break other,
+                }
+            };
+            let title = generated.ok().and_then(|reply| title_from_reply(&reply));
             let unchanged = title.as_ref().is_some_and(|title| {
                 title.trim() == "New thread"
                     || (initial.is_none()
@@ -305,6 +316,36 @@ pub(crate) fn generate(
             crate::threads::publish_thread(&state, &thread);
         }
     });
+}
+
+/// An auth, permission or quota refusal fails the same way on every attempt.
+fn provider_refusal(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    let bytes = lower.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let bounded = |start: usize, end: usize| {
+        (start == 0 || !word(bytes[start - 1])) && (end >= bytes.len() || !word(bytes[end]))
+    };
+    for needle in [
+        "401",
+        "403",
+        "forbidden",
+        "unauthorized",
+        "unauthorised",
+        "quota",
+        "usage limit",
+    ] {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(needle) {
+            let start = from + offset;
+            let end = start + needle.len();
+            if bounded(start, end) {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
 }
 
 const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
@@ -886,5 +927,26 @@ continue"
     fn script_punctuation_cuts_only_after_ascii() {
         assert_eq!(script_punctuation_after_ascii("https://a.b/c。"), Some(13));
         assert_eq!(script_punctuation_after_ascii("。abc"), None);
+    }
+    #[test]
+    fn provider_refusals_are_matched_as_whole_words() {
+        for error in [
+            "HTTP 401 from provider",
+            "Request failed: 403 Forbidden",
+            "Unauthorized",
+            "unauthorised request",
+            "You exceeded your current quota",
+            "Claude usage limit reached",
+        ] {
+            assert!(provider_refusal(error), "{error}");
+        }
+        for error in [
+            "HTTP 500 internal error",
+            "connection reset",
+            "model 4013 missing",
+            "timed out",
+        ] {
+            assert!(!provider_refusal(error), "{error}");
+        }
     }
 }
