@@ -82,17 +82,12 @@ fn pr_url_authority(value: &Value) -> Option<(String, String, u64)> {
     if gitcafe {
         return None;
     }
-    let azure_host = hostname == "dev.azure.com"
-        || hostname.ends_with(".dev.azure.com")
-        || hostname.ends_with(".visualstudio.com");
-    if azure_host {
+    let azure_path =
+        regex::Regex::new(r"/((?:[^/]+/)*_git/[^/]+)/pullrequest/(\d+)(?:/|$)").unwrap();
+    if let Some(captures) = azure_path.captures(path) {
         url.port()?;
-        let azure_path = regex::Regex::new(r"(?i)/_git/[^/]+/pullrequests?/(\d+)(?:/|$)").unwrap();
-        let captures = azure_path.captures(path)?;
-        let repository = path[..captures.get(0)?.start()]
-            .trim_matches('/')
-            .to_owned();
-        let number = captures[1].parse().ok()?;
+        let repository = captures[1].trim_matches('/').to_owned();
+        let number = captures[2].parse().ok()?;
         return Some((pr_url_host(&url), repository, number));
     }
     let forgejo_path = regex::Regex::new(r"^/([^/]+(?:/[^/]+)+)/pulls/(\d+)(?:/|$)").unwrap();
@@ -180,6 +175,133 @@ fn pr_key(value: &Value) -> (String, String, Option<u64>) {
     (host.to_owned(), repo.to_owned(), number)
 }
 
+fn path_claim(path: &str, pattern: &str) -> Option<(String, u64)> {
+    let captures = regex::Regex::new(pattern).unwrap().captures(path)?;
+    let number = captures[2].parse::<u64>().ok()?;
+    (number > 0 && number <= 9_007_199_254_740_991).then(|| {
+        (
+            crate::orchestration_shell::canonical_repository_path(&captures[1]),
+            number,
+        )
+    })
+}
+
+/// A change request URL as the TypeScript source control registry parses it, with the
+/// definition that claimed it.
+fn parse_change_request_url(
+    url: &url::Url,
+) -> Option<(&'static str, String, String, u64, Option<String>)> {
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return None;
+    }
+    let hostname = url.host_str()?.to_lowercase();
+    let path = url.path();
+    let authority = pr_url_host(url);
+    if hostname == "git.cafe" || hostname == "staging.git.cafe" {
+        if let Some((repository, number)) = path_claim(path, r"^/([^/]+/[^/]+)/pulls?/(\d+)(?:/|$)")
+        {
+            return Some(("gitcafe", hostname, repository, number, None));
+        }
+    } else {
+        if hostname == "source.tanstack.com" {
+            if let Some((repository, number)) =
+                path_claim(path, r"^/(?:@|%40)?([^/@%]+/[^/]+)/pull/(\d+)(?:/|$)")
+            {
+                let repository = repository
+                    .strip_suffix(".private")
+                    .unwrap_or(&repository)
+                    .to_owned();
+                return Some(("tanstack", hostname, repository, number, None));
+            }
+        }
+        if hostname == "cursor.com" || hostname == "www.cursor.com" {
+            if let Some((repository, number)) =
+                path_claim(path, r"^/codebase/([^/]+/[^/]+)/pull/(\d+)(?:/|$)")
+            {
+                return Some((
+                    "origin",
+                    "origin.cursor.com".into(),
+                    repository,
+                    number,
+                    None,
+                ));
+            }
+        }
+        if let Some((repository, number)) =
+            path_claim(path, r"^/((?:[^/]+/)*_git/[^/]+)/pullrequest/(\d+)(?:/|$)")
+        {
+            let port = url.port().map(|_| authority.clone());
+            return Some(("azure", hostname, repository, number, port));
+        }
+        if let Some((repository, number)) =
+            path_claim(path, r"^/([^/]+(?:/[^/]+)+)/-/merge_requests/(\d+)(?:/|$)")
+        {
+            return Some(("gitlab", hostname, repository, number, None));
+        }
+        if let Some((repository, number)) = path_claim(path, r"^/([^/]+/[^/]+)/pull/(\d+)(?:/|$)") {
+            return Some(("github", hostname, repository, number, None));
+        }
+        if let Some((repository, number)) =
+            path_claim(path, r"^/([^/]+(?:/[^/]+)+)/pulls/(\d+)(?:/|$)")
+        {
+            return Some(("forgejo", hostname, repository, number, Some(authority)));
+        }
+        let bitbucket = hostname == "bitbucket.org"
+            || hostname.ends_with(".bitbucket.org")
+            || hostname.split('.').any(|label| label == "bitbucket");
+        if bitbucket {
+            if let Some((repository, number)) =
+                path_claim(path, r"^/([^/]+/[^/]+)/pull-requests/(\d+)(?:/|$)")
+            {
+                return Some(("bitbucket", hostname, repository, number, None));
+            }
+        }
+    }
+    None
+}
+
+fn canonical_forge_key(host: &str, repository: &str) -> (String, String) {
+    let key = pr_key(&json!({"host": host, "repository": repository, "number": 1}));
+    (key.0, key.1)
+}
+
+/// The key of a legacy linked or branch pull request, as the TypeScript
+/// legacyThreadPullRequestKey reads it: from the URL when a forge claims it and the
+/// URL's number matches, for Forgejo, Azure DevOps and TanStack Source links.
+fn legacy_pr_key(linked: &Value) -> (String, String, Option<u64>) {
+    let number = linked["number"].as_u64();
+    let url = linked["url"].as_str().unwrap_or_default();
+    if let Ok(parsed_url) = url::Url::parse(url) {
+        if let Some((kind, host, repository, parsed_number, authority)) =
+            parse_change_request_url(&parsed_url)
+        {
+            let azure_known =
+                kind == "azure" && canonical_forge_key(&host, &repository).0 == "dev.azure.com";
+            if number == Some(parsed_number)
+                && (authority.is_some() || kind == "tanstack" || azure_known)
+            {
+                let (host, repository) =
+                    canonical_forge_key(authority.as_deref().unwrap_or(&host), &repository);
+                return (host, repository, Some(parsed_number));
+            }
+        }
+    }
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_lowercase))
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    (
+        host,
+        linked["repository"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
+        number,
+    )
+}
+
 fn canonical_pr_url(value: &str) -> String {
     if let Ok(uri) = value.parse::<axum::http::Uri>() {
         if let Some(host @ ("git.cafe" | "staging.git.cafe")) = uri.host() {
@@ -211,7 +333,7 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
         None if thread["linkedPullRequest"].is_object() => {
             let linked = &thread["linkedPullRequest"];
             let mut link = pr_link(
-                &pr_key(linked),
+                &legacy_pr_key(linked),
                 linked["url"].as_str().unwrap_or_default(),
                 "manual",
                 &json!("1970-01-01T00:00:00.000Z"),
@@ -227,8 +349,8 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
         copy_field(thread, cmd, "branchPullRequest");
         if let Some(replacement) = cmd.get("linkedPullRequest") {
             let url = required(replacement, "url")?;
-            let old = pr_key(&thread["linkedPullRequest"]);
-            let new = pr_key(replacement);
+            let old = legacy_pr_key(&thread["linkedPullRequest"]);
+            let new = legacy_pr_key(replacement);
             let mut link = pr_link(&new, url, "manual", now);
             if let Some(existing) = links.iter().find(|link| pr_key(link) == new) {
                 for key in ["watch", "endedWatch", "repositoryWebUrl"] {
@@ -319,7 +441,7 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                     return Ok(());
                 }
                 let branch = &thread["branchPullRequest"];
-                let branch_key = pr_key(branch);
+                let branch_key = legacy_pr_key(branch);
                 if (cmd["source"] == "manual"
                     || (cmd["source"] == "created"
                         && (branch_key.0 != key.0 || branch_key.1 != key.1)))
@@ -339,7 +461,7 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                 return Ok(());
             };
             let mut link = links.remove(position);
-            if pr_key(&thread["branchPullRequest"]) == key
+            if legacy_pr_key(&thread["branchPullRequest"]) == key
                 || link["source"] == "stack"
                 || link["source"] == "stack-dismissed"
                 || !link["stack"].is_null()
@@ -428,7 +550,7 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
         let linked = &thread["linkedPullRequest"];
         if linked.is_object()
             && !links.iter().any(|other| {
-                other["source"] != "stack-dismissed" && pr_key(other) == pr_key(linked)
+                other["source"] != "stack-dismissed" && pr_key(other) == legacy_pr_key(linked)
             })
         {
             thread["linkedPullRequest"] = Value::Null;
@@ -1387,6 +1509,88 @@ mod tests {
         assert!(thread["linkedPullRequest"].is_null());
     }
     #[test]
+    #[test]
+    fn legacy_pull_request_keys_follow_the_url_like_typescript() {
+        let key = |repository: &str, number: u64, url: &str| {
+            legacy_pr_key(
+                &json!({"projectId":"p","repository":repository,"number":number,"url":url}),
+            )
+        };
+        let expect = |host: &str, repository: &str, number: u64| {
+            (host.to_owned(), repository.to_owned(), Some(number))
+        };
+        // GitHub links keep the stored repository and the URL host.
+        assert_eq!(
+            key("other/repo", 3, "https://github.com/team/repo/pull/3"),
+            expect("github.com", "other/repo", 3)
+        );
+        // Forgejo links take the URL's repository and keep the port.
+        assert_eq!(
+            key(
+                "other/repo",
+                3,
+                "https://forge.example:3000/team/repo/pulls/3"
+            ),
+            expect("forge.example:3000", "team/repo", 3)
+        );
+        assert_eq!(
+            key("other/repo", 3, "https://git.example/team/repo/pulls/3"),
+            expect("git.example", "team/repo", 3)
+        );
+        // A different number in the URL leaves the stored repository.
+        assert_eq!(
+            key("other/repo", 4, "https://git.example/team/repo/pulls/3"),
+            expect("git.example", "other/repo", 4)
+        );
+        // Azure DevOps links take the URL's repository, with a port when it has one.
+        assert_eq!(
+            key(
+                "x",
+                3,
+                "https://dev.azure.com/org/project/_git/repo/pullrequest/3"
+            ),
+            expect("dev.azure.com", "org/project/_git/repo", 3)
+        );
+        assert_eq!(
+            key(
+                "x",
+                3,
+                "https://dev.azure.com:8443/org/project/_git/repo/pullrequest/3"
+            ),
+            expect("dev.azure.com:8443", "org/project/_git/repo", 3)
+        );
+        assert_eq!(
+            key(
+                "x",
+                3,
+                "https://org.visualstudio.com/project/_git/repo/pullrequest/3"
+            ),
+            expect("dev.azure.com", "org/project/_git/repo", 3)
+        );
+        // TanStack Source links take the URL's repository without its companion suffix.
+        assert_eq!(
+            key(
+                "@team/repo.private",
+                3,
+                "https://source.tanstack.com/@team/repo.private/pull/3"
+            ),
+            expect("source.tanstack.com", "team/repo", 3)
+        );
+        assert_eq!(
+            key("team/repo", 3, "not a url"),
+            expect("unknown", "team/repo", 3)
+        );
+        // Stored links keep an Azure DevOps port.
+        assert_eq!(
+            pr_key(
+                &json!({"host":"dev.azure.com","repository":"org/project/_git/repo","number":3,
+                "url":"https://dev.azure.com:8443/org/project/_git/repo/pullrequest/3"})
+            )
+            .0,
+            "dev.azure.com:8443"
+        );
+    }
+
     fn pull_request_keys_unify_forge_aliases() {
         let key =
             |host, repository| pr_key(&json!({"host":host,"repository":repository,"number":5}));
