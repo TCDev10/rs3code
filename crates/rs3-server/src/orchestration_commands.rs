@@ -231,7 +231,14 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
         }
         return Ok(());
     }
-    let key = pr_key(cmd);
+    // A sync's url is the host's address for the link it names, not part of that key.
+    let key = if kind == "thread.pull-request-link.sync" {
+        let mut named = cmd.clone();
+        named.as_object_mut().map(|object| object.remove("url"));
+        pr_key(&named)
+    } else {
+        pr_key(cmd)
+    };
     if key.0.is_empty() || key.1.is_empty() || key.2.is_none_or(|number| number == 0) {
         return Err("Invalid pull request key".into());
     }
