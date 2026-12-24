@@ -600,6 +600,36 @@ fn thread_usage_boost(thread: &Value, now: i64) -> f64 {
     (1.0 + recency + 0.5 * (1.0 + opens).log2() + lifecycle).min(2.5)
 }
 
+/// Latest message the user wrote in each thread, and whether any user-role message exists.
+fn latest_user_messages(
+    db: &crate::db::Database,
+) -> Result<HashMap<String, (Option<String>, bool)>, String> {
+    let conn = db.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT threads.thread_id,
+               (SELECT messages.updated_at FROM orchestration_v2_projection_messages AS messages
+                 WHERE messages.thread_id = threads.thread_id AND messages.role = 'user'
+                   AND COALESCE(json_extract(messages.payload_json, '$.createdBy'), 'user') = 'user'
+                   AND json_extract(messages.payload_json, '$.scheduledTaskId') IS NULL
+                 ORDER BY messages.updated_at DESC, messages.message_id DESC LIMIT 1),
+               EXISTS (SELECT 1 FROM orchestration_v2_projection_messages AS messages
+                 WHERE messages.thread_id = threads.thread_id AND messages.role = 'user')
+             FROM orchestration_v2_projection_threads AS threads",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?),
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<HashMap<_, _>, _>>()
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, String> {
     let raw = required(input, "query")?.trim();
     if !(2..=200).contains(&raw.encode_utf16().count()) {
@@ -716,66 +746,61 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
             ))
         })
         .collect();
-    let mut older = shells
+    let older_threads: Vec<_> = shells
         .iter()
         .filter(|thread| {
             crate::orchestration::settled_before(thread, before, None)
+                && thread["lineage"]["workflowStep"] != true
+                && thread["handoff"]["state"] != "departed"
                 && input["projectIds"]
                     .as_array()
                     .is_none_or(|ids| ids.contains(&thread["projectId"]))
         })
-        .filter_map(|thread| {
-            let mut fields = [
-                thread["title"].as_str(),
-                thread["branch"].as_str(),
-                thread["id"].as_str(),
-                thread["projectId"]
-                    .as_str()
-                    .and_then(|id| projects.get(id).map(String::as_str)),
-                input["environmentLabel"].as_str(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-            for issue in list(thread, "issues") {
-                fields.extend(
-                    [issue["displayKey"].as_str(), issue["url"].as_str()]
-                        .into_iter()
-                        .flatten(),
-                );
-            }
-            for pull in list(thread, "pullRequests") {
-                fields.extend(
-                    [pull["url"].as_str(), pull["snapshot"]["title"].as_str()]
-                        .into_iter()
-                        .flatten(),
-                );
-            }
-            fields
-                .into_iter()
-                .filter_map(|text| quality(text, &words, exact).map(|(score, _)| score))
-                .max_by(f64::total_cmp)
-                .map(|score| (score, thread))
-        })
-        .collect::<Vec<_>>();
-    older.sort_by(|(a, left), (b, right)| {
-        b.total_cmp(a)
-            .then(right["settledAt"].as_str().cmp(&left["settledAt"].as_str()))
-    });
-    let mut older: Vec<_> = older
-        .into_iter()
-        .take(15)
-        .map(|(_, thread)| thread)
         .collect();
-    for row in &rows {
-        if let Some(thread) = row["threadId"]
-            .as_str()
-            .and_then(|id| by_id.get(id))
-            .copied()
-        {
-            if crate::orchestration::settled_before(thread, before, None)
-                && !older.iter().any(|old| old["id"] == thread["id"])
+    let activity = latest_user_messages(&state.db)?;
+    let candidates: Vec<_> = older_threads
+        .iter()
+        .filter_map(|thread| {
+            let id = thread["id"].as_str().unwrap_or_default();
+            // Title candidates come from live projects only.
+            if !thread["projectId"]
+                .as_str()
+                .is_some_and(|id| projects.contains_key(id))
             {
+                return None;
+            }
+            let (latest, any_user) = activity.get(id).cloned().unwrap_or((None, false));
+            Some(crate::orchestration_palette::Candidate {
+                thread,
+                project_title: thread["projectId"]
+                    .as_str()
+                    .and_then(|id| projects.get(id).map(String::as_str))
+                    .unwrap_or_default(),
+                latest_user_message_at: latest,
+                has_user_role_message: any_user,
+            })
+        })
+        .collect();
+    let ranked = crate::orchestration_palette::rank_titles(
+        &candidates,
+        raw,
+        input["environmentLabel"].as_str(),
+        now,
+        true,
+    );
+    let find = |id: &str| {
+        older_threads
+            .iter()
+            .find(|thread| thread["id"] == id)
+            .copied()
+    };
+    let mut older: Vec<&Value> = ranked.iter().take(15).filter_map(|id| find(id)).collect();
+    for row in &rows {
+        let Some(id) = row["threadId"].as_str() else {
+            continue;
+        };
+        if let Some(thread) = find(id) {
+            if !older.iter().any(|old| old["id"] == thread["id"]) {
                 older.push(thread);
             }
         }

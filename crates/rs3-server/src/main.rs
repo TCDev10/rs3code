@@ -50,6 +50,7 @@ mod orchestration_guest;
 mod orchestration_http;
 mod orchestration_lineage;
 mod orchestration_native;
+mod orchestration_palette;
 mod orchestration_prepare;
 mod orchestration_pull_watch;
 mod orchestration_recovery;
