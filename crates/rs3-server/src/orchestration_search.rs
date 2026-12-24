@@ -635,6 +635,61 @@ fn quality(text: &str, query: &str) -> Option<(f64, usize)> {
 }
 
 /// A message as thread search reads it: its text as it reads, with webhook URL tokens withheld.
+/// Brings stored readable search text in line with the TypeScript projection, which
+/// stores it when a message settles. Messages Rust wrote keep NULL or the raw text.
+fn refresh_readable_search_text(connection: &rusqlite::Connection) -> Result<(), String> {
+    let check = |error: rusqlite::Error| error.to_string();
+    let has_column: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_messages') WHERE name='search_text')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(check)?;
+    if !has_column {
+        return Ok(());
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT message_id,streaming,json_extract(payload_json,'$.text'),search_text
+               FROM orchestration_v2_projection_messages
+              WHERE json_valid(payload_json)
+                AND (streaming<>0 OR search_text IS NOT NULL
+                     OR instr(json_extract(payload_json,'$.text'),'[')>0)",
+        )
+        .map_err(check)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(check)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(check)?;
+    drop(statement);
+    for (id, streaming, text, stored) in rows {
+        let wanted = if streaming != 0 {
+            None
+        } else {
+            text.as_deref()
+                .and_then(crate::orchestration_readable::readable_search_text)
+        };
+        if wanted != stored {
+            connection
+                .execute(
+                    "UPDATE orchestration_v2_projection_messages SET search_text=?2 WHERE message_id=?1",
+                    rusqlite::params![id, wanted],
+                )
+                .map_err(check)?;
+        }
+    }
+    Ok(())
+}
+
 fn safe_search_text(text: &str) -> String {
     let withheld =
         regex::Regex::new(r#"(/(?:v1/hooks/[0-9a-f]{16}|api/hooks)/[^/\s"'\\]+/)[A-Za-z0-9_-]+"#)
@@ -693,6 +748,7 @@ fn search_rows(
     use rusqlite::params;
     let connection = db.conn.lock().unwrap();
     let check = |error: rusqlite::Error| error.to_string();
+    refresh_readable_search_text(&connection)?;
     let index: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')",
         [],|row| row.get(0),
@@ -930,7 +986,9 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
                 .unwrap()
                 .remove("text")
                 .unwrap_or_default();
-            let text = safe_search_text(raw.as_str().unwrap_or_default());
+            let text = safe_search_text(&crate::orchestration_readable::plain_search_text(
+                raw.as_str().unwrap_or_default(),
+            ));
             let Some((score, offset)) = quality(&text, required(input, "query")?) else {
                 continue;
             };
@@ -1182,6 +1240,52 @@ alpha\n## beta"
         assert!(quality(&parts.join(" "), "private").is_none());
     }
     #[test]
+    #[test]
+    fn search_finds_link_labels_as_they_read_like_typescript() {
+        let db = crate::db::Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.mutate_project(
+            &json!({"type":"project.create","commandId":"p","projectId":"project",
+            "workspaceRoot":".","title":"Project"}),
+            now,
+        )
+        .unwrap();
+        db.create_thread(
+            &json!({"id":"thread","projectId":"project","title":"Test thread",
+            "providerInstanceId":"codex","runtimeMode":"full-access","interactionMode":"default",
+            "createdAt":now,"updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        db.add_user_message(
+            "thread",
+            "message",
+            &json!({"text":r"Fix [\_\_init\_\_.py](pkg/__init__.py) and [&#91;TODO&#93;.md](notes/x)"}),
+            "dispatch",
+            "queued",
+            now,
+        )
+        .unwrap();
+        let stored = || -> Option<String> {
+            db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT search_text FROM orchestration_v2_projection_messages WHERE message_id='message'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            })
+        };
+        assert_eq!(stored(), None);
+        // The escaped label is indexed as it reads, so the trigram index finds the name as typed.
+        let rows = search_rows(&db, &Value::Null, &["__init__.py"], false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(stored().as_deref(), Some("Fix __init__.py and [TODO].md"));
+        let text =
+            crate::orchestration_readable::plain_search_text(rows[0]["text"].as_str().unwrap());
+        assert_eq!(quality(&text, "[TODO].md").map(|found| found.0), Some(1.0));
+    }
     fn search_index_tracks_persisted_messages_and_project_filters() {
         let db = crate::db::Database::open_in_memory();
         let now = "2026-01-01T10:00:00Z";

@@ -53,6 +53,7 @@ mod orchestration_native;
 mod orchestration_palette;
 mod orchestration_prepare;
 mod orchestration_pull_watch;
+mod orchestration_readable;
 mod orchestration_recovery;
 mod orchestration_runs;
 mod orchestration_runtime;

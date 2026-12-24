@@ -17,11 +17,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 260  | 13      | 0          | 1       |
 | HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 40   | 25      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 413  | 60      | 0          | 1       |
+| **Total**                                              | 474   | 416  | 57      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -259,7 +259,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. Remaining range and import-proof differences match getTurnDiff. |
 | orchestration.searchThread | request | done | Searches rendered Markdown messages and plans with occurrence counts, nearby-text matching and skill labels. |
 | orchestration.searchThreadStream | stream | done | Streams progressive results and a final occurrence count over rendered thread content. |
-| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. Exact phrase searches use the NEAR query, and readable search text and hidden messages match TypeScript; older-settled title ranking now uses the palette scoring (fields, linked pull requests and issues, exact queries, picks, lifecycle), adapted from Ferrum; message matches are graded like the TypeScript message matcher (whole word, prefix and mid-word grades, short narrowing words, hex ids, phrases and near spans) and ranked by the user's latest message; messages are read as they read, with webhook tokens withheld, phrases stop at Markdown headings and blank lines, two-character CJK words scan instead of using the trigram index, and candidate limits follow TypeScript; percent-encoded link labels are not decoded yet. |
+| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. Exact phrase searches use the NEAR query, and readable search text and hidden messages match TypeScript; older-settled title ranking now uses the palette scoring (fields, linked pull requests and issues, exact queries, picks, lifecycle), adapted from Ferrum; message matches are graded like the TypeScript message matcher (whole word, prefix and mid-word grades, short narrowing words, hex ids, phrases and near spans) and ranked by the user's latest message; messages are read as they read, with webhook tokens withheld, phrases stop at Markdown headings and blank lines, two-character CJK words scan instead of using the trigram index, and candidate limits follow TypeScript; messages are matched as they read, with link labels decoded (escapes, bracket entities, inline code kept) and assistant quote citations replaced by their quote and comment, and stored readable search text is refreshed before a search as the TypeScript projection stores it; short narrowing words are not yet checked to filter index candidates as the TypeScript substring and spelling filters do. |
 | orchestration.getArchivedShellSnapshot | request | done | Returns archived shells with repository identity and optional compact and interned ID encoding. |
 | orchestration.getThreadFamily | request | done | Reads active shells with the selected thread family root |
 | orchestration.getThreadTitles | request | done | Maps requested live and archived thread IDs to their stored titles |
