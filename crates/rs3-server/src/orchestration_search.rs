@@ -739,6 +739,188 @@ fn snippet(text: &str, offset: usize) -> String {
     )
 }
 
+const DROPPED_ACCENTS: [char; 25] = [
+    '\u{300}', '\u{301}', '\u{302}', '\u{303}', '\u{304}', '\u{306}', '\u{307}', '\u{308}',
+    '\u{309}', '\u{30a}', '\u{30b}', '\u{30c}', '\u{30f}', '\u{311}', '\u{31b}', '\u{323}',
+    '\u{324}', '\u{325}', '\u{326}', '\u{327}', '\u{328}', '\u{32d}', '\u{32e}', '\u{330}',
+    '\u{331}',
+];
+
+/// A letter as the palette fold reads it: lowercase, without its accents.
+fn fold_letter(c: char) -> String {
+    c.to_lowercase()
+        .nfd()
+        .filter(|point| !is_combining_mark(*point))
+        .collect()
+}
+
+/// Latin letters that fold to each ASCII letter, as TypeScript lists them.
+fn accented_forms(letter: char) -> Vec<char> {
+    (0xc0..0x250)
+        .chain(0x1e00..0x1f00)
+        .filter_map(char::from_u32)
+        .filter(|c| fold_letter(*c) == letter.to_string())
+        .collect()
+}
+
+fn is_latin_substring_token(token: &str) -> bool {
+    token.chars().all(|c| {
+        c.is_ascii()
+            || ((0xc0..0x250).contains(&(c as u32)) || (0x1e00..0x1f00).contains(&(c as u32)))
+                && fold_letter(c).chars().all(|f| f.is_ascii_lowercase())
+                && fold_letter(c).chars().count() == 1
+    })
+}
+
+fn sql_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// A GLOB pattern for the token anywhere, in any case and with or without Latin accents.
+fn accent_insensitive_glob(token: &str) -> String {
+    let mut pattern = String::from("*");
+    for c in token.chars() {
+        let folded = fold_letter(c);
+        let mut letters = folded.chars();
+        match (letters.next(), letters.next()) {
+            (Some(letter), None) if letter.is_ascii_lowercase() => {
+                pattern.push('[');
+                pattern.push(letter);
+                pattern.push(letter.to_ascii_uppercase());
+                pattern.extend(accented_forms(letter));
+                pattern.push(']');
+            }
+            _ => {
+                if matches!(c, '*' | '?' | '[') {
+                    pattern.push('[');
+                    pattern.push(c);
+                    pattern.push(']');
+                } else {
+                    pattern.push(c);
+                }
+            }
+        }
+    }
+    pattern.push('*');
+    pattern
+}
+
+/// SQLite's lower() folds ASCII only, so a short word is checked as each spelling it can match.
+fn short_token_spellings(token: &str) -> Vec<String> {
+    let chars: Vec<char> = token.chars().collect();
+    let mut spellings: Vec<String> = vec![String::new()];
+    for (index, &c) in chars.iter().enumerate() {
+        let forms: Vec<String> = if c == '\u{3c3}' || c == '\u{3c2}' {
+            if index > 0 && index == chars.len() - 1 {
+                vec!["\u{3c3}".into(), "\u{3c2}".into(), "\u{3a3}".into()]
+            } else {
+                vec![c.to_string(), "\u{3a3}".into()]
+            }
+        } else {
+            let plain = c
+                .nfd()
+                .filter(|p| !is_combining_mark(*p))
+                .collect::<String>();
+            let mut forms = vec![
+                c.to_string(),
+                c.to_uppercase().collect(),
+                plain.clone(),
+                plain.to_uppercase(),
+            ];
+            if c.is_ascii_lowercase() {
+                forms.extend(accented_forms(c).into_iter().map(|f| f.to_string()));
+            }
+            forms
+        };
+        spellings = spellings
+            .iter()
+            .flat_map(|prefix| forms.iter().map(move |form| format!("{prefix}{form}")))
+            .collect();
+    }
+    let mut all = Vec::new();
+    for spelling in spellings {
+        let nfc = spelling.nfc().collect::<String>();
+        for form in [spelling, nfc] {
+            if !all.contains(&form) {
+                all.push(form);
+            }
+        }
+    }
+    all
+}
+
+/// SQL conditions that keep only candidates holding every narrowing word, as the
+/// TypeScript substring and spelling filters do.
+fn narrowing_filters(long: &[&str], short: &[&str], indexed: bool) -> String {
+    let narrowing: Vec<&&str> = short
+        .iter()
+        .filter(|token| is_latin_substring_token(token))
+        .collect();
+    let mut substrings: Vec<&str> = Vec::new();
+    if !indexed {
+        substrings.extend(long.iter().copied());
+    }
+    substrings.extend(narrowing.iter().map(|token| **token));
+    let spellings: Vec<Vec<String>> = short
+        .iter()
+        .filter(|token| !is_latin_substring_token(token))
+        .map(|token| short_token_spellings(token))
+        .collect();
+    let readable = "replace(replace(COALESCE(m.search_text, json_extract(m.payload_json,'$.text')), char(8217), ''''), char(8216), '''')";
+    let stripped = DROPPED_ACCENTS
+        .iter()
+        .fold(readable.to_string(), |inner, accent| {
+            format!("replace({inner}, char({}), '')", *accent as u32)
+        });
+    let holds_dropped = DROPPED_ACCENTS
+        .iter()
+        .map(|accent| format!("instr({readable}, char({})) > 0", *accent as u32))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let text = format!("(SELECT CASE WHEN {holds_dropped} THEN {stripped} ELSE {readable} END)");
+    let mut leads: Vec<String> = Vec::new();
+    for letter in 'a'..='z' {
+        for form in accented_forms(letter) {
+            let mut buffer = [0u8; 4];
+            let bytes = form.encode_utf8(&mut buffer).as_bytes();
+            let lead = format!("x'{:02X}'", bytes[0]);
+            if !leads.contains(&lead) {
+                leads.push(lead);
+            }
+        }
+    }
+    let holds_accented = leads
+        .iter()
+        .map(|lead| format!("instr(CAST({text} AS BLOB), {lead}) > 0"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut sql = String::new();
+    for token in substrings {
+        let accented = token.chars().any(|c| {
+            !c.is_ascii()
+                && ((0xc0..0x250).contains(&(c as u32)) || (0x1e00..0x1f00).contains(&(c as u32)))
+                && is_latin_substring_token(&c.to_string())
+        });
+        sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM (SELECT {text} AS text) AS message WHERE instr(lower(message.text), {}) = 0 AND NOT (({} OR {holds_accented}) AND message.text GLOB {}))",
+            sql_literal(&token.to_lowercase()),
+            if accented { "1" } else { "0" },
+            sql_literal(&accent_insensitive_glob(token)),
+        ));
+    }
+    for forms in spellings {
+        let any = forms
+            .iter()
+            .map(|form| format!("instr(message.text, {}) > 0", sql_literal(form)))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        sql.push_str(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM (SELECT {text} AS text) AS message WHERE NOT ({any}))"
+        ));
+    }
+    sql
+}
+
 fn search_rows(
     db: &crate::db::Database,
     projects: &Value,
@@ -763,6 +945,11 @@ fn search_rows(
         .copied()
         .filter(|word| searchable(&word))
         .collect();
+    let short: Vec<&str> = terms
+        .iter()
+        .copied()
+        .filter(|word| !searchable(word))
+        .collect();
     // Two-character CJK words are too short for trigrams, so such a query scans instead.
     let trigrams = long.iter().all(|word| word.chars().count() >= 3);
     let phrases = long
@@ -786,7 +973,7 @@ fn search_rows(
     let indexed = index && trigrams && !search.is_empty();
     let (source, condition) = if indexed {
         ("orchestration_v2_message_search f JOIN orchestration_v2_projection_messages m ON m.rowid=f.rowid",
-            "f.text MATCH ?2")
+            "f.text MATCH ?2 AND f.rowid >= coalesce((SELECT c.rowid FROM orchestration_v2_message_search c WHERE c.text MATCH ?2 ORDER BY c.rowid DESC LIMIT 1 OFFSET 9999), 0)")
     } else {
         ("orchestration_v2_projection_messages m",
             "?2 IS NOT NULL AND m.rowid>(SELECT COALESCE(MAX(rowid),0)-20000 FROM orchestration_v2_projection_messages)")
@@ -796,6 +983,7 @@ fn search_rows(
     } else {
         2000
     };
+    let filters = narrowing_filters(&long, &short, indexed);
     let sql = format!(
         "SELECT m.message_id,m.thread_id,t.project_id,m.role,m.created_at,COALESCE(m.search_text,json_extract(m.payload_json,'$.text'))
           FROM {source} JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id
@@ -817,7 +1005,7 @@ fn search_rows(
                AND json_extract(items.payload_json,'$.messageId') = +m.message_id
                AND (json_extract(items.payload_json,'$.inputIntent') IS NOT 'queued_turn'
                     OR json_extract(r.payload_json,'$.startedAt') IS NOT NULL)))
-           AND (?1='null' OR t.project_id IN (SELECT value FROM json_each(?1)))
+           AND (?1='null' OR t.project_id IN (SELECT value FROM json_each(?1))){filters}
           ORDER BY m.rowid DESC LIMIT {hit_limit}"
     );
     let mut statement = connection.prepare(&sql).map_err(check)?;
