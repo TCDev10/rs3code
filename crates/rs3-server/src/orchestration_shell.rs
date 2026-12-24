@@ -59,7 +59,7 @@ fn encode_uri_component(segment: &str) -> String {
 }
 
 /// A repository path in one lower-case spelling (`canonicalRepositoryPath`).
-fn canonical_repository_path(path: &str) -> String {
+pub(crate) fn canonical_repository_path(path: &str) -> String {
     path.split('/')
         .map(|segment| match percent_decode(segment) {
             Some(decoded) => encode_uri_component(&decoded.to_lowercase()).to_lowercase(),

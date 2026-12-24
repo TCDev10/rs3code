@@ -68,23 +68,75 @@ fn update_issue(thread: &mut Value, cmd: &Value, now: &Value, link: bool) {
     thread["updatedAt"] = now.clone();
 }
 
+/// The authority a pull request URL carries for its key, as the TypeScript
+/// normalizeThreadPullRequestKey reads it: a Forgejo or Gitea link keeps its
+/// host with any port, and an Azure DevOps link keeps a non-default port.
+fn pr_url_authority(value: &Value) -> Option<(String, String, u64)> {
+    let url = url::Url::parse(value["url"].as_str()?).ok()?;
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return None;
+    }
+    let hostname = url.host_str()?.to_lowercase();
+    let path = url.path();
+    let gitcafe = hostname == "git.cafe" || hostname == "staging.git.cafe";
+    if gitcafe {
+        return None;
+    }
+    let azure_host = hostname == "dev.azure.com"
+        || hostname.ends_with(".dev.azure.com")
+        || hostname.ends_with(".visualstudio.com");
+    if azure_host {
+        url.port()?;
+        let azure_path = regex::Regex::new(r"(?i)/_git/[^/]+/pullrequests?/(\d+)(?:/|$)").unwrap();
+        let captures = azure_path.captures(path)?;
+        let repository = path[..captures.get(0)?.start()]
+            .trim_matches('/')
+            .to_owned();
+        let number = captures[1].parse().ok()?;
+        return Some((pr_url_host(&url), repository, number));
+    }
+    let forgejo_path = regex::Regex::new(r"^/([^/]+(?:/[^/]+)+)/pulls/(\d+)(?:/|$)").unwrap();
+    let captures = forgejo_path.captures(path)?;
+    let number = captures[2].parse().ok()?;
+    Some((pr_url_host(&url), captures[1].to_owned(), number))
+}
+
+fn pr_url_host(url: &url::Url) -> String {
+    let hostname = url.host_str().unwrap_or_default().to_lowercase();
+    match url.port() {
+        Some(port) => format!("{hostname}:{port}"),
+        None => hostname,
+    }
+}
+
 fn pr_key(value: &Value) -> (String, String, Option<u64>) {
-    let host = value["host"]
+    let repository = value["repository"]
         .as_str()
-        .filter(|host| !host.is_empty())
-        .map(str::to_owned)
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let authority =
+        pr_url_authority(value).and_then(|(authority, parsed_repository, parsed_number)| {
+            let same_repository =
+                crate::orchestration_shell::canonical_repository_path(&parsed_repository)
+                    == crate::orchestration_shell::canonical_repository_path(&repository);
+            (same_repository && value["number"].as_u64() == Some(parsed_number))
+                .then_some(authority)
+        });
+    let host = authority
+        .or_else(|| {
+            value["host"]
+                .as_str()
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+        })
         .or_else(|| {
             let uri = value["url"].as_str()?.parse::<axum::http::Uri>().ok()?;
             Some(uri.host()?.to_owned())
         })
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase();
-    let repository = value["repository"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .trim_matches('/')
         .to_ascii_lowercase();
     let organization = host
         .strip_suffix(".visualstudio.com")
@@ -1166,6 +1218,63 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn pull_request_keys_keep_custom_forge_authorities() {
+        let key = |host, repository, number, url| {
+            pr_key(&json!({"host":host,"repository":repository,"number":number,"url":url}))
+        };
+        assert_eq!(
+            key(
+                "forge.example",
+                "team/repo",
+                3,
+                "https://forge.example:3000/team/repo/pulls/3"
+            )
+            .0,
+            "forge.example:3000"
+        );
+        assert_eq!(
+            key(
+                "forge.example",
+                "team/repo",
+                3,
+                "https://forge.example/team/repo/pulls/3"
+            )
+            .0,
+            "forge.example"
+        );
+        assert_eq!(
+            key(
+                "forge.example",
+                "team/repo",
+                4,
+                "https://forge.example:3000/team/repo/pulls/3"
+            )
+            .0,
+            "forge.example"
+        );
+        assert_eq!(
+            key(
+                "github.com",
+                "team/repo",
+                3,
+                "https://github.com/team/repo/pull/3"
+            )
+            .0,
+            "github.com"
+        );
+        assert_eq!(
+            key(
+                "git.cafe",
+                "team/repo",
+                3,
+                "https://git.cafe/team/repo/pulls/3"
+            )
+            .0,
+            "git.cafe"
+        );
+    }
+
     fn pull_request_keys_unify_forge_aliases() {
         let key =
             |host, repository| pr_key(&json!({"host":host,"repository":repository,"number":5}));
