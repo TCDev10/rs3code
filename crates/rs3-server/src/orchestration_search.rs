@@ -48,6 +48,94 @@ fn fold(text: &str, accents: bool) -> (String, Vec<usize>) {
     (result, offsets)
 }
 
+/// Like fold, but keeps every whitespace character, so line breaks stay visible.
+fn fold_keeping_whitespace(text: &str) -> (String, Vec<usize>) {
+    let mut result = String::new();
+    let mut offsets = Vec::new();
+    for (offset, point) in text.char_indices() {
+        let c = fold_character(point);
+        if c.is_whitespace() {
+            result.push(c);
+            offsets.push(offset);
+            continue;
+        }
+        let lower = c.to_lowercase().collect::<String>();
+        let normalized = lower
+            .nfd()
+            .filter(|point| !is_combining_mark(*point))
+            .collect::<String>();
+        result.push_str(&normalized);
+        offsets.extend(std::iter::repeat_n(offset, normalized.len()));
+    }
+    offsets.push(text.len());
+    (result, offsets)
+}
+
+/// Where the Markdown headings outside fenced code end, as byte offsets in the text.
+fn heading_line_ends(text: &str) -> Vec<usize> {
+    let fence = |line: &str| -> Option<(char, usize)> {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            return None;
+        }
+        let marker = trimmed
+            .chars()
+            .next()
+            .filter(|c| *c == '\u{60}' || *c == '~')?;
+        let length = trimmed.chars().take_while(|c| *c == marker).count();
+        (length >= 3).then_some((marker, length))
+    };
+    let heading = |line: &str| {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            return false;
+        }
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        (1..=6).contains(&hashes)
+            && trimmed[hashes..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+    };
+    let mut ends = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    let mut start = 0;
+    for line in text.split('\n') {
+        let opener = fence(line);
+        match open {
+            Some((marker, length)) => {
+                if opener.is_some_and(|(m, l)| m == marker && l >= length) {
+                    open = None;
+                }
+            }
+            None => {
+                if opener.is_some() {
+                    open = opener;
+                } else if heading(line) {
+                    ends.push(start + line.len());
+                }
+            }
+        }
+        start += line.len() + 1;
+    }
+    ends
+}
+
+fn blank_line(between: &str) -> bool {
+    let mut newlines = 0;
+    for c in between.chars() {
+        if c == '\n' {
+            newlines += 1;
+            if newlines > 1 {
+                return true;
+            }
+        } else if !matches!(c, ' ' | '\t' | '\r' | '\u{b}' | '\u{c}') && newlines == 1 {
+            newlines = 0;
+        }
+    }
+    false
+}
+
 fn markdown(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut block = String::new();
@@ -462,6 +550,7 @@ fn phrase_start(text: &str, words: &[String], exact: bool) -> Option<usize> {
     if words.len() < 2 {
         return None;
     }
+    let headings = heading_line_ends(text);
     let first = &words[0];
     for (start, _) in text.match_indices(first.as_str()) {
         if text[..start].chars().next_back().is_some_and(is_word_char) {
@@ -473,8 +562,12 @@ fn phrase_start(text: &str, words: &[String], exact: bool) -> Option<usize> {
             let rest = &text[end..];
             let gap = rest.len() - rest.trim_start_matches(char::is_whitespace).len();
             let between = &rest[..gap];
+            // An exact query allows up to 16 whitespace characters between two words; any
+            // phrase stays within its paragraph.
             if gap == 0
-                || (exact && (between.chars().count() > 16 || between.matches('\n').count() > 1))
+                || blank_line(between)
+                || (exact && between.chars().count() > 16)
+                || (!exact && between.matches('\n').count() > 1)
             {
                 ok = false;
                 break;
@@ -486,7 +579,11 @@ fn phrase_start(text: &str, words: &[String], exact: bool) -> Option<usize> {
             }
             end = next + word.len();
         }
-        if ok && !text[end..].chars().next().is_some_and(is_word_char) {
+        // A heading renders as its own block, so a phrase cannot run from it into the next line.
+        let crosses_heading = text[start..end]
+            .match_indices('\n')
+            .any(|(index, _)| headings.contains(&(start + index)));
+        if ok && !crosses_heading && !text[end..].chars().next().is_some_and(is_word_char) {
             return Some(start);
         }
     }
@@ -499,6 +596,7 @@ fn quality(text: &str, query: &str) -> Option<(f64, usize)> {
     if long.is_empty() {
         return None;
     }
+    let (spaced, spaced_offsets) = fold_keeping_whitespace(text);
     let (text, offsets) = fold(text, true);
     let mut quality: f64 = 1.;
     let mut positions = Vec::new();
@@ -513,8 +611,11 @@ fn quality(text: &str, query: &str) -> Option<(f64, usize)> {
         positions.push(places);
     }
     let byte_offset = |index: usize| offsets[index.min(offsets.len() - 1)];
-    if let Some(start) = phrase_start(&text, &words, exact) {
-        return Some((quality + 0.25, byte_offset(start)));
+    if let Some(start) = phrase_start(&spaced, &words, exact) {
+        return Some((
+            quality + 0.25,
+            spaced_offsets[start.min(spaced_offsets.len() - 1)],
+        ));
     }
     if exact && (words.len() > 1 || quality < 1.) {
         return None;
@@ -533,24 +634,16 @@ fn quality(text: &str, query: &str) -> Option<(f64, usize)> {
     Some((graded, byte_offset(start)))
 }
 
+/// A message as thread search reads it: its text as it reads, with webhook URL tokens withheld.
 fn safe_search_text(text: &str) -> String {
-    let mut rendered = markdown(text).join(" ");
-    for prefix in [
-        "https://hooks.slack.com/services/",
-        "https://discord.com/api/webhooks/",
-        "https://discordapp.com/api/webhooks/",
-    ] {
-        let mut from = 0;
-        while let Some(offset) = rendered[from..].find(prefix) {
-            let start = from + offset + prefix.len();
-            let end = rendered[start..]
-                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | '>' | ']'))
-                .map_or(rendered.len(), |i| start + i);
-            rendered.replace_range(start..end, "[redacted]");
-            from = start + "[redacted]".len();
-        }
-    }
-    rendered
+    let withheld =
+        regex::Regex::new(r#"(/(?:v1/hooks/[0-9a-f]{16}|api/hooks)/[^/\s"'\\]+/)[A-Za-z0-9_-]+"#)
+            .unwrap();
+    withheld
+        .replace_all(text, |captures: &regex::Captures| {
+            format!("{}[withheld]", &captures[1])
+        })
+        .into_owned()
 }
 
 fn snippet(text: &str, offset: usize) -> String {
@@ -604,11 +697,18 @@ fn search_rows(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')",
         [],|row| row.get(0),
     ).map_err(check)?;
+    let cjk = |c: char| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ac00}'..='\u{d7af}');
+    let searchable = |word: &&str| {
+        let length = word.chars().count();
+        length >= 3 || (length == 2 && word.chars().any(cjk))
+    };
     let long: Vec<&str> = terms
         .iter()
         .copied()
-        .filter(|word| word.chars().count() >= 3)
+        .filter(|word| searchable(&word))
         .collect();
+    // Two-character CJK words are too short for trigrams, so such a query scans instead.
+    let trigrams = long.iter().all(|word| word.chars().count() >= 3);
     let phrases = long
         .iter()
         .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
@@ -627,13 +727,18 @@ fn search_rows(
     } else {
         phrases
     };
-    let indexed = index && !search.is_empty();
+    let indexed = index && trigrams && !search.is_empty();
     let (source, condition) = if indexed {
         ("orchestration_v2_message_search f JOIN orchestration_v2_projection_messages m ON m.rowid=f.rowid",
             "f.text MATCH ?2")
     } else {
         ("orchestration_v2_projection_messages m",
             "?2 IS NOT NULL AND m.rowid>(SELECT COALESCE(MAX(rowid),0)-20000 FROM orchestration_v2_projection_messages)")
+    };
+    let hit_limit = if exact && terms.len() > 1 {
+        10000
+    } else {
+        2000
     };
     let sql = format!(
         "SELECT m.message_id,m.thread_id,t.project_id,m.role,m.created_at,COALESCE(m.search_text,json_extract(m.payload_json,'$.text'))
@@ -657,7 +762,7 @@ fn search_rows(
                AND (json_extract(items.payload_json,'$.inputIntent') IS NOT 'queued_turn'
                     OR json_extract(r.payload_json,'$.startedAt') IS NOT NULL)))
            AND (?1='null' OR t.project_id IN (SELECT value FROM json_each(?1)))
-          ORDER BY m.rowid DESC LIMIT 10000"
+          ORDER BY m.rowid DESC LIMIT {hit_limit}"
     );
     let mut statement = connection.prepare(&sql).map_err(check)?;
     let rows = statement.query_map(params![projects.to_string(),search],|row| Ok(json!({
@@ -1038,6 +1143,37 @@ pub(crate) fn subscribe(
 mod tests {
     use super::*;
     #[test]
+    fn phrases_stop_at_headings_and_blank_lines_like_typescript() {
+        let phrase = |text: &str| quality(text, "alpha beta").map(|found| found.0);
+        assert_eq!(phrase("alpha beta"), Some(1.25));
+        assert_eq!(phrase("alpha\nbeta"), Some(1.25));
+        // A heading renders as its own block.
+        assert_eq!(phrase("# alpha\nbeta"), Some(1.1));
+        assert_eq!(
+            phrase(
+                "intro
+alpha\n## beta"
+            ),
+            Some(1.1)
+        );
+        // Inside fenced code a hash line is a comment, not a heading.
+        assert_eq!(
+            phrase("\u{60}\u{60}\u{60}\n# alpha\nbeta\n\u{60}\u{60}\u{60}"),
+            Some(1.25)
+        );
+        // A blank line ends the paragraph.
+        assert_eq!(phrase("alpha\n\nbeta"), Some(1.1));
+        // Markdown markers stay in the text search reads, and webhook tokens are withheld.
+        assert_eq!(
+            safe_search_text("see [coffee](https://private.example/path)"),
+            "see [coffee](https://private.example/path)"
+        );
+        assert_eq!(
+            safe_search_text("https://t3.example/api/hooks/abc/SECRET123"),
+            "https://t3.example/api/hooks/abc/[withheld]"
+        );
+    }
+
     fn search_finds_rendered_labels_and_skips_markdown_urls() {
         let parts =
             markdown("Try **fresh** [coffee](https://private.example/path)\n\nParagraph two");
