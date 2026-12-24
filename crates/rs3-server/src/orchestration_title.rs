@@ -275,6 +275,7 @@ pub(crate) fn generate(
                 selection,
                 Some(&cwd),
                 &prompt,
+                crate::text_generation::OutputKind::Title,
             )
             .await
             .ok()

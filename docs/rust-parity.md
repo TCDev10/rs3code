@@ -272,7 +272,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | orchestration.getWorkflowScript | request | done | Reads bounded JavaScript from the contained Claude projects directory and rejects invalid paths |
 | orchestration.getNativeChildWork | request | partial | Reads bounded Antigravity conversation DB and transcript evidence, including truncated launch-prompt prefixes. Ambiguous sibling matches and scans past the record bound still return no children. |
 | orchestration.getTurnItem | request | done | Reads an individual stored turn item by thread and item ID |
-| orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates Codex or Claude titles. Title providers other than Codex and Claude remain, and worktree preparation runs before the launch reply. |
+| orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates titles through the configured text generation backend. Title provider fallback remains, and worktree preparation runs before the launch reply. |
 | orchestration.subscribeShell | stream | done | Streams snapshots or bounded event-log replay, synchronization markers and subsequent project and thread changes. |
 | orchestration.subscribeThread | stream | done | snapshot plus live thread changes |
 | orchestration.subscribeCommandOutput | stream | partial | Coalesces bounded Codex and Claude command output after terminal screen folding, carriage-return overwrite and SGR preservation. Other providers' live tails remain. |
@@ -454,7 +454,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.issue.unlink | done | Removes the issue matching the normalized tracker key |
 | thread.mark-unread | done | Rewinds the visit watermark to just before the latest completion and retires an expired snooze |
 | thread.merge_back | partial | Records a portable transfer to the parent and adds fork conversation to its next supported turn. Native merge-back and summaries remain. |
-| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration for Codex and Claude. Other title providers and some limit-recovery effects remain. |
+| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration through the configured text generation backend. Title provider fallback and some limit-recovery effects remain. |
 | thread.model-selection.set | partial | Checks provider availability and changes selection with compatible native resume or portable context. Live reuse and recovery across provider/model changes remain. |
 | thread.pin | done | applied to the projection |
 | thread.pin.reorder | done | Persists the requested pin order key and avoids bumping unchanged keys |
@@ -526,5 +526,5 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Workflows and delegated tasks | partial | workflows.* RPCs; no JS engine to start runs; delegated_task commands remain partial |
 | Usage, diagnostics, resource telemetry | done |  |
 | Keybindings (server.upsertKeybinding, server.removeKeybinding) | done |  |
-| Text generation (titles, commit messages, branch names) | partial | Thread titles use the TypeScript prompts and JSON replies through text generators, Codex, Claude, Cursor, Pi and Antigravity, with the TypeScript conversation context formatting, fork source history, attachment metadata, linked GitHub pull request and issue lookups, and the thread worktree or project cwd. Commit messages, feature branch names, pull request title and body, and launch-time worktree branch renaming follow the configured writer model and writing style. OpenCode and Muse text generation and provider fallback selection remain. |
+| Text generation (titles, commit messages, branch names) | partial | Thread titles use the TypeScript prompts and JSON replies through text generators, Codex, Claude, Cursor, Pi, Antigravity, OpenCode and Muse, with the TypeScript conversation context formatting, fork source history, attachment metadata, linked GitHub pull request and issue lookups, and the thread worktree or project cwd. Commit messages, feature branch names, pull request title and body, and launch-time worktree branch renaming follow the configured writer model and writing style. Provider fallback selection remains. |
 | Server updates / storage cleanup | done |  |

@@ -31,6 +31,74 @@ pub(crate) enum Backend {
         api_key: String,
         model: String,
     },
+    /// OpenCode, through its HTTP server (configured or started for the call).
+    OpenCode {
+        binary: String,
+        server_url: String,
+        server_password: String,
+        model: String,
+        agent: Option<String>,
+        variant: Option<String>,
+    },
+    /// Muse Code, through its stdio serve mode.
+    Muse {
+        binary: String,
+        model: String,
+        reasoning_effort: Option<String>,
+    },
+}
+
+/// The structured reply a generation asks for. Muse is told the JSON schema.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum OutputKind {
+    Commit { branch: bool },
+    PrContent,
+    Branch,
+    Title,
+    Transcription,
+}
+
+impl OutputKind {
+    fn operation(self) -> &'static str {
+        match self {
+            OutputKind::Commit { .. } => "generateCommitMessage",
+            OutputKind::PrContent => "generatePrContent",
+            OutputKind::Branch => "generateBranchName",
+            OutputKind::Title => "generateThreadTitle",
+            OutputKind::Transcription => "generateTranscriptionPostProcessing",
+        }
+    }
+
+    fn json_schema(self) -> &'static str {
+        match self {
+            OutputKind::Commit { branch: true } => {
+                r#"{"type":"object","properties":{"subject":{"type":"string"},"body":{"type":"string"},"branch":{"type":"string"}},"required":["subject","body","branch"],"additionalProperties":false}"#
+            }
+            OutputKind::Commit { branch: false } => {
+                r#"{"type":"object","properties":{"subject":{"type":"string"},"body":{"type":"string"}},"required":["subject","body"],"additionalProperties":false}"#
+            }
+            OutputKind::PrContent => {
+                r#"{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"],"additionalProperties":false}"#
+            }
+            OutputKind::Branch => {
+                r#"{"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"],"additionalProperties":false}"#
+            }
+            OutputKind::Title => {
+                r#"{"type":"object","properties":{"title":{"type":"string"},"needsRefinement":{"type":"boolean"}},"required":["title"],"additionalProperties":false}"#
+            }
+            OutputKind::Transcription => {
+                r#"{"type":"object","properties":{"transcription":{"type":"string"}},"required":["transcription"],"additionalProperties":false}"#
+            }
+        }
+    }
+}
+
+fn selection_option<'a>(selection: &'a Value, id: &str) -> Option<&'a str> {
+    selection["options"]
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == id)
+        .and_then(|option| option["value"].as_str())
 }
 
 pub(crate) fn driver_for_instance(state: &AppState, instance_id: &str) -> Option<String> {
@@ -79,6 +147,35 @@ pub(crate) fn backend_for(state: &AppState, selection: &Value) -> Result<Backend
         Some("codex") => Ok(Backend::Codex {
             model: model.to_owned(),
         }),
+        Some("opencode") => {
+            let cfg = crate::providers::instance_config(state, instance_id, "opencode");
+            let variant = selection_option(selection, "variant")
+                .filter(|variant| *variant != "t3:default")
+                .map(str::to_owned);
+            Ok(Backend::OpenCode {
+                binary: cfg.binary("opencode"),
+                server_url: cfg.string("serverUrl").unwrap_or_default(),
+                server_password: cfg.string("serverPassword").unwrap_or_default(),
+                model: model.to_owned(),
+                agent: selection_option(selection, "agent").map(str::to_owned),
+                variant,
+            })
+        }
+        Some("muse") => {
+            let cfg = crate::providers::instance_config(state, instance_id, "muse");
+            if !cfg.enabled {
+                return Err("Muse Code is disabled.".into());
+            }
+            Ok(Backend::Muse {
+                binary: cfg.binary("muse"),
+                model: model.to_owned(),
+                reasoning_effort: Some(
+                    selection_option(selection, "reasoningEffort")
+                        .unwrap_or("low")
+                        .to_owned(),
+                ),
+            })
+        }
         Some(driver @ ("cursor" | "pi" | "antigravity")) => {
             let cfg = crate::providers::instance_config(state, instance_id, driver);
             let default_binary = match driver {
@@ -219,6 +316,7 @@ pub(crate) async fn generate_text(
     cwd: &str,
     model: &str,
     prompt: &str,
+    output: OutputKind,
 ) -> Result<String, String> {
     match backend {
         Backend::Generator {
@@ -234,6 +332,46 @@ pub(crate) async fn generate_text(
         Backend::Codex { model: chosen } => {
             let model = if model.is_empty() { chosen } else { model };
             crate::codex_session::title(cwd, model, prompt).await
+        }
+        Backend::OpenCode {
+            binary,
+            server_url,
+            server_password,
+            model: chosen,
+            agent,
+            variant,
+        } => {
+            let model = if model.is_empty() {
+                chosen.as_str()
+            } else {
+                model
+            };
+            generate_with_opencode(
+                &OpenCodeTarget {
+                    binary,
+                    server_url,
+                    server_password,
+                    cwd,
+                    model,
+                    agent: agent.as_deref(),
+                    variant: variant.as_deref(),
+                },
+                prompt,
+                output,
+            )
+            .await
+        }
+        Backend::Muse {
+            binary,
+            model: chosen,
+            reasoning_effort,
+        } => {
+            let model = if model.is_empty() {
+                chosen.as_str()
+            } else {
+                model
+            };
+            generate_with_muse(binary, model, reasoning_effort.as_deref(), prompt, output).await
         }
         Backend::Cli {
             driver,
@@ -470,6 +608,444 @@ async fn generate_with_antigravity(
     Ok(reply)
 }
 
+fn parse_opencode_model(slug: &str) -> Option<(&str, &str)> {
+    let trimmed = slug.trim();
+    let separator = trimmed.find('/')?;
+    if separator == 0 || separator == trimmed.len() - 1 {
+        return None;
+    }
+    Some((&trimmed[..separator], &trimmed[separator + 1..]))
+}
+
+fn opencode_text_parts(value: &Value) -> (usize, String) {
+    let parts = value["parts"]
+        .as_array()
+        .or_else(|| value.pointer("/data/parts").and_then(Value::as_array));
+    let parts = parts.map(Vec::as_slice).unwrap_or(&[]);
+    let text = parts
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    (parts.len(), text)
+}
+
+fn opencode_prompt_failure_detail(error: &Value) -> String {
+    let name = error["name"].as_str().unwrap_or_default();
+    let status = error["data"]["statusCode"].as_u64();
+    if name == "ProviderAuthError" || status == Some(401) || status == Some(403) {
+        return "The model provider rejected the credentials. Check the provider's sign-in or API key in OpenCode.".into();
+    }
+    if status == Some(429) {
+        return "The model provider's usage or rate limit was reached. Try again later.".into();
+    }
+    if name == "ContextOverflowError" {
+        return "The prompt is too long for the selected model's context window.".into();
+    }
+    if name == "MessageAbortedError" {
+        return "OpenCode stopped the generation.".into();
+    }
+    if let Some(status) = status {
+        return format!("The model provider failed the request (HTTP {status}).");
+    }
+    "OpenCode could not generate the text.".into()
+}
+
+struct OpenCodeTarget<'a> {
+    binary: &'a str,
+    server_url: &'a str,
+    server_password: &'a str,
+    cwd: &'a str,
+    model: &'a str,
+    agent: Option<&'a str>,
+    variant: Option<&'a str>,
+}
+
+async fn generate_with_opencode(
+    target: &OpenCodeTarget<'_>,
+    prompt: &str,
+    output: OutputKind,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+    let Some((provider_id, model_id)) = parse_opencode_model(target.model) else {
+        return Err("OpenCode model selection must use the 'provider/model' format.".into());
+    };
+    let (base, mut child) = if !target.server_url.trim().is_empty() {
+        (
+            target.server_url.trim().trim_end_matches('/').to_owned(),
+            None,
+        )
+    } else {
+        let port = crate::providers::process::free_port()
+            .map_err(|error| format!("cannot pick an OpenCode port: {error}"))?;
+        let child = Command::new(target.binary)
+            .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
+            .current_dir(target.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| format!("cannot start opencode serve: {error}"))?;
+        let base = format!("http://127.0.0.1:{port}");
+        let mut healthy = false;
+        for _ in 0..40 {
+            let client = reqwest::Client::new();
+            for path in ["/global/health", "/api/info"] {
+                if let Ok(response) = client
+                    .get(format!("{base}{path}"))
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                {
+                    if response.status().is_success() {
+                        healthy = true;
+                        break;
+                    }
+                }
+            }
+            if healthy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if !healthy {
+            return Err("OpenCode server did not become healthy.".into());
+        }
+        (base, Some(child))
+    };
+    let result = opencode_prompt(&base, target, provider_id, model_id, prompt, output).await;
+    if let Some(child) = child.as_mut() {
+        let _ = child.kill().await;
+    }
+    result
+}
+
+async fn opencode_prompt(
+    base: &str,
+    target: &OpenCodeTarget<'_>,
+    provider_id: &str,
+    model_id: &str,
+    prompt: &str,
+    output: OutputKind,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(CLI_TIMEOUT_MS))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let password = target.server_password;
+    let auth = |request: reqwest::RequestBuilder| {
+        if password.is_empty() {
+            request
+        } else {
+            request.basic_auth("opencode", Some(password))
+        }
+    };
+    let created = auth(
+        client
+            .post(format!("{base}/session"))
+            .query(&[("directory", target.cwd)])
+            .json(&json!({
+                "title": format!("T3 Code {}", output.operation()),
+                // OpenCode Zen refuses free-model requests that carry no tools, so keep read.
+                "permission": [
+                    { "permission": "*", "pattern": "*", "action": "deny" },
+                    { "permission": "read", "pattern": "*", "action": "allow" },
+                ],
+            })),
+    )
+    .send()
+    .await
+    .map_err(|_| "OpenCode session.create request failed.".to_owned())?;
+    if !created.status().is_success() {
+        return Err("OpenCode session.create request failed.".into());
+    }
+    let created: Value = created.json().await.unwrap_or(Value::Null);
+    let session = created["id"]
+        .as_str()
+        .or_else(|| created.pointer("/data/id").and_then(Value::as_str))
+        .ok_or("OpenCode session.create returned no session payload.")?
+        .to_owned();
+    let mut body = json!({
+        "model": { "providerID": provider_id, "modelID": model_id },
+        "parts": [{ "type": "text", "text": prompt }],
+    });
+    if let Some(agent) = target.agent {
+        body["agent"] = json!(agent);
+    }
+    if let Some(variant) = target.variant {
+        body["variant"] = json!(variant);
+    }
+    let response = auth(
+        client
+            .post(format!("{base}/session/{session}/message"))
+            .query(&[("directory", target.cwd)])
+            .json(&body),
+    )
+    .send()
+    .await;
+    let outcome = match response {
+        Err(_) => Err("OpenCode session.prompt request failed.".to_owned()),
+        Ok(response) if !response.status().is_success() => {
+            Err("OpenCode session.prompt request failed.".to_owned())
+        }
+        Ok(response) => {
+            let value: Value = response.json().await.unwrap_or(Value::Null);
+            let value = value.get("data").cloned().unwrap_or(value);
+            let error = &value["info"]["error"];
+            if error.is_object() {
+                Err(opencode_prompt_failure_detail(error))
+            } else {
+                let (_, text) = opencode_text_parts(&value);
+                if text.is_empty() {
+                    Err("OpenCode returned empty output.".to_owned())
+                } else {
+                    Ok(text)
+                }
+            }
+        }
+    };
+    let _ = auth(
+        client
+            .delete(format!("{base}/session/{session}"))
+            .query(&[("directory", target.cwd)]),
+    )
+    .timeout(Duration::from_secs(5))
+    .send()
+    .await;
+    outcome
+}
+
+fn muse_failure_detail(error: Option<&Value>) -> String {
+    let kind = error
+        .and_then(|error| error["kind"].as_str())
+        .unwrap_or_default();
+    let message = error
+        .and_then(|error| error["message"].as_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let quota = error.is_some_and(|error| !error["quota"].is_null());
+    if quota
+        || message.contains("usage limit")
+        || message.contains("rate limit")
+        || message.contains("quota")
+    {
+        return "Muse Code usage limit reached. Try again after it resets.".into();
+    }
+    if kind == "authRequired" {
+        return "Muse Code is not signed in. Run `muse login` on this T3 server host.".into();
+    }
+    if kind == "modelError" {
+        return "Muse Code's model request failed. Try again or choose another Muse model.".into();
+    }
+    "Muse Code text generation failed. Check Muse login and availability on this T3 server host."
+        .into()
+}
+
+async fn generate_with_muse(
+    binary: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    prompt: &str,
+    output: OutputKind,
+) -> Result<String, String> {
+    match tokio::time::timeout(
+        Duration::from_millis(CLI_TIMEOUT_MS),
+        run_muse_generation(binary, model, reasoning_effort, prompt, output),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err("Muse request timed out.".into()),
+    }
+}
+
+async fn run_muse_generation(
+    binary: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    prompt: &str,
+    output: OutputKind,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+    // Metadata requests already include their context and do not need checkout configuration.
+    let cwd = std::env::temp_dir().join(format!("rs3-muse-text-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
+    let prompt = format!(
+        "{prompt}\n\nReturn only a JSON object matching this schema, with no markdown fences. Do not use tools or ask questions.\n{}",
+        output.json_schema()
+    );
+    let spawned = Command::new(binary)
+        .args(["serve", "--disable-shell", "--disable-write"])
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut child) = spawned else {
+        let _ = std::fs::remove_dir_all(&cwd);
+        return Err(muse_failure_detail(None));
+    };
+    let outcome = async {
+        let mut stdin = child.stdin.take().ok_or("muse stdin missing")?;
+        let stdout = child.stdout.take().ok_or("muse stdout missing")?;
+        let mut lines = BufReader::new(stdout).lines();
+        muse_request(
+            &mut stdin,
+            &mut lines,
+            1,
+            "initialize",
+            json!({
+                "clientInfo": { "name": "t3_code", "title": "T3 Code", "version": "1" },
+                "capabilities": { "requestedCapabilities": [] }
+            }),
+        )
+        .await
+        .map_err(|_| muse_failure_detail(None))?;
+        let model_id = model.trim();
+        let mut start = json!({
+            "workspaceRoot": cwd.to_string_lossy(),
+            "providerId": "meta",
+            "approvalMode": "denyUnmatched",
+        });
+        if !model_id.is_empty() && model_id != "default" {
+            start["modelId"] = json!(model_id);
+        }
+        let started = muse_request(&mut stdin, &mut lines, 2, "session/start", start)
+            .await
+            .map_err(|_| muse_failure_detail(None))?;
+        let session = started
+            .pointer("/session/sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut params = json!({
+            "sessionId": session,
+            "input": [{ "type": "text", "text": prompt }],
+        });
+        if let Some(effort) = reasoning_effort {
+            params["reasoningEffort"] = json!(effort);
+        }
+        crate::providers::process::write_line(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "turn/start", "params": params })
+                .to_string(),
+        )
+        .await?;
+        // item id, revision, text, retracted, truncated
+        let mut messages: Vec<(String, i64, String, bool, bool)> = Vec::new();
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "Muse exited before text generation completed.".to_owned())?;
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if value.get("id").and_then(Value::as_i64) == Some(3) && value.get("error").is_some() {
+                return Err(muse_failure_detail(value.get("error")));
+            }
+            let method = value["method"].as_str().unwrap_or_default();
+            let p = &value["params"];
+            match method {
+                "item/completed" | "item/updated" => {
+                    let item = &p["item"];
+                    if p["sessionId"] != session.as_str() || item["kind"] != "agentMessage" {
+                        continue;
+                    }
+                    let id = item["itemId"].as_str().unwrap_or_default().to_owned();
+                    let revision = item["revision"].as_i64().unwrap_or(0);
+                    let entry = (
+                        id.clone(),
+                        revision,
+                        item["text"].as_str().unwrap_or_default().to_owned(),
+                        item["retracted"] == true,
+                        item["truncated"] == true,
+                    );
+                    match messages.iter_mut().find(|existing| existing.0 == id) {
+                        Some(existing) if existing.1 <= revision => *existing = entry,
+                        Some(_) => {}
+                        None => messages.push(entry),
+                    }
+                }
+                "turn/completed" => {
+                    if p["sessionId"] != session.as_str() {
+                        continue;
+                    }
+                    if p["terminal"] == "completed" {
+                        let answer = messages.iter().rev().find(|item| !item.3);
+                        if answer.is_some_and(|item| item.4) {
+                            return Err(
+                                "Muse text generation returned a truncated response.".into()
+                            );
+                        }
+                        return Ok(answer.map(|item| item.2.clone()).unwrap_or_default());
+                    }
+                    let error = p.get("error").filter(|error| error.is_object());
+                    return Err(muse_failure_detail(error));
+                }
+                "approval/requested" | "userInput/requested" => {
+                    return Err(
+                        "Muse requested an interactive action during text generation.".into(),
+                    );
+                }
+                "view/gap" => {
+                    return Err("Muse text generation lost part of its response.".into());
+                }
+                _ => {}
+            }
+        }
+    }
+    .await;
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&cwd);
+    let reply: String = outcome?;
+    if reply.trim().is_empty() {
+        return Err("Muse returned invalid structured output.".into());
+    }
+    Ok(reply)
+}
+
+async fn muse_request(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    id: i64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    crate::providers::process::write_line(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let line = tokio::time::timeout(left, lines.next_line())
+            .await
+            .map_err(|_| format!("{method} timed out"))?
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("{method} closed"))?;
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("id").and_then(Value::as_i64) == Some(id) {
+            if let Some(error) = value.get("error") {
+                return Err(error.to_string());
+            }
+            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+}
+
 /// Generates using the selection's backend, creating the scratch cwd used by
 /// the TypeScript server for generations that are not tied to a checkout.
 pub(crate) async fn generate_for_selection(
@@ -477,6 +1053,7 @@ pub(crate) async fn generate_for_selection(
     selection: &Value,
     cwd: Option<&str>,
     prompt: &str,
+    output: OutputKind,
 ) -> Result<String, String> {
     let backend = backend_for(state, selection)?;
     let model = selection["model"].as_str().unwrap_or_default().to_owned();
@@ -488,7 +1065,7 @@ pub(crate) async fn generate_for_selection(
             scratch.to_string_lossy().into_owned()
         }
     };
-    generate_text(&backend, &cwd, &model, prompt).await
+    generate_text(&backend, &cwd, &model, prompt, output).await
 }
 
 pub(crate) fn limit_section(value: &str, max_chars: usize) -> String {
@@ -936,7 +1513,16 @@ pub(crate) async fn generate_commit_message(
         include_branch,
         commit_instructions,
     );
-    let reply = generate_for_selection(state, selection, Some(cwd), &prompt).await?;
+    let reply = generate_for_selection(
+        state,
+        selection,
+        Some(cwd),
+        &prompt,
+        OutputKind::Commit {
+            branch: include_branch,
+        },
+    )
+    .await?;
     let parsed = extract_json_object(&reply).ok_or_else(invalid_output)?;
     let subject = parsed["subject"].as_str().ok_or_else(invalid_output)?;
     let body = parsed["body"].as_str().ok_or_else(invalid_output)?;
@@ -954,7 +1540,8 @@ pub(crate) async fn generate_pr_content(
     input: &PrContentInput<'_>,
 ) -> Result<(String, String), String> {
     let prompt = pr_content_prompt(input);
-    let reply = generate_for_selection(state, selection, Some(cwd), &prompt).await?;
+    let reply =
+        generate_for_selection(state, selection, Some(cwd), &prompt, OutputKind::PrContent).await?;
     let parsed = extract_json_object(&reply).ok_or_else(invalid_output)?;
     let title = parsed["title"].as_str().ok_or_else(invalid_output)?;
     let body = parsed["body"].as_str().ok_or_else(invalid_output)?;
@@ -972,7 +1559,7 @@ pub(crate) async fn generate_branch_name(
     let prompt = branch_name_prompt(message, attachments, naming, None);
     let reply = tokio::time::timeout(
         Duration::from_secs(60),
-        generate_for_selection(state, selection, Some(cwd), &prompt),
+        generate_for_selection(state, selection, Some(cwd), &prompt, OutputKind::Branch),
     )
     .await
     .map_err(|_| "Timed out after 60 seconds.".to_owned())??;
@@ -1065,6 +1652,70 @@ mod tests {
         assert!(pr.contains(
             "- body must be markdown and include headings '## Summary' and '## Testing'"
         ));
+    }
+
+    #[test]
+    fn parses_opencode_model_slugs_like_typescript() {
+        assert_eq!(
+            parse_opencode_model(" opencode/big-pickle "),
+            Some(("opencode", "big-pickle"))
+        );
+        assert_eq!(
+            parse_opencode_model("openai/gpt/5"),
+            Some(("openai", "gpt/5"))
+        );
+        assert_eq!(parse_opencode_model("default"), None);
+        assert_eq!(parse_opencode_model("/model"), None);
+        assert_eq!(parse_opencode_model("provider/"), None);
+    }
+
+    #[test]
+    fn reads_opencode_text_parts_and_prompt_failures() {
+        let (count, text) = opencode_text_parts(&json!({
+            "parts": [
+                { "type": "step-start" },
+                { "type": "text", "text": "{\"title\":" },
+                { "type": "text", "text": "\"Hi\"}" },
+            ]
+        }));
+        assert_eq!(count, 3);
+        assert_eq!(text, "{\"title\":\"Hi\"}");
+        assert_eq!(
+            opencode_prompt_failure_detail(&json!({ "name": "ProviderAuthError" })),
+            "The model provider rejected the credentials. Check the provider's sign-in or API key in OpenCode."
+        );
+        assert_eq!(
+            opencode_prompt_failure_detail(
+                &json!({ "name": "APIError", "data": { "statusCode": 429 } })
+            ),
+            "The model provider's usage or rate limit was reached. Try again later."
+        );
+        assert_eq!(
+            opencode_prompt_failure_detail(&json!({ "data": { "statusCode": 500 } })),
+            "The model provider failed the request (HTTP 500)."
+        );
+    }
+
+    #[test]
+    fn maps_muse_failures_like_typescript() {
+        assert_eq!(
+            muse_failure_detail(Some(&json!({ "kind": "authRequired", "message": "login" }))),
+            "Muse Code is not signed in. Run `muse login` on this T3 server host."
+        );
+        assert_eq!(
+            muse_failure_detail(Some(
+                &json!({ "kind": "modelError", "message": "x", "quota": {} })
+            )),
+            "Muse Code usage limit reached. Try again after it resets."
+        );
+        assert_eq!(
+            muse_failure_detail(Some(&json!({ "kind": "modelError", "message": "x" }))),
+            "Muse Code's model request failed. Try again or choose another Muse model."
+        );
+        assert_eq!(
+            muse_failure_detail(None),
+            "Muse Code text generation failed. Check Muse login and availability on this T3 server host."
+        );
     }
 
     #[test]

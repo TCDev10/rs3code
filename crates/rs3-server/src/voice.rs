@@ -932,6 +932,7 @@ async fn post_process(state: &Arc<AppState>, body: &Bytes) -> Response {
         &selection,
         Some(&cwd.to_string_lossy()),
         &prompt,
+        crate::text_generation::OutputKind::Transcription,
     )
     .await;
     let _ = std::fs::remove_dir_all(&cwd);
