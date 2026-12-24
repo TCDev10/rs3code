@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 259  | 14      | 0          | 1       |
+| RPC methods and streams                                | 274   | 260  | 13      | 0          | 1       |
 | HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 39   | 26      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 17   | 7       | 0          | 0       |
-| **Total**                                              | 474   | 410  | 63      | 0          | 1       |
+| **Total**                                              | 474   | 411  | 62      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -151,9 +151,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | issues.update | request | done | updates GitHub issue title and body |
 | issues.setState | request | done | closes or reopens a GitHub issue |
 | issues.react | request | done | adds a GitHub issue reaction |
-| issueTrackers.list | request | done | Linear and Jira connection state and project bindings |
-| issueTrackers.connect | request | partial | Linear keys are probed and stored; Jira tokens are stored without a live site probe |
-| issueTrackers.bindProject | request | done | binds or unbinds a project to a tracker scope |
+| issueTrackers.list | request | done | Linear and Jira first accounts and added accounts, each probed against its stored credential (Jira myself and project search on its https site), with fields, and project bindings split into first-account and added-account bindings |
+| issueTrackers.connect | request | done | Probes Linear keys and Jira site, email and token before storing, keeps only the tracker's own fields, adds and removes extra accounts, refuses a credential held by another account, disconnects one account and its bindings, and answers failures with a typed IssueTrackerConnectionError |
+| issueTrackers.bindProject | request | done | binds or unbinds a project to a tracker scope or added account; an unbind that does not name the binding's account leaves it alone |
 | sourceControl.lookupRepository | request | done | GitHub via `gh repo view`; GitLab via `glab api` |
 | sourceControl.cloneRepository | request | done | `git clone --progress` into an empty destination; credentials redacted in the result |
 | sourceControl.signInStart | request | done | GitHub device flow when `github_app_client_id` is set; otherwise unsupported, matching TS |

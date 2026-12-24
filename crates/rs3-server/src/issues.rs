@@ -13,6 +13,24 @@ pub fn is_method(method: &str) -> bool {
 }
 
 pub fn handle(state: &AppState, method: &str, payload: &Value) -> Result<Value, String> {
+    handle_issue(state, method, payload)
+}
+
+/// Tracker connection RPCs, with their typed connection errors.
+pub fn handle_tracker(
+    state: &AppState,
+    method: &str,
+    payload: &Value,
+) -> Option<Result<Value, ConnError>> {
+    match method {
+        "issueTrackers.list" => Some(trackers_list(state)),
+        "issueTrackers.connect" => Some(trackers_connect(state, payload)),
+        "issueTrackers.bindProject" => Some(trackers_bind(state, payload)),
+        _ => None,
+    }
+}
+
+pub fn handle_issue(state: &AppState, method: &str, payload: &Value) -> Result<Value, String> {
     match method {
         "issues.list" => list(state, payload),
         "issues.detail" => detail(state, payload),
@@ -25,9 +43,6 @@ pub fn handle(state: &AppState, method: &str, payload: &Value) -> Result<Value, 
         "issues.update" => update(state, payload),
         "issues.setState" => set_state(state, payload),
         "issues.react" => react(state, payload),
-        "issueTrackers.list" => trackers_list(state),
-        "issueTrackers.connect" => trackers_connect(state, payload),
-        "issueTrackers.bindProject" => trackers_bind(state, payload),
         other => Err(format!("{other} is not an issue method")),
     }
 }
@@ -404,32 +419,6 @@ fn read_secret(t3_home: &Path, tracker: &str, account_id: Option<&str>) -> Optio
         return v.get("token").and_then(Value::as_str).map(str::to_string);
     }
     Some(text)
-}
-
-fn write_secret(
-    t3_home: &Path,
-    tracker: &str,
-    account_id: Option<&str>,
-    token: Option<&str>,
-    fields: &Value,
-) -> Result<(), String> {
-    let dir = secrets_dir(t3_home);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}.bin", secret_name(tracker, account_id)));
-    match token {
-        None => {
-            let _ = std::fs::remove_file(path);
-            Ok(())
-        }
-        Some(token) => {
-            let body = if fields.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-                token.to_string()
-            } else {
-                json!({ "token": token, "fields": fields }).to_string()
-            };
-            std::fs::write(path, body).map_err(|e| e.to_string())
-        }
-    }
 }
 
 fn linear_graphql(token: &str, query: &str, variables: Value) -> Result<Value, String> {
@@ -878,6 +867,169 @@ fn react(state: &AppState, payload: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+// ---- Standalone tracker connections (Linear, Jira), matching TS IssueTrackerConnections. ----
+
+/// A tracker connection failure, sent as a typed IssueTrackerConnectionError like the TS server.
+#[derive(Debug)]
+pub struct ConnError {
+    tracker: String,
+    reason: &'static str,
+    detail: String,
+}
+
+impl ConnError {
+    fn new(tracker: &str, reason: &'static str, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        let detail = if detail.trim().is_empty() {
+            "The issue tracker request failed.".to_string()
+        } else {
+            detail
+        };
+        Self {
+            tracker: tracker.to_string(),
+            reason,
+            detail,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "_tag": "IssueTrackerConnectionError",
+            "tracker": self.tracker,
+            "reason": self.reason,
+            "detail": self.detail,
+        })
+    }
+}
+
+impl From<String> for ConnError {
+    fn from(detail: String) -> Self {
+        ConnError::new("linear", "failed", detail)
+    }
+}
+
+/// A tracker call failure; unauthenticated refusals reject the credential on connect.
+#[derive(Debug)]
+struct ProbeError {
+    unauthenticated: bool,
+    detail: String,
+}
+
+impl ProbeError {
+    fn failed(detail: impl Into<String>) -> Self {
+        Self {
+            unauthenticated: false,
+            detail: detail.into(),
+        }
+    }
+    fn refused(detail: impl Into<String>) -> Self {
+        Self {
+            unauthenticated: true,
+            detail: detail.into(),
+        }
+    }
+}
+
+struct Probe {
+    account: String,
+    workspace: Option<String>,
+    scopes: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Credential {
+    token: String,
+    fields: Map<String, Value>,
+}
+
+/// Stored as the bare token when there are no fields, else as JSON with token and fields.
+fn encode_credential(c: &Credential) -> String {
+    if c.fields.is_empty() {
+        c.token.clone()
+    } else {
+        json!({ "token": c.token, "fields": c.fields }).to_string()
+    }
+}
+
+fn decode_credential(text: &str) -> Credential {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let (Some(token), Some(fields)) = (
+            v.get("token").and_then(Value::as_str),
+            v.get("fields").and_then(Value::as_object),
+        ) {
+            return Credential {
+                token: token.to_string(),
+                fields: fields.clone(),
+            };
+        }
+    }
+    Credential {
+        token: text.to_string(),
+        fields: Map::new(),
+    }
+}
+
+fn read_credential(t3_home: &Path, tracker: &str, account_id: Option<&str>) -> Option<Credential> {
+    let path = secrets_dir(t3_home).join(format!("{}.bin", secret_name(tracker, account_id)));
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    Some(decode_credential(&text))
+}
+
+fn write_credential(
+    t3_home: &Path,
+    tracker: &str,
+    account_id: Option<&str>,
+    credential: Option<&Credential>,
+) -> Result<(), String> {
+    let dir = secrets_dir(t3_home);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.bin", secret_name(tracker, account_id)));
+    match credential {
+        None => {
+            let _ = std::fs::remove_file(path);
+            Ok(())
+        }
+        Some(c) => std::fs::write(path, encode_credential(c)).map_err(|e| e.to_string()),
+    }
+}
+
+/// One HTTP answer: status and body. Status 0 means the host could not be reached.
+fn http_status(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "--max-time".into(),
+        "30".into(),
+        "-X".into(),
+        method.into(),
+        "-H".into(),
+        "Accept: application/json".into(),
+        "-w".into(),
+        "\n%{http_code}".into(),
+    ];
+    for (k, v) in headers {
+        args.push("-H".into());
+        args.push(format!("{k}: {v}"));
+    }
+    if let Some(body) = body {
+        args.push("-H".into());
+        args.push("Content-Type: application/json".into());
+        args.push("--data-binary".into());
+        args.push(body.into());
+    }
+    args.push(url.into());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = crate::forge::run(None, "curl", &arg_refs).map_err(|_| "unreachable".to_string())?;
+    let (payload, status) = out.rsplit_once('\n').unwrap_or(("", out.as_str()));
+    let code: u16 = status.trim().parse().unwrap_or(0);
+    Ok((code, payload.to_string()))
+}
+
 fn linear_descriptor() -> Value {
     json!({
         "tracker": "linear",
@@ -908,107 +1060,578 @@ fn jira_descriptor() -> Value {
     })
 }
 
-fn probe_linear(token: &str) -> Result<(String, Vec<Value>), String> {
-    let data = linear_graphql(
-        token,
-        "query { viewer { displayName } teams(first: 50) { nodes { key name } } }",
-        json!({}),
-    )?;
-    let account = data
-        .pointer("/viewer/displayName")
-        .and_then(Value::as_str)
-        .unwrap_or("linear")
+fn descriptor(tracker: &str) -> Value {
+    if tracker == "jira" {
+        jira_descriptor()
+    } else {
+        linear_descriptor()
+    }
+}
+
+/// The credential fields a tracker asks for, as (key, label).
+fn descriptor_fields(tracker: &str) -> Vec<(String, String)> {
+    descriptor(tracker)
+        .pointer("/credential/fields")
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|f| {
+                    Some((
+                        f.get("key")?.as_str()?.to_string(),
+                        f.get("label")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn probe_linear(token: &str) -> Result<Probe, ProbeError> {
+    let body = json!({
+        "query": "query T3Viewer { viewer { id name displayName email } organization { urlKey } teams(first: 250) { nodes { key name } } }",
+        "variables": {},
+    })
+    .to_string();
+    let (status, text) = http_status(
+        "POST",
+        "https://api.linear.app/graphql",
+        // A personal API key goes in as-is; Bearer is for OAuth tokens.
+        &[("Authorization", token)],
+        Some(&body),
+    )
+    .map_err(|_| ProbeError::failed("Linear could not be reached."))?;
+    let parsed: Option<Value> = serde_json::from_str(text.trim()).ok();
+    let errors: Vec<Value> = parsed
+        .as_ref()
+        .and_then(|v| v.get("errors"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let has_code = |code: &str| {
+        errors.iter().any(|e| {
+            e.pointer("/extensions/code").and_then(Value::as_str) == Some(code)
+                || e.get("code").and_then(Value::as_str) == Some(code)
+        })
+    };
+    if status == 429 || has_code("RATELIMITED") {
+        return Err(ProbeError::failed("Linear's rate limit was reached."));
+    }
+    if status == 401 || status == 403 || has_code("AUTHENTICATION_ERROR") {
+        return Err(ProbeError::refused("Linear rejected the API key."));
+    }
+    if status == 0 {
+        return Err(ProbeError::failed("Linear could not be reached."));
+    }
+    if !errors.is_empty() {
+        let message = errors[0]
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("Linear refused the request.");
+        return Err(ProbeError::failed(message));
+    }
+    if !(200..300).contains(&status) {
+        return Err(ProbeError::failed(format!(
+            "Linear returned HTTP {status} with an unexpected body."
+        )));
+    }
+    let data = parsed
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .filter(|d| d.get("viewer").is_some())
+        .ok_or_else(|| ProbeError::failed("Linear returned an unexpected body."))?;
+    let viewer = &data["viewer"];
+    let account = ["displayName", "name", "email", "id"]
+        .iter()
+        .find_map(|k| viewer.get(*k).and_then(Value::as_str))
+        .unwrap_or("")
         .to_string();
+    let workspace = data
+        .pointer("/organization/urlKey")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let scopes = data
         .pointer("/teams/nodes")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .map(|t| {
-                    json!({
-                        "key": t.get("key"),
-                        "name": t.get("name"),
-                    })
-                })
+                .map(|t| json!({ "key": t.get("key"), "name": t.get("name") }))
                 .collect()
         })
         .unwrap_or_default();
-    Ok((account, scopes))
+    Ok(Probe {
+        account,
+        workspace,
+        scopes,
+    })
 }
 
-fn connection_for(state: &AppState, tracker: &str, descriptor: Value) -> Value {
-    let token = read_secret(&state.t3_home, tracker, None);
-    let mut conn = descriptor;
-    conn["connected"] = json!(token.is_some());
+/// A bare site name, a host, or any page of the site, as the https origin requests go to.
+fn jira_site_origin(site: &str) -> Option<String> {
+    let trimmed = site.trim();
+    let bare_name = !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let named = if bare_name {
+        format!("{trimmed}.atlassian.net")
+    } else {
+        trimmed.to_string()
+    };
+    let has_scheme = match named.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => named
+            .find("://")
+            .map(|i| {
+                i > 0
+                    && named[1..i]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            })
+            .unwrap_or(false),
+        _ => false,
+    };
+    let candidate = if has_scheme {
+        named
+    } else {
+        format!("https://{named}")
+    };
+    let url = url::Url::parse(&candidate).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !host.contains('.') {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn jira_said(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let mut messages: Vec<String> = Vec::new();
+    if let Some(list) = v.get("errorMessages").and_then(Value::as_array) {
+        messages.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    if let Some(map) = v.get("errors").and_then(Value::as_object) {
+        messages.extend(map.values().filter_map(Value::as_str).map(str::to_string));
+    }
+    if let Some(m) = v.get("message").and_then(Value::as_str) {
+        messages.push(m.to_string());
+    }
+    messages
+        .into_iter()
+        .find(|m| !m.trim().is_empty())
+        .map(|m| m.trim().to_string())
+}
+
+fn jira_get(origin: &str, auth: &str, path: &str) -> Result<Value, ProbeError> {
+    let url = format!("{origin}{path}");
+    let (status, body) = http_status("GET", &url, &[("Authorization", auth)], None)
+        .map_err(|_| ProbeError::failed("Jira could not be reached."))?;
+    if status == 0 {
+        return Err(ProbeError::failed("Jira could not be reached."));
+    }
+    if !(200..300).contains(&status) {
+        let said = jira_said(&body);
+        return Err(match status {
+            429 => ProbeError::failed("Jira's rate limit was reached."),
+            401 => ProbeError::refused("Jira rejected the email or API token."),
+            404 => ProbeError::failed(
+                said.unwrap_or_else(|| "Jira has nothing at that address.".into()),
+            ),
+            403 => ProbeError::failed(
+                said.unwrap_or_else(|| "This Jira account is not allowed to do that.".into()),
+            ),
+            _ => {
+                ProbeError::failed(said.unwrap_or_else(|| format!("Jira returned HTTP {status}.")))
+            }
+        });
+    }
+    serde_json::from_str(body.trim())
+        .map_err(|_| ProbeError::failed("Jira returned an unexpected body."))
+}
+
+fn probe_jira(credential: &Credential) -> Result<Probe, ProbeError> {
+    let field = |k: &str| {
+        credential
+            .fields
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let Some(origin) = jira_site_origin(field("site")) else {
+        return Err(ProbeError::refused(
+            "Enter the Jira site as yourteam.atlassian.net.",
+        ));
+    };
+    let email = field("email").trim().to_string();
+    if email.is_empty() {
+        return Err(ProbeError::refused("Enter the Jira account's email."));
+    }
+    let auth = format!(
+        "Basic {}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("{email}:{}", credential.token)
+        )
+    );
+    let me = jira_get(&origin, &auth, "/rest/api/3/myself")?;
+    if me.get("accountId").and_then(Value::as_str).is_none() {
+        return Err(ProbeError::failed("Jira returned an unexpected body."));
+    }
+    let mut projects: Vec<Value> = Vec::new();
+    for page in 0..5 {
+        let path = format!(
+            "/rest/api/3/project/search?startAt={}&maxResults=100&orderBy=name",
+            page * 100
+        );
+        let answer = jira_get(&origin, &auth, &path)?;
+        let Some(values) = answer.get("values").and_then(Value::as_array) else {
+            return Err(ProbeError::failed("Jira returned an unexpected body."));
+        };
+        if values.iter().any(|p| {
+            p.get("key").and_then(Value::as_str).is_none()
+                || p.get("name").and_then(Value::as_str).is_none()
+        }) {
+            return Err(ProbeError::failed("Jira returned an unexpected body."));
+        }
+        let count = values.len();
+        projects.extend(values.iter().cloned());
+        if count < 100 {
+            break;
+        }
+    }
+    let text = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let account = text(&me, "displayName")
+        .or_else(|| text(&me, "emailAddress"))
+        .unwrap_or_else(|| me["accountId"].as_str().unwrap_or("").to_string());
+    let workspace = url::Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let scopes = projects
+        .iter()
+        .filter(|p| text(p, "key").is_some() && text(p, "name").is_some())
+        .map(|p| json!({ "key": p.get("key"), "name": p.get("name") }))
+        .collect();
+    Ok(Probe {
+        account,
+        workspace,
+        scopes,
+    })
+}
+
+fn probe(tracker: &str, credential: &Credential) -> Result<Probe, ProbeError> {
+    if tracker == "jira" {
+        probe_jira(credential)
+    } else {
+        probe_linear(&credential.token)
+    }
+}
+
+fn account_fields(conn: &mut Value, account_id: Option<&str>) {
+    if let Some(id) = account_id {
+        conn["accountId"] = json!(id);
+    }
+}
+
+fn disconnected(tracker: &str, account_id: Option<&str>) -> Value {
+    let mut conn = descriptor(tracker);
+    account_fields(&mut conn, account_id);
+    conn["connected"] = json!(false);
     conn["account"] = Value::Null;
     conn["detail"] = Value::Null;
     conn["scopes"] = json!([]);
-    if let Some(token) = token {
-        if tracker == "linear" {
-            match probe_linear(&token) {
-                Ok((account, scopes)) => {
-                    conn["account"] = json!(account);
-                    conn["scopes"] = json!(scopes);
-                }
-                Err(e) => conn["detail"] = json!(e),
-            }
-        }
-    }
     conn
 }
 
-fn trackers_list(state: &AppState) -> Result<Value, String> {
+fn connected(
+    tracker: &str,
+    account_id: Option<&str>,
+    credential: &Credential,
+    probed: &Probe,
+) -> Value {
+    let mut conn = descriptor(tracker);
+    account_fields(&mut conn, account_id);
+    conn["connected"] = json!(true);
+    conn["account"] = json!(probed.account);
+    conn["detail"] = Value::Null;
+    if let Some(workspace) = &probed.workspace {
+        conn["workspace"] = json!(workspace);
+    }
+    conn["scopes"] = json!(probed.scopes);
+    conn["fields"] = Value::Object(credential.fields.clone());
+    conn
+}
+
+/// The tracker's view of a stored credential; a refusal is status, not a failure.
+fn connection_for(state: &AppState, tracker: &str, account_id: Option<&str>) -> Value {
+    let Some(credential) = read_credential(&state.t3_home, tracker, account_id) else {
+        return disconnected(tracker, account_id);
+    };
+    match probe(tracker, &credential) {
+        Ok(probed) => connected(tracker, account_id, &credential, &probed),
+        Err(e) => {
+            let mut conn = descriptor(tracker);
+            account_fields(&mut conn, account_id);
+            conn["connected"] = json!(true);
+            conn["account"] = Value::Null;
+            conn["detail"] = json!(if e.detail.trim().is_empty() {
+                "The issue tracker request failed.".to_string()
+            } else {
+                e.detail
+            });
+            conn["scopes"] = json!([]);
+            conn["fields"] = Value::Object(credential.fields.clone());
+            conn
+        }
+    }
+}
+
+fn saved_accounts(state: &AppState) -> Vec<(String, String)> {
+    state.db.list_issue_tracker_accounts()
+}
+
+fn require_account(
+    state: &AppState,
+    tracker: &str,
+    account_id: Option<&str>,
+) -> Result<(), ConnError> {
+    let Some(id) = account_id else {
+        return Ok(());
+    };
+    if saved_accounts(state)
+        .iter()
+        .any(|(t, a)| t == tracker && a == id)
+    {
+        return Ok(());
+    }
+    Err(ConnError::new(
+        tracker,
+        "failed",
+        "This account is not saved on the server.",
+    ))
+}
+
+fn trackers_list(state: &AppState) -> Result<Value, ConnError> {
+    let trackers: Vec<Value> = ["linear", "jira"]
+        .iter()
+        .map(|t| connection_for(state, t, None))
+        .collect();
+    let accounts: Vec<Value> = saved_accounts(state)
+        .iter()
+        .filter(|(t, _)| t == "linear" || t == "jira")
+        .map(|(t, a)| connection_for(state, t, Some(a)))
+        .collect();
     let mut bindings = Map::new();
+    let mut account_bindings = Map::new();
     for (project_id, binding) in state.db.issue_tracker_bindings() {
-        bindings.insert(project_id, binding);
+        if binding.get("accountId").is_some() {
+            account_bindings.insert(project_id, binding);
+        } else {
+            bindings.insert(project_id, binding);
+        }
     }
     Ok(json!({
-        "trackers": [
-            connection_for(state, "linear", linear_descriptor()),
-            connection_for(state, "jira", jira_descriptor()),
-        ],
+        "trackers": trackers,
+        "accounts": accounts,
         "bindings": bindings,
+        "accountBindings": account_bindings,
     }))
 }
 
-fn trackers_connect(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let tracker = str_field(payload, "tracker")?;
-    if tracker != "linear" && tracker != "jira" {
-        return Err("This server has no such issue tracker.".into());
-    }
-    let token = payload.get("token").and_then(Value::as_str);
-    let fields = payload.get("fields").cloned().unwrap_or(json!({}));
-    if token.is_none() || payload.get("token") == Some(&Value::Null) {
-        write_secret(&state.t3_home, tracker, None, None, &fields)?;
-        state.db.clear_issue_tracker_bindings(tracker)?;
-        let descriptor = if tracker == "linear" {
-            linear_descriptor()
-        } else {
-            jira_descriptor()
-        };
-        return Ok(connection_for(state, tracker, descriptor));
-    }
-    let token = token.unwrap();
-    if tracker == "linear" {
-        probe_linear(token).map_err(|e| format!("linear connection failed: {e}"))?;
-    }
-    write_secret(&state.t3_home, tracker, None, Some(token), &fields)?;
-    let descriptor = if tracker == "linear" {
-        linear_descriptor()
-    } else {
-        jira_descriptor()
-    };
-    Ok(connection_for(state, tracker, descriptor))
+/// Whether another of the tracker's accounts already holds this exact credential.
+fn held_elsewhere(
+    state: &AppState,
+    tracker: &str,
+    account_id: Option<&str>,
+    credential: &Credential,
+) -> bool {
+    let wanted = encode_credential(credential);
+    let mut others: Vec<Option<String>> = vec![None];
+    others.extend(
+        saved_accounts(state)
+            .into_iter()
+            .filter(|(t, _)| t == tracker)
+            .map(|(_, a)| Some(a)),
+    );
+    others
+        .into_iter()
+        .filter(|o| o.as_deref() != account_id)
+        .any(|other| {
+            let path = secrets_dir(&state.t3_home)
+                .join(format!("{}.bin", secret_name(tracker, other.as_deref())));
+            std::fs::read(path)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .is_some_and(|stored| stored == wanted)
+        })
 }
 
-fn trackers_bind(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let project_id = str_field(payload, "projectId")?;
+fn disconnect(
+    state: &AppState,
+    tracker: &str,
+    account_id: Option<&str>,
+) -> Result<Value, ConnError> {
+    write_credential(&state.t3_home, tracker, account_id, None)
+        .map_err(|e| ConnError::new(tracker, "failed", e))?;
+    // Bindings to an account nobody is signed into would only produce errors in every listing.
+    state
+        .db
+        .remove_issue_tracker_account(tracker, account_id)
+        .map_err(|e| ConnError::new(tracker, "failed", e))?;
+    Ok(disconnected(tracker, account_id))
+}
+
+fn trackers_connect(state: &AppState, payload: &Value) -> Result<Value, ConnError> {
+    let tracker = payload
+        .get("tracker")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if tracker != "linear" && tracker != "jira" {
+        return Err(ConnError::new(
+            &tracker,
+            "unknown-tracker",
+            "This server has no such issue tracker.",
+        ));
+    }
+    let requested_account = payload.get("accountId").and_then(Value::as_str);
+    let add_account = payload.get("addAccount").and_then(Value::as_bool) == Some(true);
+    let token = payload.get("token").and_then(Value::as_str);
+    if token.is_none() {
+        if add_account {
+            return Err(ConnError::new(
+                &tracker,
+                "failed",
+                "A new account needs a credential.",
+            ));
+        }
+        require_account(state, &tracker, requested_account)?;
+        return disconnect(state, &tracker, requested_account);
+    }
+    let token = token.unwrap_or("");
+    let input_fields = payload.get("fields").and_then(Value::as_object);
+    let wanted = descriptor_fields(&tracker);
+    if wanted
+        .iter()
+        .any(|(key, _)| input_fields.and_then(|f| f.get(key)).is_none())
+    {
+        let label = wanted
+            .iter()
+            .find(|(key, _)| input_fields.and_then(|f| f.get(key)).is_none())
+            .map(|(_, label)| label.clone())
+            .unwrap_or_default();
+        let display = descriptor(&tracker)["displayName"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        return Err(ConnError::new(
+            &tracker,
+            "rejected",
+            format!("{display} needs its {} too.", label.to_lowercase()),
+        ));
+    }
+    let mut fields = Map::new();
+    for (key, _) in &wanted {
+        if let Some(v) = input_fields.and_then(|f| f.get(key)) {
+            fields.insert(key.clone(), v.clone());
+        }
+    }
+    let credential = Credential {
+        token: token.to_string(),
+        fields,
+    };
+    // The tracker is asked before anything is stored, so a refused credential is never saved.
+    let probed = probe(&tracker, &credential).map_err(|e| {
+        ConnError::new(
+            &tracker,
+            if e.unauthenticated {
+                "rejected"
+            } else {
+                "failed"
+            },
+            e.detail,
+        )
+    })?;
+    let new_id;
+    let account_id: Option<&str> = if add_account {
+        new_id = uuid::Uuid::new_v4().to_string();
+        Some(new_id.as_str())
+    } else {
+        require_account(state, &tracker, requested_account)?;
+        requested_account
+    };
+    if held_elsewhere(state, &tracker, account_id, &credential) {
+        return Err(ConnError::new(
+            &tracker,
+            "failed",
+            "This credential is already connected as another account.",
+        ));
+    }
+    write_credential(&state.t3_home, &tracker, account_id, Some(&credential))
+        .map_err(|e| ConnError::new(&tracker, "failed", e))?;
+    if add_account {
+        if let Some(id) = account_id {
+            if let Err(e) = state.db.add_issue_tracker_account(&tracker, id, &now_iso()) {
+                let _ = write_credential(&state.t3_home, &tracker, account_id, None);
+                return Err(ConnError::new(&tracker, "failed", e));
+            }
+        }
+    }
+    Ok(connected(&tracker, account_id, &credential, &probed))
+}
+
+fn trackers_bind(state: &AppState, payload: &Value) -> Result<Value, ConnError> {
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if state.db.project(project_id).is_none() {
-        return Err(format!("project {project_id} not found"));
+        return Err(ConnError::new(
+            "linear",
+            "failed",
+            format!("project {project_id} not found"),
+        ));
     }
     match payload.get("binding") {
-        Some(Value::Null) | None => state.db.unbind_issue_tracker(project_id)?,
-        Some(binding) => state.db.bind_issue_tracker(project_id, binding)?,
+        Some(Value::Null) | None => {
+            // Older clients cannot see a project bound with an added account and offer it as
+            // unbound; an unbind that does not name the binding's account leaves it alone.
+            let current = state.db.issue_tracker_binding(project_id);
+            let named = payload.get("accountId").and_then(Value::as_str);
+            if let Some(current) = current {
+                if current.get("accountId").and_then(Value::as_str) != named {
+                    return Ok(Value::Null);
+                }
+            }
+            state
+                .db
+                .unbind_issue_tracker(project_id)
+                .map_err(|e| ConnError::new("linear", "failed", e))?;
+        }
+        Some(binding) => {
+            let tracker = binding
+                .get("tracker")
+                .and_then(Value::as_str)
+                .unwrap_or("linear")
+                .to_string();
+            let account = binding.get("accountId").and_then(Value::as_str);
+            if tracker == "linear" || tracker == "jira" {
+                require_account(state, &tracker, account)?;
+            }
+            state
+                .db
+                .bind_issue_tracker(project_id, binding)
+                .map_err(|e| ConnError::new(&tracker, "failed", e))?;
+        }
     }
     Ok(Value::Null)
 }
@@ -1026,5 +1649,63 @@ mod tests {
     fn github_issue_states_are_open_or_closed() {
         assert_eq!(issue_state(false, "Open")["category"], "open");
         assert_eq!(issue_state(true, "Closed")["category"], "closed");
+    }
+
+    #[test]
+    fn jira_site_origin_matches_typescript() {
+        assert_eq!(
+            jira_site_origin("acme").as_deref(),
+            Some("https://acme.atlassian.net")
+        );
+        assert_eq!(
+            jira_site_origin(" https://other.atlassian.net/jira/software ").as_deref(),
+            Some("https://other.atlassian.net")
+        );
+        assert_eq!(
+            jira_site_origin("other.atlassian.net").as_deref(),
+            Some("https://other.atlassian.net")
+        );
+        assert_eq!(jira_site_origin("http://plain.test"), None);
+        // A bare name is a site name, so it gets the atlassian.net suffix.
+        assert_eq!(
+            jira_site_origin("localhost").as_deref(),
+            Some("https://localhost.atlassian.net")
+        );
+        assert_eq!(jira_site_origin("http://localhost"), None);
+        assert_eq!(jira_site_origin(""), None);
+    }
+
+    #[test]
+    fn credentials_round_trip_like_the_typescript_store() {
+        let bare = Credential {
+            token: "lin_key".into(),
+            fields: Map::new(),
+        };
+        assert_eq!(encode_credential(&bare), "lin_key");
+        assert_eq!(decode_credential("lin_key"), bare);
+        let mut fields = Map::new();
+        fields.insert("site".into(), json!("acme.atlassian.net"));
+        fields.insert("email".into(), json!("j@acme.test"));
+        let jira = Credential {
+            token: "tok".into(),
+            fields,
+        };
+        assert_eq!(decode_credential(&encode_credential(&jira)), jira);
+    }
+
+    #[test]
+    fn jira_error_bodies_report_their_first_message() {
+        assert_eq!(
+            jira_said(r#"{"errorMessages":["No project"],"errors":{}}"#).as_deref(),
+            Some("No project")
+        );
+        assert_eq!(jira_said("not json"), None);
+    }
+
+    #[test]
+    fn connection_errors_are_typed() {
+        let e = ConnError::new("jira", "rejected", "  ");
+        assert_eq!(e.to_json()["_tag"], "IssueTrackerConnectionError");
+        assert_eq!(e.to_json()["detail"], "The issue tracker request failed.");
     }
 }

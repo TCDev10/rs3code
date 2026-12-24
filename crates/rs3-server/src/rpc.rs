@@ -772,6 +772,13 @@ fn handle_request(
             }
         }
         method if crate::issues::is_method(method) => {
+            if let Some(result) = crate::issues::handle_tracker(state, method, &payload) {
+                let _ = tx.send(match result {
+                    Ok(v) => success(&id, v),
+                    Err(e) => failure(&id, e.to_json()),
+                });
+                return;
+            }
             match crate::issues::handle(state, method, &payload) {
                 Ok(v) => {
                     let _ = tx.send(success(&id, v));

@@ -2510,6 +2510,66 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    /// Accounts added beside each tracker's first, oldest first.
+    pub fn list_issue_tracker_accounts(&self) -> Vec<(String, String)> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT tracker, account_id FROM issue_tracker_accounts ORDER BY created_at, account_id",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn add_issue_tracker_account(
+        &self,
+        tracker: &str,
+        account_id: &str,
+        created_at: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO issue_tracker_accounts (tracker, account_id, created_at) VALUES (?1, ?2, ?3)",
+            params![tracker, account_id, created_at],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// Removes an account's bindings; an added account is also forgotten.
+    pub fn remove_issue_tracker_account(
+        &self,
+        tracker: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        match account_id {
+            None => conn
+                .execute(
+                    "DELETE FROM issue_tracker_bindings WHERE tracker = ?1 AND account_id IS NULL",
+                    params![tracker],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Some(id) => {
+                conn.execute(
+                    "DELETE FROM issue_tracker_bindings WHERE tracker = ?1 AND account_id = ?2",
+                    params![tracker, id],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM issue_tracker_accounts WHERE tracker = ?1 AND account_id = ?2",
+                    params![tracker, id],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }
+        }
+    }
+
     pub fn clear_issue_tracker_bindings(&self, tracker: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
