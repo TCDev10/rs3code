@@ -329,7 +329,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /oauth/mcp/decision | done | approve or deny an MCP sign-in |
 | POST | /oauth/mcp/token | done | PKCE authorization-code exchange |
 | POST | /oauth/mcp/revoke | done | revokes an MCP client token |
-| GET | /api/orchestration/shell | partial | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases and SSH alias hosts. insteadOf shorthand, custom forge hosts and identity caching still differ. |
+| GET | /api/orchestration/shell | partial | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases and SSH alias hosts. insteadOf shorthand, forge repository keys, unknown-host providers and identity caching follow the TS resolver; custom forge hosts that a forge CLI claims for an unrecognized remote are not refined yet. |
 | GET | /api/orchestration/threads/:threadId | done | Serves the stored thread projection and snapshot sequence to authenticated clients |
 | GET | /api/orchestration/threads/:threadId/transcript | done | Serves authenticated transcript exports with a 50 MiB limit |
 | GET | /api/orchestration/threads/:threadId/bounded | partial | Windowed projection reads, ETags, turn and byte page policy, deferred work and compact bodies. Pending cards outside the window, prune retention and some fold eligibility rules still differ. |
