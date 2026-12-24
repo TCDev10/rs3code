@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 261  | 12      | 0          | 1       |
+| RPC methods and streams                                | 274   | 262  | 11      | 0          | 1       |
 | HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 417  | 56      | 0          | 1       |
+| **Total**                                              | 474   | 418  | 55      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -270,7 +270,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | orchestration.stopWorkflow | request | done | Validates the running Claude workflow and sends a correlated stop request to its owning live session. |
 | orchestration.forceStopThread | request | done | Targets the active run or the latest non-queued run, ignores queued follow-ups as superseding, interrupts owned Codex and Claude processes, retires the Codex app-server process tree, rejects a superseded run target, and reports shared session threads. Shared provider sessions are not detached or released. |
 | orchestration.getWorkflowScript | request | done | Reads bounded JavaScript from the contained Claude projects directory and rejects invalid paths |
-| orchestration.getNativeChildWork | request | partial | Reads bounded Antigravity conversation DB and transcript evidence, including truncated launch-prompt prefixes. Ambiguous sibling matches and scans past the record bound still return no children. |
+| orchestration.getNativeChildWork | request | done | Reads bounded Antigravity conversation DB and transcript evidence, including truncated launch-prompt prefixes. Permission-prompt launches match the bounded launch text exactly, batch titles and prompts are described as TypeScript describes them, sibling claims and cut launch text rule out ambiguous matches, and scans stop at the TypeScript row and byte bounds. |
 | orchestration.getTurnItem | request | done | Reads an individual stored turn item by thread and item ID |
 | orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates titles through the configured text generation backend. Title provider fallback is done and initial titles retry like TypeScript; worktree preparation and the branch rename still run before the launch reply. |
 | orchestration.subscribeShell | stream | done | Streams snapshots or bounded event-log replay, synchronization markers and subsequent project and thread changes. |

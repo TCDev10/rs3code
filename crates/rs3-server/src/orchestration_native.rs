@@ -9,15 +9,6 @@ use std::path::{Path, PathBuf};
 const RECORD_LIMIT: u64 = 1_048_576;
 const MAX_BATCH: usize = 16;
 
-fn prompts_overlap(left: Option<&str>, right: Option<&str>) -> bool {
-    match (left.map(str::trim), right.map(str::trim)) {
-        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
-            left == right || left.starts_with(right) || right.starts_with(left)
-        }
-        _ => false,
-    }
-}
-
 fn native_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -293,18 +284,52 @@ fn call_id(raw: &[u8]) -> Option<&str> {
     string(field(field(raw, 5)?, 4)?, 1)
 }
 
+const TOOL_TEXT_TRUNCATED: &str = "[Earlier output truncated]\n\n";
+const TOOL_TEXT_LIMIT: usize = 8_000;
+
+/// Keeps the tail of long tool text, as the TypeScript bounded tool payload does.
+fn bound_tool_text(text: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= TOOL_TEXT_LIMIT {
+        return text.to_owned();
+    }
+    format!(
+        "{TOOL_TEXT_TRUNCATED}{}",
+        String::from_utf16_lossy(&units[units.len() - TOOL_TEXT_LIMIT..])
+    )
+}
+
+fn is_cut_tool_text(text: &str) -> bool {
+    text.contains(TOOL_TEXT_TRUNCATED)
+}
+
+/// Batch title and prompt, as TypeScript describes launches for permission-prompt matching.
 fn launch_text(children: &[Child<'_>]) -> (String, String) {
     if let [one] = children {
-        return (one.role.to_owned(), one.prompt.to_owned());
+        return (bound_tool_text(one.role), bound_tool_text(one.prompt));
     }
     (
-        "Antigravity subagent batch".to_owned(),
         children
             .iter()
-            .map(|child| format!("{}: {}", child.role, child.prompt))
+            .map(|child| bound_tool_text(child.role))
+            .collect::<Vec<_>>()
+            .join(", "),
+        children
+            .iter()
+            .map(|child| {
+                format!(
+                    "{}\n{}",
+                    bound_tool_text(child.role),
+                    bound_tool_text(child.prompt)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n"),
     )
+}
+
+fn same_launch(title: &Value, prompt: &Value, described: &(String, String)) -> bool {
+    title.as_str() == Some(described.0.as_str()) && prompt.as_str() == Some(described.1.as_str())
 }
 
 fn lookup(
@@ -316,6 +341,9 @@ fn lookup(
     let native_task = required(&task["nativeTaskRef"], "nativeId")?;
     let planner_index = |id: &str| {
         id.rsplit_once(':').and_then(|(owner, index)| {
+            if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
             index
                 .parse::<i64>()
                 .ok()
@@ -323,84 +351,113 @@ fn lookup(
         })
     };
     let planner = planner_index(native_task);
-    if planner.is_some_and(|index| index < 0) {
+    if let Some(planner) = planner {
+        if planner < 0 {
+            return Ok(None);
+        }
+        let call_ids = match planner_call_ids(conn, planner)? {
+            Some(ids) if ids.len() == 1 => ids,
+            _ => return Ok(None),
+        };
+        // The record follows the planner step that issued the call.
+        let mut stmt = conn
+            .prepare(
+                "SELECT length(step_payload), CASE WHEN length(step_payload)<=?1 THEN step_payload END
+                 FROM steps WHERE step_type=127 AND step_format=0 AND idx>?2 ORDER BY idx",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = stmt
+            .query(params![RECORD_LIMIT, planner])
+            .map_err(|error| error.to_string())?;
+        let mut bytes = 0u64;
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let size: u64 = row.get(0).map_err(|error| error.to_string())?;
+            let raw: Option<Vec<u8>> = row.get(1).map_err(|error| error.to_string())?;
+            count += 1;
+            bytes += size;
+            if count > 200 || size > RECORD_LIMIT || bytes > 8 * RECORD_LIMIT {
+                return Ok(None);
+            }
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            if call_id(&raw).is_some_and(|id| id == call_ids[0]) {
+                return Ok(children(&raw).is_some().then_some(raw));
+            }
+        }
         return Ok(None);
     }
-    let planner_calls = match planner {
-        Some(index) => match planner_call_ids(conn, index)? {
-            Some(ids) if ids.len() == 1 => Some(ids),
-            _ => return Ok(None),
-        },
-        None => None,
-    };
+
+    let (rows, bytes, largest, other): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT count(*), coalesce(sum(length(step_payload)), 0), coalesce(max(length(step_payload)), 0), coalesce(sum(step_format != 0), 0)
+             FROM steps WHERE step_type=127",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let same_text =
+        |sibling: &Value| sibling["title"] == task["title"] && sibling["prompt"] == task["prompt"];
+    if siblings.iter().any(|sibling| same_text(sibling))
+        || rows > 200
+        || bytes > 8 * RECORD_LIMIT as i64
+        || largest > RECORD_LIMIT as i64
+        || other > 0
+    {
+        return Ok(None);
+    }
     let mut claimed = Vec::new();
-    if planner.is_none() {
-        for sibling in siblings {
-            let id = sibling["nativeTaskRef"]["nativeId"]
-                .as_str()
-                .unwrap_or_default();
-            if let Some(index) = planner_index(id) {
-                if index < 0 {
-                    continue;
-                }
-                let Some(ids) = planner_call_ids(conn, index)? else {
-                    return Ok(None);
-                };
-                if ids.is_empty() {
-                    return Ok(None);
-                }
-                claimed.extend(ids);
-            } else if (sibling["title"] == task["title"]
-                && prompts_overlap(sibling["prompt"].as_str(), task["prompt"].as_str()))
-                || sibling["title"] == "Antigravity subagent batch"
+    for sibling in siblings {
+        let id = sibling["nativeTaskRef"]["nativeId"]
+            .as_str()
+            .unwrap_or_default();
+        // A sibling whose launch text is missing, or cut under the same roles, or whose planner step
+        // is unreadable, cannot be ruled out.
+        let Some(index) = planner_index(id) else {
+            let title = sibling["title"].as_str();
+            if title == Some("Antigravity subagent batch")
+                || title.is_some_and(is_cut_tool_text)
+                || (sibling["prompt"].as_str().is_some_and(is_cut_tool_text)
+                    && (title.is_none() || sibling["title"] == task["title"]))
             {
                 return Ok(None);
             }
+            continue;
+        };
+        if index < 0 {
+            continue;
         }
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT length(step_payload), CASE WHEN length(step_payload)<=?1 AND step_format=0 THEN step_payload END
-         FROM steps WHERE step_type=127 AND idx>?2 ORDER BY idx LIMIT 201",
-    ).map_err(|error| error.to_string())?;
-    let mut rows = stmt
-        .query(params![RECORD_LIMIT, planner.unwrap_or(-1)])
-        .map_err(|error| error.to_string())?;
-    let mut matched = None;
-    let mut bytes = 0u64;
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        let size: u64 = row.get(0).map_err(|error| error.to_string())?;
-        let raw: Option<Vec<u8>> = row.get(1).map_err(|error| error.to_string())?;
-        count += 1;
-        bytes += size;
-        if count > 200 || bytes > 8 * RECORD_LIMIT {
-            return Ok(None);
-        }
-        let Some(raw) = raw else {
+        let Some(ids) = planner_call_ids(conn, index)? else {
             return Ok(None);
         };
-        if let Some(ids) = &planner_calls {
-            if call_id(&raw).is_some_and(|id| id == ids[0]) {
-                return Ok(children(&raw).is_some().then_some(raw));
-            }
-        } else {
-            let Some(children) = children(&raw) else {
-                return Ok(None);
-            };
-            if call_id(&raw).is_some_and(|id| claimed.iter().any(|other| other == id)) {
-                continue;
-            }
-            let (title, prompt) = launch_text(&children);
-            if task["title"] == title && prompts_overlap(task["prompt"].as_str(), Some(&prompt)) {
-                if matched.is_some() {
-                    return Ok(None);
-                }
-                matched = Some(raw);
-            }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        claimed.extend(ids);
+    }
+    let mut stmt = conn
+        .prepare("SELECT step_payload FROM steps WHERE step_type=127 ORDER BY idx")
+        .map_err(|error| error.to_string())?;
+    let mut rows = stmt.query([]).map_err(|error| error.to_string())?;
+    let mut matched = None;
+    let mut matches = 0;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let raw: Vec<u8> = row.get(0).map_err(|error| error.to_string())?;
+        // An unreadable record could be an identical launch, so uniqueness is unproven.
+        let Some(found) = children(&raw) else {
+            return Ok(None);
+        };
+        if call_id(&raw).is_some_and(|id| claimed.iter().any(|other| other == id)) {
+            continue;
+        }
+        let described = launch_text(&found);
+        if same_launch(&task["title"], &task["prompt"], &described) {
+            matches += 1;
+            matched = Some(raw);
         }
     }
-    Ok(matched)
+    Ok(if matches == 1 { matched } else { None })
 }
 
 fn truncated(text: &str, limit: usize) -> String {
@@ -573,11 +630,33 @@ mod tests {
     }
 
     #[test]
-    fn truncated_launch_prompts_still_associate() {
-        assert!(prompts_overlap(
-            Some("write a long research note"),
-            Some("write a long research note about rust")
-        ));
-        assert!(!prompts_overlap(Some("alpha"), Some("beta")));
+    fn bounded_launch_text_keeps_the_tail_like_typescript() {
+        let long = "a".repeat(8_010);
+        let bounded = bound_tool_text(&long);
+        assert!(bounded.starts_with(TOOL_TEXT_TRUNCATED));
+        assert_eq!(
+            bounded.encode_utf16().count(),
+            TOOL_TEXT_TRUNCATED.len() + 8_000
+        );
+        assert_eq!(bound_tool_text("short"), "short");
+        let batch = [
+            Child {
+                id: "a",
+                role: "researcher",
+                prompt: "one",
+            },
+            Child {
+                id: "b",
+                role: "writer",
+                prompt: "two",
+            },
+        ];
+        assert_eq!(
+            launch_text(&batch),
+            (
+                "researcher, writer".to_owned(),
+                "researcher\none\n\nwriter\ntwo".to_owned()
+            )
+        );
     }
 }
