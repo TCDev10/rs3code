@@ -204,16 +204,351 @@ fn changed_paths(cwd: &Path, from: &str, to: &str) -> Result<BTreeSet<String>, S
     Ok(names.split_terminator('\0').map(str::to_owned).collect())
 }
 
+fn git_stdin_output(cwd: &Path, args: &[&str], stdin: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut child = git(cwd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    if let Some(mut pipe) = child.stdin.take() {
+        let _ = pipe.write_all(stdin.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(output.stdout)
+}
+
+fn lines_of(text: String) -> Vec<String> {
+    text.split('\n')
+        .map(|line| line.trim_end_matches('\r').to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn split_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let names = std::str::from_utf8(bytes).map_err(|_| "Git returned a non-UTF-8 filename")?;
+    Ok(names
+        .split_terminator('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+struct ReflogEntry {
+    commit: String,
+    fetched: bool,
+    subject: String,
+}
+
+fn parse_reflog_entry(line: &str) -> ReflogEntry {
+    let mut parts = line.split(' ');
+    let commit = parts.next().unwrap_or_default().to_owned();
+    let selector = parts.next().unwrap_or_default();
+    ReflogEntry {
+        commit,
+        fetched: selector.starts_with("refs/remotes/"),
+        subject: parts.collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// Reflog subjects that only point a ref at an existing commit, as the
+/// TypeScript REF_MOVE_REFLOG_SUBJECT pattern. Anything else counts as creating one.
+fn ref_move_subject(subject: &str) -> bool {
+    let lower = subject.to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    let word = |prefix: &str| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty() || !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    };
+    if ["checkout", "reset", "branch", "clone", "fetch"]
+        .iter()
+        .any(|prefix| word(prefix))
+    {
+        return true;
+    }
+    // [^:]*\((?:start|finish|abort|reset)\):
+    if let Some(colon) = lower.find(':') {
+        let head = &lower[..colon];
+        if let Some(open) = head.find('(') {
+            let inner = &head[open + 1..];
+            if ["start)", "finish)", "abort)", "reset)"]
+                .iter()
+                .any(|kind| inner.starts_with(kind))
+            {
+                return true;
+            }
+        }
+    }
+    for verb in ["merge", "pull", "rebase", "cherry-pick"] {
+        if word(verb) {
+            let rest = &lower[verb.len()..];
+            if let Some(colon) = rest.find(':') {
+                if !rest[..colon].contains(['(', ')'])
+                    && rest[colon + 1..].trim_start() == "fast-forward"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn local_reflog_creation(entry: &ReflogEntry) -> bool {
+    !entry.fetched && !ref_move_subject(&entry.subject)
+}
+
+fn walk_reflogs(
+    cwd: &Path,
+    revision_args: &[&str],
+    refs: &[String],
+    captured_at: &str,
+) -> Result<Vec<ReflogEntry>, String> {
+    let mut args = vec!["log", "--walk-reflogs"];
+    args.extend_from_slice(revision_args);
+    let max_age = format!("--max-age={captured_at}");
+    args.push(&max_age);
+    args.extend(["--format=%H %gD %gs", "--ignore-missing", "--stdin"]);
+    let stdin = format!("{}\n", refs.join("\n"));
+    let text = String::from_utf8_lossy(&git_stdin_output(cwd, &args, &stdin)?).into_owned();
+    Ok(lines_of(text)
+        .iter()
+        .map(|line| parse_reflog_entry(line))
+        .collect())
+}
+
+/// Refs under the namespace that contain any of the commits.
+fn refs_containing(
+    cwd: &Path,
+    commits: &HashSet<String>,
+    namespace: &str,
+) -> Result<(Option<&'static str>, Vec<String>), String> {
+    let mut sorted: Vec<&String> = commits.iter().collect();
+    sorted.sort();
+    let stdin = format!(
+        "{}\n",
+        sorted
+            .iter()
+            .map(|commit| commit.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let parents = lines_of(
+        String::from_utf8_lossy(&git_stdin_output(
+            cwd,
+            &["rev-list", "--no-walk=unsorted", "--parents", "--stdin"],
+            &stdin,
+        )?)
+        .into_owned(),
+    );
+    let roots: Vec<String> = parents
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            let commit = parts.next().unwrap_or_default();
+            if parts.any(|parent| commits.contains(parent)) {
+                None
+            } else {
+                Some(commit.to_owned())
+            }
+        })
+        .collect();
+    let mut refs = Vec::new();
+    for chunk in roots.chunks(256) {
+        let mut command = git(cwd);
+        command.args(["for-each-ref", "--format=%(refname)"]);
+        for commit in chunk {
+            command.args(["--contains", commit]);
+        }
+        command.arg(namespace);
+        let output = command.output().map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        if std::str::from_utf8(&output.stdout).is_err() {
+            return Ok((
+                Some(if namespace == "refs/heads" {
+                    "--branches"
+                } else {
+                    "--remotes"
+                }),
+                Vec::new(),
+            ));
+        }
+        refs.extend(lines_of(
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ));
+    }
+    let unique: BTreeSet<String> = refs.into_iter().collect();
+    Ok((None, unique.into_iter().collect()))
+}
+
+fn list_imported_commits(
+    cwd: &Path,
+    candidates: &HashSet<String>,
+    captured_at: &str,
+    start_head: &str,
+) -> Result<HashSet<String>, String> {
+    let (remote_arg, remote_refs) = refs_containing(cwd, candidates, "refs/remotes")?;
+    if remote_arg.is_none() && remote_refs.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let revision: Vec<&str> = remote_arg.into_iter().collect();
+    // A push records commits this repository already had.
+    let fetched_tips: HashSet<String> = walk_reflogs(cwd, &revision, &remote_refs, captured_at)?
+        .into_iter()
+        .filter(|entry| entry.fetched && entry.subject != "update by push")
+        .map(|entry| entry.commit)
+        .collect();
+    if fetched_tips.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut tips: Vec<String> = fetched_tips.into_iter().collect();
+    tips.sort();
+    tips.push(format!("^{start_head}"));
+    let stdin = format!("{}\n", tips.join("\n"));
+    let max_age = format!("--max-age={captured_at}");
+    let fetched: HashSet<String> = lines_of(
+        String::from_utf8_lossy(&git_stdin_output(
+            cwd,
+            &["rev-list", &max_age, "--stdin"],
+            &stdin,
+        )?)
+        .into_owned(),
+    )
+    .into_iter()
+    .filter(|commit| candidates.contains(commit))
+    .collect();
+    if fetched.is_empty() {
+        return Ok(fetched);
+    }
+    let (local_arg, local_refs) = refs_containing(cwd, &fetched, "refs/heads")?;
+    let mut local_revision: Vec<&str> = vec!["--exclude=refs/*", "--all"];
+    local_revision.extend(local_arg);
+    let created_here: HashSet<String> =
+        walk_reflogs(cwd, &local_revision, &local_refs, captured_at)?
+            .into_iter()
+            .filter(local_reflog_creation)
+            .map(|entry| entry.commit)
+            .collect();
+    Ok(fetched
+        .into_iter()
+        .filter(|commit| !created_here.contains(commit))
+        .collect())
+}
+
+fn supports_remerge(cwd: &Path) -> bool {
+    let Ok(version) = ({
+        let mut c = git(cwd);
+        c.args(["version"]);
+        git_text(c)
+    }) else {
+        return false;
+    };
+    let Some(rest) = version.trim().strip_prefix("git version ") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let number = |part: Option<&str>| {
+        part.map(|part| {
+            part.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0)
+    };
+    let major = number(parts.next());
+    let minor = number(parts.next());
+    major > 2 || (major == 2 && minor >= 36)
+}
+
+fn commit_paths(
+    cwd: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    remerge: bool,
+) -> Result<Vec<String>, String> {
+    let run = |extra: &[&str]| -> Result<Vec<String>, String> {
+        let mut full = vec!["log"];
+        full.extend_from_slice(args);
+        full.extend(["--format=", "--name-only", "--no-renames", "-z"]);
+        full.extend_from_slice(extra);
+        match stdin {
+            Some(stdin) => split_paths(&git_stdin_output(cwd, &full, stdin)?),
+            None => {
+                let mut c = git(cwd);
+                c.args(&full);
+                split_paths(&git_bytes(c)?)
+            }
+        }
+    };
+    if remerge {
+        return run(&["--diff-merges=remerge"]);
+    }
+    // Older Git gets dense combined diffs, which miss a conflict resolved to one
+    // side's version, so it also keeps every path more than one parent changed.
+    let mut paths = run(&["--cc"])?;
+    let mut merges = vec!["rev-list", "--merges", "--parents"];
+    merges.extend_from_slice(args);
+    let merges = match stdin {
+        Some(stdin) => git_stdin_output(cwd, &merges, stdin)?,
+        None => {
+            let mut c = git(cwd);
+            c.args(&merges);
+            git_text(c)?.into_bytes()
+        }
+    };
+    for merge in lines_of(String::from_utf8_lossy(&merges).into_owned()) {
+        let parents: Vec<&str> = merge.split(' ').skip(1).collect();
+        let mut base_args = vec!["merge-base", "--octopus"];
+        base_args.extend(parents.iter().copied());
+        let Ok(base) = ({
+            let mut c = git(cwd);
+            c.args(&base_args);
+            git_text(c)
+        }) else {
+            continue;
+        };
+        let Some(base) = base
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let mut counts: std::collections::HashMap<String, usize> = Default::default();
+        for parent in &parents {
+            for path in changed_paths(cwd, &base, parent)? {
+                *counts.entry(path).or_default() += 1;
+            }
+        }
+        paths.extend(
+            counts
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .map(|(path, _)| path),
+        );
+    }
+    Ok(paths)
+}
+
 fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<String>>, String> {
     let parents = |ref_name: &str| {
         let mut command = git(cwd);
-        command.args([
-            "show",
-            "-s",
-            "--format=%ct %P",
-            "--end-of-options",
-            ref_name,
-        ]);
+        command.args(["log", "--no-walk=unsorted", "--format=%ct %P", ref_name]);
         let raw = git_text(command)?;
         Ok::<_, String>(
             raw.split_whitespace()
@@ -221,117 +556,75 @@ fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<St
                 .collect::<Vec<_>>(),
         )
     };
-    let before = parents(from)?;
-    let after = parents(to)?;
+    let before = parents(&format!("{from}^{{commit}}"))?;
+    let after = parents(&format!("{to}^{{commit}}"))?;
     let (Some(start), Some(end)) = (before.get(1), after.get(1)) else {
         return Ok(None);
     };
     if start == end {
         return Ok(None);
     }
-    let timestamp = before[0]
+    let (start, end) = (start.clone(), end.clone());
+    let timestamp = before[0].clone();
+    timestamp
         .parse::<u64>()
         .map_err(|_| "Invalid checkpoint time")?;
-    let mut retained = changed_paths(cwd, start, from)?;
-    retained.extend(changed_paths(cwd, end, to)?);
+    let remerge = supports_remerge(cwd);
+    let mut retained = changed_paths(cwd, &start, from)?;
+    retained.extend(changed_paths(cwd, &end, to)?);
+    retained.extend(commit_paths(
+        cwd,
+        &[&format!("{end}..{start}")],
+        None,
+        remerge,
+    )?);
 
-    let mut remote = git(cwd);
-    remote.args([
-        "log",
-        "-g",
-        "--remotes",
-        &format!("--max-age={timestamp}"),
-        "--format=%H %gs",
-    ]);
-    // Without readable reflogs every recent commit stays attributed, as before.
-    let remote = git_text(remote).unwrap_or_default();
-    let proves_fetch = remote
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, operation)| operation.starts_with("fetch") || operation.starts_with("pull"));
-    let fetched_roots: HashSet<_> = proves_fetch.map(|(commit, _)| commit).collect();
-    let mut local = git(cwd);
-    local.args([
-        "log",
-        "-g",
-        "--branches",
-        "HEAD",
-        &format!("--max-age={timestamp}"),
-        "--format=%H %gs",
-    ]);
-    let local = git_text(local).unwrap_or_default();
-    let created: HashSet<_> = local
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, operation)| {
-            operation.starts_with("commit")
-                || operation.starts_with("merge")
-                || operation.starts_with("cherry-pick")
-        })
-        .map(|(commit, _)| commit)
-        .collect();
     let mut ancestry = git(cwd);
     ancestry.args([
         "rev-list",
         &format!("--max-age={timestamp}"),
         &format!("{start}..{end}"),
     ]);
-    let recent = git_text(ancestry).unwrap_or_default();
-    let commits: Vec<_> = recent.lines().collect();
-    if commits.len() > 512 || fetched_roots.len() > 64 {
-        return Ok(None);
-    }
-    for commit in commits {
-        let imported = !created.contains(commit)
-            && fetched_roots.iter().any(|tip| {
-                let mut query = git(cwd);
-                query
-                    .args(["merge-base", "--is-ancestor", commit, tip])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                query.status().is_ok_and(|status| status.success())
-            });
-        if imported {
-            continue;
-        }
-        let mut list = git(cwd);
-        list.args([
-            "show",
-            "--format=",
-            "--name-only",
-            "--diff-merges=remerge",
-            "--no-renames",
-            "-z",
-            commit,
-            "--",
+    let recent = lines_of(git_text(ancestry).unwrap_or_default());
+    let mut unproven: HashSet<String> = recent.iter().cloned().collect();
+    if !recent.is_empty() && recent.len() <= 512 {
+        let mut probe = git(cwd);
+        probe.args([
+            "log",
+            "--walk-reflogs",
+            "--max-count=512",
+            "HEAD",
+            &format!("--since=@{timestamp}"),
+            "--format=%H %gD %gs",
         ]);
-        let bytes = git_bytes(list)?;
-        let names = std::str::from_utf8(&bytes).map_err(|_| "Git returned a non-UTF-8 filename")?;
-        retained.extend(
-            names
-                .split_terminator('\0')
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned),
-        );
+        if let Ok(text) = git_text(probe) {
+            for line in lines_of(text) {
+                let entry = parse_reflog_entry(&line);
+                if local_reflog_creation(&entry) {
+                    unproven.remove(&entry.commit);
+                }
+            }
+        }
     }
-    let mut removed = git(cwd);
-    removed.args([
-        "log",
-        "--format=",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        &format!("{end}..{start}"),
-        "--",
-    ]);
-    let bytes = git_bytes(removed)?;
-    let names = std::str::from_utf8(&bytes).map_err(|_| "Git returned a non-UTF-8 filename")?;
-    retained.extend(
-        names
-            .split_terminator('\0')
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned),
-    );
+    // Without readable reflogs every recent commit stays attributed, as before.
+    let imported = if unproven.is_empty() {
+        HashSet::new()
+    } else {
+        list_imported_commits(cwd, &unproven, &timestamp, &start).unwrap_or_default()
+    };
+    let own: Vec<String> = recent
+        .iter()
+        .filter(|commit| !imported.contains(*commit))
+        .cloned()
+        .collect();
+    if !own.is_empty() {
+        retained.extend(commit_paths(
+            cwd,
+            &["--no-walk=unsorted", "--stdin"],
+            Some(&format!("{}\n", own.join("\n"))),
+            remerge,
+        )?);
+    }
     Ok(Some(retained))
 }
 
