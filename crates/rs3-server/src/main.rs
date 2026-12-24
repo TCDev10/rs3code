@@ -79,6 +79,7 @@ mod settings;
 mod source_control;
 mod state;
 mod terminal;
+mod text_generation;
 mod thread_handoff;
 mod threads;
 mod tools;

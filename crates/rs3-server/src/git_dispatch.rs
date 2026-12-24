@@ -354,7 +354,8 @@ pub fn handle(
             streams.insert(
                 id,
                 tokio::spawn(async move {
-                    let (events, result) = crate::git_actions::run_stacked_action(&payload);
+                    let (events, result) =
+                        crate::git_actions::run_stacked_action(Some(&state2), &payload).await;
                     for event in events {
                         if tx2.send(chunk(&id2, vec![event])).is_err() {
                             return;

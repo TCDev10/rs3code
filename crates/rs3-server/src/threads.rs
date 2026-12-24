@@ -208,6 +208,18 @@ pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value
         sequence
     };
     drop(_launch);
+    if !reused && prior.is_none() {
+        if let Some(message) = input.get("initialMessage") {
+            rename_temporary_worktree_branch(
+                state,
+                &thread_id,
+                command,
+                workspace_strategy,
+                message,
+            )
+            .await;
+        }
+    }
     if let Some(dispatch) = initial {
         sequence = if codex {
             crate::codex_app_server::dispatch(state, &dispatch).await?
@@ -232,6 +244,120 @@ pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value
     Ok(
         json!({"threadId":thread_id, "projection":projection, "resumed":reused, "sequence":sequence}),
     )
+}
+
+fn is_temporary_worktree_branch(branch: &str) -> bool {
+    let normalized = branch.trim().to_lowercase();
+    let hex = |token: &str| token.len() == 8 && token.chars().all(|c| c.is_ascii_hexdigit());
+    for prefix in ["t3-", "t3/", "t3code-", "t3code/"] {
+        if let Some(token) = normalized.strip_prefix(prefix) {
+            if hex(token) {
+                return true;
+            }
+        }
+    }
+    if let Some(token) = normalized.strip_prefix("t3code/") {
+        let parts: Vec<&str> = token.split('-').collect();
+        let lengths = [8, 4, 4, 4, 12];
+        return parts.len() == 5
+            && parts.iter().zip(lengths).all(|(part, len)| {
+                part.len() == len && part.chars().all(|c| c.is_ascii_hexdigit())
+            });
+    }
+    false
+}
+
+/// Names a temporary worktree branch after the launch message, like the
+/// TypeScript launch service. Failures keep the temporary name.
+async fn rename_temporary_worktree_branch(
+    state: &Arc<AppState>,
+    thread_id: &str,
+    command: &str,
+    strategy: &Value,
+    message: &Value,
+) {
+    let Some(thread) = state.db.thread_payload(thread_id) else {
+        return;
+    };
+    let Some(branch) = thread["branch"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let Some(worktree) = thread["worktreePath"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let kind = strategy["type"].as_str().unwrap_or_default();
+    if !(kind == "worktree" || kind == "existing_worktree")
+        || !is_temporary_worktree_branch(&branch)
+    {
+        return;
+    }
+    let settings = state.settings.current();
+    let project = thread["projectId"].as_str().unwrap_or_default();
+    let overrides = &settings["projectSettingsOverrides"][project];
+    let pick = |key: &str| {
+        overrides
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| settings[key].clone())
+    };
+    let writer = pick("sourceControlWriterModelSelection");
+    let selection = if writer.is_null() {
+        pick("textGenerationModelSelection")
+    } else {
+        writer
+    };
+    let naming = json!({
+        "mode": pick("branchNamingMode"),
+        "prefix": pick("branchNamePrefix"),
+        "instructions": pick("branchNameInstructions"),
+    });
+    let attachments = crate::orchestration::list(message, "attachments").to_vec();
+    let text = message["text"].as_str().unwrap_or_default();
+    let Ok(generated) = crate::text_generation::generate_branch_name(
+        state,
+        &selection,
+        &worktree,
+        text,
+        &attachments,
+        Some(&naming),
+    )
+    .await
+    else {
+        return;
+    };
+    if generated.is_empty() || generated == branch {
+        return;
+    }
+    let target = if naming["mode"] == "custom" {
+        generated
+    } else {
+        crate::git_actions::available_branch_name(&worktree, &generated)
+    };
+    if !crate::vcs::run_git(&worktree, &["check-ref-format", "--branch", &target]).ok {
+        return;
+    }
+    let renamed = crate::vcs::run_git(&worktree, &["branch", "-m", "--", &branch, &target]);
+    if !renamed.ok && crate::vcs::current_branch(&worktree).as_deref() != Some(target.as_str()) {
+        return;
+    }
+    if let Some(tracked) = thread["rs3TrackedWorktrees"].as_object() {
+        for path in tracked.keys() {
+            let _ = crate::vcs::run_git(path, &["branch", "-m", "--", &branch, &target]);
+        }
+    }
+    let update = json!({
+        "type": "thread.metadata.update",
+        "commandId": format!("{command}:branch-rename"),
+        "threadId": thread_id,
+        "branch": target,
+        "worktreePath": worktree,
+        "expectedBranch": branch,
+        "expectedWorktreePath": worktree,
+    });
+    if let Ok(sequence) = state.db.thread_command(&update, &now()) {
+        publish_shell(state, thread_id, sequence);
+        publish_thread(state, thread_id);
+    }
 }
 
 /// Handles orchestration.dispatchCommand.
