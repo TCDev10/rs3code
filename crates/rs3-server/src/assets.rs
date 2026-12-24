@@ -586,11 +586,90 @@ pub fn delete_attachment(state: &AppState, payload: &Value) -> Result<Value, Str
     Ok(Value::Null)
 }
 
+fn normalize_ip(value: &str) -> Option<String> {
+    let trimmed = value.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    Some(
+        lower
+            .strip_prefix("::ffff:")
+            .map(str::to_string)
+            .unwrap_or(lower),
+    )
+}
+
+fn is_loopback_ip(address: &str) -> bool {
+    address == "localhost"
+        || address == "::1"
+        || address
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.octets()[0] == 127)
+            .unwrap_or(false)
+}
+
+fn is_tailnet_ipv6(address: &str) -> bool {
+    address
+        .parse::<std::net::Ipv6Addr>()
+        .map(|ip| {
+            let s = ip.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        })
+        .unwrap_or(false)
+}
+
+fn is_shared_address_space(address: &str) -> bool {
+    address
+        .parse::<std::net::Ipv4Addr>()
+        .map(|ip| {
+            let o = ip.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        })
+        .unwrap_or(false)
+}
+
+fn is_ip(address: &str) -> bool {
+    address.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Whether the client is on this machine or reaches it over Tailscale, with no tunnel between.
+/// Mirrors the TypeScript server isDirectRouteRequest check.
+pub fn is_direct_route(headers: &axum::http::HeaderMap, peer: Option<std::net::IpAddr>) -> bool {
+    if headers.contains_key("cf-ray") {
+        return false;
+    }
+    let Some(peer) = peer else {
+        return false;
+    };
+    let peer = match peer {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.to_string())
+            .unwrap_or_else(|| v6.to_string()),
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+    };
+    // A loopback peer may be a local reverse proxy (Tailscale Serve); trust only the entry it appended.
+    let address = if is_loopback_ip(&peer) {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .and_then(normalize_ip)
+            .filter(|v| is_ip(v))
+            .unwrap_or(peer)
+    } else {
+        peer
+    };
+    is_loopback_ip(&address) || is_tailnet_ipv6(&address) || is_shared_address_space(&address)
+}
+
 pub fn store_upload(
     state: &AppState,
     token: &str,
     content_length: Option<u64>,
     body: &[u8],
+    direct_route: bool,
 ) -> (u16, String) {
     let Some(claims) = state.auth.verify_token(token) else {
         return (404, "Not Found".into());
@@ -613,8 +692,12 @@ pub fn store_upload(
             format!("Body was {} bytes, expected {size}.", body.len()),
         );
     }
-    if size > MAX_FILE_BYTES && size > MAX_DIRECT_FILE_BYTES {
+    // A relay or tunnel has its own body limit, and the bytes travel on this request.
+    if size > MAX_FILE_BYTES && !direct_route {
         return (413, "This connection accepts files up to 50 MB.".into());
+    }
+    if size > MAX_DIRECT_FILE_BYTES {
+        return (413, "Files up to 2 GB can be uploaded.".into());
     }
     let dir = attachments_dir(state);
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -706,12 +789,64 @@ mod attachment_tests {
         .unwrap();
         let url = issued["relativeUrl"].as_str().unwrap();
         let token = url.rsplit('/').next().unwrap();
-        let (status, _) = store_upload(&state, token, Some(5), b"hello");
+        let (status, _) = store_upload(&state, token, Some(5), b"hello", true);
         assert_eq!(status, 204);
         let attachment_id = issued["attachmentId"].as_str().unwrap();
         assert!(resolve_attachment_by_id(&attachments_dir(&state), attachment_id).is_some());
         delete_attachment(&state, &json!({ "attachmentId": attachment_id })).unwrap();
         assert!(resolve_attachment_by_id(&attachments_dir(&state), attachment_id).is_none());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn large_upload_needs_direct_route() {
+        let home = std::env::temp_dir().join(format!("rs3-att-direct-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let state = test_state(&home);
+        let issued = create_upload_url(
+            &state,
+            &json!({
+                "name": "big.bin",
+                "mimeType": "application/octet-stream",
+                "sizeBytes": 5,
+                "type": "file"
+            }),
+        )
+        .unwrap();
+        let url = issued["relativeUrl"].as_str().unwrap();
+        let token = url.rsplit('/').next().unwrap();
+        // Small uploads are accepted on any route.
+        let (status, _) = store_upload(&state, token, Some(5), b"hello", false);
+        assert_eq!(status, 204);
+
+        let mut relay = axum::http::HeaderMap::new();
+        relay.insert("cf-ray", "abc".parse().unwrap());
+        assert!(!is_direct_route(&relay, Some("127.0.0.1".parse().unwrap())));
+        let plain = axum::http::HeaderMap::new();
+        assert!(is_direct_route(&plain, Some("127.0.0.1".parse().unwrap())));
+        assert!(is_direct_route(&plain, Some("::1".parse().unwrap())));
+        assert!(is_direct_route(
+            &plain,
+            Some("100.101.1.2".parse().unwrap())
+        ));
+        assert!(is_direct_route(
+            &plain,
+            Some("fd7a:115c:a1e0::1".parse().unwrap())
+        ));
+        assert!(!is_direct_route(
+            &plain,
+            Some("203.0.113.9".parse().unwrap())
+        ));
+        assert!(!is_direct_route(&plain, None));
+        let mut proxied = axum::http::HeaderMap::new();
+        proxied.insert("x-forwarded-for", "10.0.0.1, 203.0.113.9".parse().unwrap());
+        assert!(!is_direct_route(
+            &proxied,
+            Some("127.0.0.1".parse().unwrap())
+        ));
+        let mut served = axum::http::HeaderMap::new();
+        served.insert("x-forwarded-for", "100.64.0.7".parse().unwrap());
+        assert!(is_direct_route(&served, Some("127.0.0.1".parse().unwrap())));
         let _ = std::fs::remove_dir_all(home);
     }
 }

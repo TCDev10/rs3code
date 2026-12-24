@@ -577,6 +577,11 @@ async fn attachment_upload(
             .map(str::to_string)
     });
     if kind.as_deref() == Some("attachment-upload") {
+        let peer = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip());
+        let direct_route = crate::assets::is_direct_route(request.headers(), peer);
         let content_length = request
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -586,7 +591,8 @@ async fn attachment_upload(
             Ok(bytes) => bytes,
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
-        let (status, detail) = crate::assets::store_upload(&state, &token, content_length, &body);
+        let (status, detail) =
+            crate::assets::store_upload(&state, &token, content_length, &body, direct_route);
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if status == 204 {
             StatusCode::NO_CONTENT.into_response()
