@@ -276,6 +276,7 @@ pub(crate) fn generate(
                 Some(&cwd),
                 &prompt,
                 crate::text_generation::OutputKind::Title,
+                row["projectId"].as_str(),
             )
             .await
             .ok()

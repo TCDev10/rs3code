@@ -1046,6 +1046,308 @@ async fn muse_request(
     }
 }
 
+const FALLBACK_DRIVERS: [&str; 7] = [
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "muse",
+    "pi",
+    "opencode",
+    "antigravity",
+];
+
+fn default_text_generation_model(driver: &str) -> &'static str {
+    match driver {
+        "codex" => "gpt-6-luna",
+        "antigravity" => "antigravity-default",
+        "claudeAgent" => "claude-haiku-5-5",
+        "cursor" => "composer-2.5",
+        "opencode" => "opencode/big-pickle",
+        "muse" => "default",
+        "pi" => "default",
+        _ => "gpt-6-luna",
+    }
+}
+
+fn instance_driver(settings: &Value, instance_id: &str) -> String {
+    settings["providerInstances"][instance_id]["driver"]
+        .as_str()
+        .unwrap_or(instance_id)
+        .to_owned()
+}
+
+/// Project-scoped provider enablement, as resolveProjectProviderInstanceEnabled.
+fn project_instance_enabled(settings: &Value, project_id: Option<&str>, instance_id: &str) -> bool {
+    let instance = settings["providerInstances"].get(instance_id);
+    let driver = instance_driver(settings, instance_id);
+    if driver == "grok" {
+        return false;
+    }
+    if let Some(project) = project_id {
+        if let Some(override_enabled) = settings["projectSettingsOverrides"][project]
+            ["providerInstances"][instance_id]["enabled"]
+            .as_bool()
+        {
+            return override_enabled;
+        }
+    }
+    match instance {
+        Some(instance) => {
+            let config_enabled = instance["config"]["enabled"].as_bool();
+            if instance["enabled"] == false || config_enabled == Some(false) {
+                return false;
+            }
+            instance["enabled"]
+                .as_bool()
+                .or(config_enabled)
+                .unwrap_or(!matches!(
+                    driver.as_str(),
+                    "cursor" | "fx" | "kiro" | "muse" | "pi" | "opencode" | "antigravity"
+                ))
+        }
+        None => matches!(instance_id, "codex" | "claudeAgent"),
+    }
+}
+
+fn usage_window_exhausted(provider: &Value, model: &str, now_ms: i64) -> bool {
+    let windows = provider["usageLimits"]["windows"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let provider_prefix = model.split('/').next().unwrap_or_default();
+    let exhausted: Vec<&Value> = windows
+        .iter()
+        .filter(|window| {
+            let used = window["usedPercent"].as_f64().unwrap_or(0.0) >= 100.0;
+            let model_ok = window["modelIds"]
+                .as_array()
+                .is_none_or(|ids| ids.iter().any(|id| id == model));
+            let provider_ok = window["providerIds"]
+                .as_array()
+                .is_none_or(|ids| ids.iter().any(|id| id == provider_prefix));
+            let reset_ok = window["resetsAt"].as_str().is_none_or(|reset| {
+                chrono::DateTime::parse_from_rfc3339(reset)
+                    .map(|time| time.timestamp_millis() > now_ms)
+                    .unwrap_or(true)
+            });
+            used && model_ok && provider_ok && reset_ok
+        })
+        .collect();
+    let id_of = |window: &&Value| window["id"].as_str().unwrap_or_default().to_owned();
+    match provider["driver"].as_str().unwrap_or_default() {
+        "cursor" => {
+            let api = exhausted.iter().any(|w| id_of(w) == "apiPercentUsed");
+            let auto = exhausted.iter().any(|w| id_of(w) == "autoPercentUsed");
+            let auto_model = ["auto", "default", "grok", "composer"]
+                .iter()
+                .any(|prefix| model.starts_with(prefix));
+            if auto_model {
+                auto && api
+            } else {
+                api
+            }
+        }
+        "antigravity" => {
+            let slug = provider["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| {
+                    entry["aliases"]
+                        .as_array()
+                        .is_some_and(|aliases| aliases.iter().any(|alias| alias == model))
+                })
+                .and_then(|entry| entry["slug"].as_str())
+                .unwrap_or(model);
+            let family = ["gemini", "claude", "gpt"]
+                .iter()
+                .find(|name| slug.starts_with(&format!("{name}-")))
+                .copied();
+            exhausted.iter().any(|window| {
+                let id = id_of(window);
+                let pool = if id.starts_with("gemini-") {
+                    Some("gemini")
+                } else if id.starts_with("3p-") {
+                    Some("3p")
+                } else {
+                    None
+                };
+                match (pool, family) {
+                    (Some(pool), Some(family)) => (pool == "gemini") == (family == "gemini"),
+                    _ => true,
+                }
+            })
+        }
+        "codex" => {
+            let has_plan = windows
+                .iter()
+                .any(|w| matches!(w["id"].as_str(), Some("primary" | "secondary")));
+            exhausted
+                .iter()
+                .any(|w| id_of(w) != "individual" || !has_plan)
+        }
+        "opencode" => exhausted
+            .iter()
+            .any(|w| !id_of(w).starts_with("go_") || model.starts_with("opencode-go/")),
+        _ => !exhausted.is_empty(),
+    }
+}
+
+fn custom_model_has(config: &Value, model: &str) -> bool {
+    config["customModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.as_str() == Some(model) || entry["slug"].as_str().map(str::trim) == Some(model)
+        })
+}
+
+/// Picks the fallback text generation selection, following
+/// fallbackTextGenerationModelSelection.
+fn fallback_selection(
+    settings: &Value,
+    snapshots: &[Value],
+    project_id: Option<&str>,
+    rejected: &Value,
+    same_instance: bool,
+    now_ms: i64,
+) -> Option<Value> {
+    let instances = &settings["providerInstances"];
+    let mut candidates: Vec<(String, String)> = FALLBACK_DRIVERS
+        .iter()
+        .map(|driver| ((*driver).to_owned(), (*driver).to_owned()))
+        .collect();
+    if let Some(map) = instances.as_object() {
+        for (instance_id, instance) in map {
+            let driver = instance["driver"].as_str().unwrap_or_default();
+            if FALLBACK_DRIVERS.contains(&driver) {
+                candidates.push((instance_id.clone(), driver.to_owned()));
+            }
+        }
+    }
+    let rejected_id = rejected["instanceId"].as_str().unwrap_or_default();
+    let rejected_model = rejected["model"].as_str().unwrap_or_default();
+    let thread_default = &settings["defaultModelSelection"];
+    for (instance_id, driver) in candidates {
+        if let Some(instance) = instances.get(&instance_id) {
+            if instance["driver"].as_str().is_some_and(|d| d != driver) {
+                continue;
+            }
+        }
+        let driver_default = default_text_generation_model(&driver);
+        let mut selections: Vec<Value> = Vec::new();
+        if thread_default["instanceId"] == instance_id.as_str() {
+            if let Some(model) = thread_default["model"].as_str() {
+                let config = instances
+                    .get(&instance_id)
+                    .map(|instance| {
+                        if instance["config"].is_object() {
+                            instance["config"].clone()
+                        } else {
+                            instance.clone()
+                        }
+                    })
+                    .unwrap_or(Value::Null);
+                if custom_model_has(&config, model) {
+                    selections.push(thread_default.clone());
+                }
+            }
+        }
+        selections.push(json!({ "instanceId": instance_id, "model": driver_default }));
+        let provider = snapshots
+            .iter()
+            .find(|candidate| candidate["instanceId"] == instance_id.as_str());
+        for selection in selections {
+            let model = selection["model"].as_str().unwrap_or_default();
+            let differs = if same_instance {
+                model != rejected_model
+            } else {
+                instance_id != rejected_id
+            };
+            let Some(provider) = provider else {
+                continue;
+            };
+            let model_supports = provider["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|candidate| candidate["slug"] == model)
+                .is_none_or(|candidate| candidate["supportsTextGeneration"] != false);
+            let usable = differs
+                && provider["enabled"] == true
+                && project_instance_enabled(settings, project_id, &instance_id)
+                && provider["installed"] == true
+                && provider["auth"]["status"] != "unauthenticated"
+                && provider["status"] != "error"
+                && provider["availability"] != "unavailable"
+                && provider["supportsTextGeneration"] != false
+                && model_supports
+                && !usage_window_exhausted(provider, model, now_ms);
+            if usable {
+                return Some(selection);
+            }
+        }
+    }
+    None
+}
+
+/// Applies the TypeScript fallback rules to a text generation selection.
+async fn resolve_with_fallback(
+    state: &AppState,
+    selection: &Value,
+    project_id: Option<&str>,
+) -> Result<Value, String> {
+    let settings = state.settings.current();
+    let instance_id = selection["instanceId"].as_str().unwrap_or_default();
+    if settings["textGenerators"].get(instance_id).is_some() {
+        return Ok(selection.clone());
+    }
+    let snapshots = state.providers.providers_snapshot(state).await;
+    let selected = snapshots
+        .iter()
+        .find(|provider| provider["instanceId"] == instance_id);
+    let model = selection["model"].as_str().unwrap_or_default();
+    let selected_disabled = selected.is_some_and(|provider| provider["enabled"] == false);
+    let model_unsupported = selected.is_some_and(|provider| {
+        provider["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|candidate| candidate["slug"] == model)
+            .is_some_and(|candidate| candidate["supportsTextGeneration"] == false)
+    });
+    let unusable = selected_disabled
+        || selected.is_some_and(|provider| {
+            provider["enabled"] == true
+                && (provider["supportsTextGeneration"] == false
+                    || model_unsupported
+                    || (provider["status"] == "error"
+                        && (provider["installed"] != true
+                            || provider["auth"]["status"] == "unauthenticated")))
+        });
+    let now_ms = crate::auth::now_ms();
+    let exhausted =
+        selected.is_some_and(|provider| usage_window_exhausted(provider, model, now_ms));
+    let mut chosen = selection.clone();
+    if unusable || exhausted {
+        if let Some(fallback) = fallback_selection(
+            &settings, &snapshots, project_id, selection, false, now_ms,
+        )
+        .or_else(|| fallback_selection(&settings, &snapshots, project_id, selection, true, now_ms))
+        {
+            chosen = fallback;
+        }
+    }
+    if selected_disabled && chosen["instanceId"] == instance_id {
+        return Err(
+            "No text generation provider is available. Enable a provider that can generate text in Settings → Providers."
+                .into(),
+        );
+    }
+    Ok(chosen)
+}
+
 /// Generates using the selection's backend, creating the scratch cwd used by
 /// the TypeScript server for generations that are not tied to a checkout.
 pub(crate) async fn generate_for_selection(
@@ -1054,7 +1356,9 @@ pub(crate) async fn generate_for_selection(
     cwd: Option<&str>,
     prompt: &str,
     output: OutputKind,
+    project_id: Option<&str>,
 ) -> Result<String, String> {
+    let selection = &resolve_with_fallback(state, selection, project_id).await?;
     let backend = backend_for(state, selection)?;
     let model = selection["model"].as_str().unwrap_or_default().to_owned();
     let scratch = state.t3_home.join("scratch");
@@ -1505,6 +1809,7 @@ pub(crate) async fn generate_commit_message(
     staged_patch: &str,
     include_branch: bool,
     commit_instructions: Option<&str>,
+    project_id: Option<&str>,
 ) -> Result<GeneratedCommit, String> {
     let prompt = commit_message_prompt(
         branch,
@@ -1521,6 +1826,7 @@ pub(crate) async fn generate_commit_message(
         OutputKind::Commit {
             branch: include_branch,
         },
+        project_id,
     )
     .await?;
     let parsed = extract_json_object(&reply).ok_or_else(invalid_output)?;
@@ -1538,10 +1844,18 @@ pub(crate) async fn generate_pr_content(
     selection: &Value,
     cwd: &str,
     input: &PrContentInput<'_>,
+    project_id: Option<&str>,
 ) -> Result<(String, String), String> {
     let prompt = pr_content_prompt(input);
-    let reply =
-        generate_for_selection(state, selection, Some(cwd), &prompt, OutputKind::PrContent).await?;
+    let reply = generate_for_selection(
+        state,
+        selection,
+        Some(cwd),
+        &prompt,
+        OutputKind::PrContent,
+        project_id,
+    )
+    .await?;
     let parsed = extract_json_object(&reply).ok_or_else(invalid_output)?;
     let title = parsed["title"].as_str().ok_or_else(invalid_output)?;
     let body = parsed["body"].as_str().ok_or_else(invalid_output)?;
@@ -1555,11 +1869,19 @@ pub(crate) async fn generate_branch_name(
     message: &str,
     attachments: &[Value],
     naming: Option<&Value>,
+    project_id: Option<&str>,
 ) -> Result<String, String> {
     let prompt = branch_name_prompt(message, attachments, naming, None);
     let reply = tokio::time::timeout(
         Duration::from_secs(60),
-        generate_for_selection(state, selection, Some(cwd), &prompt, OutputKind::Branch),
+        generate_for_selection(
+            state,
+            selection,
+            Some(cwd),
+            &prompt,
+            OutputKind::Branch,
+            project_id,
+        ),
     )
     .await
     .map_err(|_| "Timed out after 60 seconds.".to_owned())??;
@@ -1716,6 +2038,99 @@ mod tests {
             muse_failure_detail(None),
             "Muse Code text generation failed. Check Muse login and availability on this T3 server host."
         );
+    }
+
+    fn provider(id: &str, driver: &str, enabled: bool) -> Value {
+        json!({
+            "instanceId": id,
+            "driver": driver,
+            "enabled": enabled,
+            "installed": true,
+            "status": "ready",
+            "auth": { "status": "authenticated" },
+            "models": [],
+        })
+    }
+
+    #[test]
+    fn fallback_prefers_another_ready_instance_in_driver_order() {
+        let settings = json!({ "providerInstances": {} });
+        let snapshots = vec![
+            provider("codex", "codex", false),
+            provider("claudeAgent", "claudeAgent", true),
+            provider("cursor", "cursor", true),
+        ];
+        let rejected = json!({ "instanceId": "codex", "model": "gpt-6-luna" });
+        assert_eq!(
+            fallback_selection(&settings, &snapshots, None, &rejected, false, 0),
+            Some(json!({ "instanceId": "claudeAgent", "model": "claude-haiku-5-5" }))
+        );
+    }
+
+    #[test]
+    fn fallback_skips_instances_disabled_for_the_project_and_signed_out_ones() {
+        let settings = json!({
+            "providerInstances": {},
+            "projectSettingsOverrides": { "p1": { "providerInstances": { "claudeAgent": { "enabled": false } } } },
+            "providerInstances": { "pi": { "driver": "pi", "enabled": true } },
+        });
+        let mut cursor = provider("cursor", "cursor", true);
+        cursor["auth"] = json!({ "status": "unauthenticated" });
+        let snapshots = vec![
+            provider("codex", "codex", false),
+            provider("claudeAgent", "claudeAgent", true),
+            cursor,
+            provider("pi", "pi", true),
+        ];
+        let rejected = json!({ "instanceId": "codex", "model": "gpt-6-luna" });
+        assert_eq!(
+            fallback_selection(&settings, &snapshots, Some("p1"), &rejected, false, 0),
+            Some(json!({ "instanceId": "pi", "model": "default" }))
+        );
+        // Without the project override Claude stays the first choice.
+        assert_eq!(
+            fallback_selection(&settings, &snapshots, None, &rejected, false, 0),
+            Some(json!({ "instanceId": "claudeAgent", "model": "claude-haiku-5-5" }))
+        );
+    }
+
+    #[test]
+    fn fallback_uses_another_model_of_the_same_instance_only_when_asked() {
+        let settings = json!({ "providerInstances": {} });
+        let snapshots = vec![provider("codex", "codex", true)];
+        let rejected = json!({ "instanceId": "codex", "model": "other-model" });
+        assert_eq!(
+            fallback_selection(&settings, &snapshots, None, &rejected, false, 0),
+            None
+        );
+        assert_eq!(
+            fallback_selection(&settings, &snapshots, None, &rejected, true, 0),
+            Some(json!({ "instanceId": "codex", "model": "gpt-6-luna" }))
+        );
+    }
+
+    #[test]
+    fn exhausted_usage_windows_follow_provider_rules() {
+        let future = "2999-01-01T00:00:00.000Z";
+        let past = "2000-01-01T00:00:00.000Z";
+        let cursor = json!({ "driver": "cursor", "usageLimits": { "windows": [
+            { "id": "apiPercentUsed", "usedPercent": 100, "resetsAt": future },
+        ] } });
+        assert!(usage_window_exhausted(&cursor, "gpt-5", 0));
+        assert!(!usage_window_exhausted(&cursor, "composer-2.5", 0));
+        let codex = json!({ "driver": "codex", "usageLimits": { "windows": [
+            { "id": "primary", "usedPercent": 10 },
+            { "id": "individual", "usedPercent": 100 },
+        ] } });
+        assert!(!usage_window_exhausted(&codex, "gpt-6-luna", 0));
+        let reset = json!({ "driver": "claudeAgent", "usageLimits": { "windows": [
+            { "id": "weekly", "usedPercent": 100, "resetsAt": past },
+        ] } });
+        assert!(!usage_window_exhausted(
+            &reset,
+            "claude-haiku-5-5",
+            4_102_444_800_000
+        ));
     }
 
     #[test]

@@ -37,6 +37,25 @@ struct WriterSettings {
     custom_instructions: String,
 }
 
+fn project_id_for(state: &AppState, payload: &Value, cwd: &str) -> Option<String> {
+    payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .and_then(|thread| state.db.thread_projection(thread))
+        .and_then(|projection| {
+            projection["thread"]["projectId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            payload
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| state.db.project_id_by_root(cwd))
+}
+
 fn project_settings(state: &AppState, payload: &Value, cwd: &str) -> Value {
     let settings = state.settings.current();
     let overrides = &settings["projectSettingsOverrides"];
@@ -433,6 +452,7 @@ async fn resolve_commit_suggestion(
         &patch,
         include_branch,
         commit_instructions.as_deref(),
+        project_id_for(state, payload, cwd).as_deref(),
     )
     .await
     .map_err(|detail| format!("Could not generate a commit message: {detail}"))?;
@@ -567,6 +587,7 @@ async fn generate_pr_text(
             policy_kind: Some(&kind),
             change_request_instructions: change_request_instructions.as_deref(),
         },
+        project_id_for(state, payload, cwd).as_deref(),
     )
     .await
     .map_err(|detail| format!("Could not generate pull request content: {detail}"))

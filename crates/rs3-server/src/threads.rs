@@ -320,6 +320,7 @@ async fn rename_temporary_worktree_branch(
         text,
         &attachments,
         Some(&naming),
+        Some(project),
     )
     .await
     else {
