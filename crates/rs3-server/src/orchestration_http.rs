@@ -304,76 +304,511 @@ fn deferred_cursor(row: &Value, whole_turn: bool, subagents: bool) -> String {
     URL_SAFE_NO_PAD.encode(result.to_string())
 }
 
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Assistant text as the TypeScript fold classification reads it: bounded to 400 UTF-16 units.
+fn bound_fold_text(text: &str) -> String {
+    if text.is_empty() || utf16_len(text) <= 400 {
+        return text.to_owned();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return " ".into();
+    }
+    if utf16_len(trimmed) <= 400 {
+        return trimmed.to_owned();
+    }
+    "x".repeat(400)
+}
+
+#[derive(Clone)]
+enum ReplyEntry {
+    Assistant {
+        id: String,
+        text: String,
+        phase: Option<String>,
+        asynchronous: bool,
+    },
+    Steer,
+    QuestionAnswer,
+    InteractivePause,
+    Reasoning,
+    Work(Option<String>),
+}
+
+fn item_has_attachments(item: &Value) -> bool {
+    item["hasAttachments"] == true || !list(item, "attachments").is_empty()
+}
+
+fn is_blank_settled_assistant(item: &Value) -> bool {
+    item["type"] == "assistant_message"
+        && item["streaming"] != true
+        && !item_has_attachments(item)
+        && !item["text"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .any(|c| !c.is_whitespace())
+}
+
+fn is_withdrawn_assistant(item: &Value) -> bool {
+    item["type"] == "assistant_message"
+        && item["status"] == "cancelled"
+        && item["text"].as_str().unwrap_or_default().is_empty()
+        && !item_has_attachments(item)
+}
+
+fn is_workspace_preparation(item: &Value) -> bool {
+    item["isWorkspacePreparation"] == true
+        || (item["type"] == "command_execution" && item["input"] == "Preparing workspace")
+}
+
+fn reply_entry(row: &Value) -> Option<ReplyEntry> {
+    let item = &row["item"];
+    let kind = item["type"].as_str().unwrap_or_default();
+    if kind == "user_message" {
+        return matches!(
+            item["inputIntent"].as_str(),
+            Some("steer" | "promoted_queued_to_steer")
+        )
+        .then_some(ReplyEntry::Steer);
+    }
+    if kind == "assistant_message" {
+        if is_withdrawn_assistant(item) || is_blank_settled_assistant(item) {
+            return None;
+        }
+        return Some(ReplyEntry::Assistant {
+            id: row["sourceItemId"].as_str().unwrap_or_default().to_owned(),
+            text: bound_fold_text(item["text"].as_str().unwrap_or_default()),
+            phase: item["phase"].as_str().map(str::to_owned),
+            asynchronous: item["delivery"] == "async",
+        });
+    }
+    if matches!(kind, "checkpoint" | "system_notice" | "todo_list")
+        || is_workspace_preparation(item)
+    {
+        return None;
+    }
+    if kind == "user_input_request" {
+        return Some(
+            if item["hasQuestionAnswer"] == true || item.get("questionAnswer").is_some() {
+                ReplyEntry::QuestionAnswer
+            } else {
+                ReplyEntry::InteractivePause
+            },
+        );
+    }
+    if kind == "reasoning" {
+        return Some(ReplyEntry::Reasoning);
+    }
+    if matches!(
+        kind,
+        "approval_request"
+            | "secret_request"
+            | "link_request"
+            | "feedback_request"
+            | "handoff_request"
+    ) {
+        return Some(ReplyEntry::InteractivePause);
+    }
+    Some(ReplyEntry::Work(if kind == "dynamic_tool" {
+        item["toolName"].as_str().map(str::to_owned)
+    } else {
+        None
+    }))
+}
+
+fn is_async_reply(entry: &ReplyEntry) -> bool {
+    matches!(
+        entry,
+        ReplyEntry::Assistant {
+            asynchronous: true,
+            ..
+        }
+    )
+}
+
+fn terminal_reply_index(entries: &[ReplyEntry]) -> Option<usize> {
+    entries.iter().rposition(|entry| {
+        matches!(
+            entry,
+            ReplyEntry::Assistant {
+                asynchronous: false,
+                ..
+            }
+        )
+    })
+}
+
+fn tool_matches(entry: &ReplyEntry, pattern: &regex::Regex) -> bool {
+    matches!(entry, ReplyEntry::Work(Some(name)) if pattern.is_match(name))
+}
+
+fn reply_before(
+    entries: &[ReplyEntry],
+    index: usize,
+    mut skip: impl FnMut(&ReplyEntry) -> bool,
+) -> Option<&ReplyEntry> {
+    for entry in entries[..index].iter().rev() {
+        if matches!(entry, ReplyEntry::Reasoning) || skip(entry) {
+            continue;
+        }
+        return matches!(entry, ReplyEntry::Assistant { .. }).then_some(entry);
+    }
+    None
+}
+
+fn looks_like_interim_narration(text: &str) -> bool {
+    let start = regex::Regex::new(r"(?i)^(?:now )?(?:let me|i(?:['\x{2019}]ll| will| am|['\x{2019}]m) (?:now |going to )?(?:check|read|look|inspect|run|search|edit|update|fix|test|verify|start|open|create|write|build|investigate|fetch|pull|push|commit|wait|watch|review|compare|trace|find|grep|scan|query|continue|proceed|try|clean|kill|stop)|i(?:['\x{2019}]m| am) (?:now |still |currently )?(?:checking|reading|looking|inspecting|running|searching|editing|updating|fixing|testing|verifying|starting|opening|creating|writing|building|investigating|fetching|pulling|pushing|committing|waiting|watching|reviewing|comparing|tracing|finding|grepping|scanning|querying|continuing|proceeding|trying|cleaning|killing|stopping))\b").unwrap();
+    let answer = regex::Regex::new(r"(?i)^(?:now )?let me\s+(?:just |briefly )?(?:take a (?:moment|second) to )?(?:know|be (?:clear|honest|direct|upfront|explicit)|summari[sz]e|explain|clarify|recap|answer|restate|reiterate)\b").unwrap();
+    let trimmed = text.trim();
+    start.is_match(trimmed) && !answer.is_match(trimmed)
+}
+
+fn rich_structure(text: &str) -> bool {
+    regex::Regex::new(r"(?m)(?:^#{1,6}\s+\S|^\x60{3}|^\|.+\|\s*$)")
+        .unwrap()
+        .is_match(text)
+}
+
+fn list_items(text: &str) -> usize {
+    regex::Regex::new(r"(?m)^\s*(?:[-*+]|\d+\.)\s+\S")
+        .unwrap()
+        .find_iter(text)
+        .count()
+}
+
+fn is_short_interim_narration(text: &str) -> bool {
+    utf16_len(text) < 320
+        && !text.contains("\n\n")
+        && !rich_structure(text)
+        && list_items(text) == 0
+        && looks_like_interim_narration(text)
+}
+
+fn is_thin_reply(text: &str) -> bool {
+    utf16_len(text) <= 260 && !rich_structure(text) && list_items(text) < 2
+}
+
+fn steer_answer_ids(entries: &[ReplyEntry]) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let mut awaiting = false;
+    let mut candidate: Option<String> = None;
+    for entry in entries {
+        if matches!(entry, ReplyEntry::Reasoning) || is_async_reply(entry) {
+            continue;
+        }
+        let reply = match entry {
+            ReplyEntry::Assistant { id, .. } => Some(id),
+            _ => None,
+        };
+        if let (Some(candidate), Some(reply)) = (&candidate, reply) {
+            ids.insert(candidate.clone());
+            ids.insert(reply.clone());
+        }
+        candidate = None;
+        if matches!(entry, ReplyEntry::Steer) {
+            awaiting = true;
+        } else if let Some(reply) = reply {
+            if awaiting {
+                candidate = Some(reply.clone());
+                awaiting = false;
+            }
+        }
+    }
+    ids
+}
+
+fn retained_reply_ids(entries: &[ReplyEntry]) -> std::collections::HashSet<String> {
+    let question_tool =
+        regex::Regex::new(r"(?i)(?:^|[._:/-])(?:askuserquestion|ask_question)$").unwrap();
+    let pause_tool =
+        regex::Regex::new(r"(?i)(?:^|[._:/-])(?:askuserquestion|ask_question|request_secret)$")
+            .unwrap();
+    let housekeeping = regex::Regex::new(r"(?i)(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize)$").unwrap();
+    let mut retained = std::collections::HashSet::new();
+    let assistant = |entry: &ReplyEntry| match entry {
+        ReplyEntry::Assistant {
+            id, text, phase, ..
+        } => Some((id.clone(), text.trim().to_owned(), phase.clone())),
+        _ => None,
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        if let ReplyEntry::Assistant { id, .. } = entry {
+            if is_async_reply(entry) {
+                retained.insert(id.clone());
+                continue;
+            }
+        }
+        if matches!(entry, ReplyEntry::QuestionAnswer) {
+            let reply = reply_before(entries, index, |skipped| {
+                is_async_reply(skipped) || tool_matches(skipped, &question_tool)
+            });
+            if let Some((id, _, phase)) = reply.and_then(assistant) {
+                if phase.as_deref() != Some("commentary") {
+                    retained.insert(id);
+                }
+            }
+        }
+        if matches!(entry, ReplyEntry::Steer) {
+            let mut crossed_pause = false;
+            let reply = reply_before(entries, index, |skipped| {
+                if is_async_reply(skipped) {
+                    return true;
+                }
+                let pause = matches!(
+                    skipped,
+                    ReplyEntry::InteractivePause | ReplyEntry::QuestionAnswer
+                ) || tool_matches(skipped, &pause_tool);
+                crossed_pause |= pause;
+                pause
+            });
+            let Some((id, text, phase)) = reply.and_then(assistant) else {
+                continue;
+            };
+            if phase.as_deref() == Some("commentary") {
+                continue;
+            }
+            if crossed_pause || (utf16_len(&text) >= 120 && !is_short_interim_narration(&text)) {
+                retained.insert(id);
+            }
+        }
+    }
+    let Some(terminal_index) = terminal_reply_index(entries) else {
+        return retained;
+    };
+    let Some((_, terminal_text, _)) = assistant(&entries[terminal_index]) else {
+        return retained;
+    };
+    if !is_thin_reply(&terminal_text) {
+        return retained;
+    }
+    let mut housekeeping_tools = 0;
+    let reply = reply_before(entries, terminal_index, |skipped| {
+        if let ReplyEntry::Assistant { text, .. } = skipped {
+            return is_async_reply(skipped) || utf16_len(text.trim()) < 180;
+        }
+        if !tool_matches(skipped, &housekeeping) {
+            return false;
+        }
+        housekeeping_tools += 1;
+        housekeeping_tools <= 4
+    });
+    if let Some((id, text, phase)) = reply.and_then(assistant) {
+        if phase.is_none()
+            && utf16_len(&text) as f64 >= utf16_len(&terminal_text) as f64 * 1.5
+            && !is_short_interim_narration(&text)
+        {
+            retained.insert(id);
+        }
+    }
+    retained
+}
+
+fn terminal_subagent(status: &Value) -> bool {
+    matches!(
+        status.as_str(),
+        Some("completed" | "failed" | "cancelled" | "interrupted")
+    )
+}
+
+struct TurnFoldInfo {
+    has_streaming_assistant: bool,
+    has_live_subagent: bool,
+    has_terminal_assistant: bool,
+    terminal_assistant_index: usize,
+    retained: std::collections::HashSet<String>,
+}
+
+fn turn_fold_info(rows: &[&Value]) -> TurnFoldInfo {
+    let mut has_streaming_assistant = false;
+    let mut has_live_subagent = false;
+    let mut has_non_blank_async = false;
+    let mut blank_fallback: Option<usize> = None;
+    let mut entries = Vec::new();
+    let mut entry_rows = Vec::new();
+    let mut final_answers = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let item = &row["item"];
+        if item["type"] == "assistant_message" {
+            if item["streaming"] == true {
+                has_streaming_assistant = true;
+            }
+            if item["phase"] == "final_answer" {
+                final_answers.push(row["sourceItemId"].as_str().unwrap_or_default().to_owned());
+            }
+            if !is_withdrawn_assistant(item) {
+                if item["delivery"] == "async" {
+                    if !is_blank_settled_assistant(item) {
+                        has_non_blank_async = true;
+                    }
+                } else {
+                    blank_fallback = Some(index);
+                }
+            }
+        } else if item["type"] == "subagent" && !terminal_subagent(&item["status"]) {
+            has_live_subagent = true;
+        }
+        if let Some(entry) = reply_entry(row) {
+            entries.push(entry);
+            entry_rows.push(index);
+        }
+    }
+    let terminal_non_blank = terminal_reply_index(&entries).map(|index| entry_rows[index]);
+    let fallback = if !has_non_blank_async {
+        blank_fallback
+    } else {
+        None
+    };
+    let has_terminal_assistant = terminal_non_blank.is_some() || fallback.is_some();
+    let terminal_assistant_index = terminal_non_blank.or(fallback).unwrap_or(rows.len());
+    let mut retained = retained_reply_ids(&entries);
+    if has_terminal_assistant {
+        retained.insert(
+            rows[terminal_assistant_index]["sourceItemId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+    }
+    retained.extend(final_answers);
+    retained.extend(steer_answer_ids(&entries));
+    TurnFoldInfo {
+        has_streaming_assistant,
+        has_live_subagent,
+        has_terminal_assistant,
+        terminal_assistant_index,
+        retained,
+    }
+}
+
+fn run_status<'a>(projection: &'a Value, item: &'a Value) -> &'a Value {
+    if let Some(run) = item["runId"].as_str() {
+        if let Some(found) = list(projection, "runs").iter().find(|row| row["id"] == run) {
+            return &found["status"];
+        }
+    }
+    &item["runStatus"]
+}
+
 fn defer_rows(
     rows: &[Value],
     projection: &Value,
     whole_turn: bool,
     retain: Option<&str>,
 ) -> Vec<Value> {
-    let mut groups = HashMap::<(String, String, usize, String), Vec<usize>>::new();
-    let mut segments = HashMap::<(&str, &str), usize>::new();
-    let mut terminal = HashMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        let run = row["item"]["runId"].as_str();
-        if let Some(run) = run.filter(|_| {
-            row["item"]["type"] == "assistant_message" && row["item"]["streaming"] != true
-        }) {
-            terminal.insert(
-                (row["sourceThreadId"].as_str().unwrap_or_default(), run),
-                index,
-            );
+    let blocked: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|row| {
+            let item = &row["item"];
+            let run = item["runId"].as_str()?;
+            let interrupt = matches!(
+                item["type"].as_str(),
+                Some("run_interrupt_request" | "run_interrupt_result")
+            ) && item["status"] != "cancelled";
+            let error = item["type"] == "error"
+                && item["status"] == "failed"
+                && item["parentItemId"].is_null();
+            (interrupt || error).then_some(run)
+        })
+        .collect();
+    let latest_started = if whole_turn {
+        list(projection, "runs")
+            .iter()
+            .filter(|run| run["status"] != "rolled_back" && !run["startedAt"].is_null())
+            .max_by_key(|run| run["ordinal"].as_i64().unwrap_or(0))
+            .and_then(|run| run["id"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    // Turn folding classifies each completed run from all of its rows.
+    let mut infos = HashMap::<(String, String), TurnFoldInfo>::new();
+    if whole_turn {
+        let mut by_run = HashMap::<(String, String), Vec<&Value>>::new();
+        for row in rows {
+            let item = &row["item"];
+            let Some(run) = item["runId"].as_str() else {
+                continue;
+            };
+            if run_status(projection, item) != "completed" || blocked.contains(run) {
+                continue;
+            }
+            let source = row["sourceThreadId"].as_str().unwrap_or_default();
+            by_run
+                .entry((source.to_owned(), run.to_owned()))
+                .or_default()
+                .push(row);
+        }
+        for (key, run_rows) in by_run {
+            infos.insert(key, turn_fold_info(&run_rows));
         }
     }
+    let mut groups = HashMap::<(String, String, usize, String), Vec<usize>>::new();
+    let mut order = Vec::new();
+    let mut segments = HashMap::<(String, String), usize>::new();
     for (index, row) in rows.iter().enumerate() {
         let item = &row["item"];
         let Some(run) = item["runId"].as_str() else {
             continue;
         };
         let source = row["sourceThreadId"].as_str().unwrap_or_default();
-        let segment = segments.entry((source, run)).or_default();
+        let segment = segments
+            .entry((source.to_owned(), run.to_owned()))
+            .or_default();
         if item["type"] == "user_message" {
             *segment += 1;
         }
-        let status = list(projection, "runs")
-            .iter()
-            .find(|row| row["id"] == run)
-            .map(|row| &row["status"])
-            .unwrap_or(&item["runStatus"]);
-        let safe_to_fold = status == "completed" || item["attemptStatus"] == "superseded";
-        if !safe_to_fold {
+        if blocked.contains(run) {
             continue;
         }
-        let completed_content = whole_turn
-            && terminal
-                .get(&(source, run))
-                .is_some_and(|last| index < *last)
-            && ((item["type"] == "assistant_message"
-                && item["status"] == "completed"
-                && item["streaming"] != true
-                && item["delivery"] != "async"
-                && list(item, "attachments").is_empty())
-                || (item["type"] == "subagent"
-                    && item["isWorkflowSubagent"] != true
-                    && matches!(
-                        item["status"].as_str(),
-                        Some("completed" | "interrupted" | "cancelled" | "failed")
-                    ))
-                || item["type"] == "checkpoint");
-        if work_item(item) || completed_content {
-            groups
-                .entry((
-                    source.into(),
-                    run.into(),
-                    *segment,
-                    item["attemptId"].as_str().unwrap_or_default().into(),
-                ))
-                .or_default()
-                .push(index);
+        let status = run_status(projection, item);
+        let mut eligible =
+            (status == "completed" || item["attemptStatus"] == "superseded") && work_item(item);
+        if !eligible && whole_turn && item["attemptStatus"] != "superseded" {
+            if let Some(info) = infos.get(&(source.to_owned(), run.to_owned())) {
+                let row_index = infos_index(rows, row, source, run, projection, &blocked);
+                if !info.has_streaming_assistant
+                    && row_index.is_some_and(|at| at < info.terminal_assistant_index)
+                {
+                    if item["type"] == "assistant_message" {
+                        eligible = item["status"] == "completed"
+                            && item["streaming"] != true
+                            && item["delivery"] != "async"
+                            && !item_has_attachments(item)
+                            && !info
+                                .retained
+                                .contains(row["sourceItemId"].as_str().unwrap_or_default());
+                    } else if item["type"] == "subagent" {
+                        eligible = !info.has_live_subagent
+                            && terminal_subagent(&item["status"])
+                            && item["isWorkflowSubagent"] != true
+                            && latest_started.as_deref() != Some(run);
+                    } else if item["type"] == "checkpoint" {
+                        eligible = info.has_terminal_assistant;
+                    }
+                }
+            }
+        }
+        if eligible {
+            let key = (
+                source.to_owned(),
+                run.to_owned(),
+                *segment,
+                item["attemptId"].as_str().unwrap_or_default().to_owned(),
+            );
+            if !groups.contains_key(&key) {
+                order.push(key.clone());
+            }
+            groups.entry(key).or_default().push(index);
         }
     }
     let mut omitted = std::collections::HashSet::new();
     let mut anchors = HashMap::new();
-    for group in groups.into_values() {
+    for key in order {
+        let group = &groups[&key];
         let Some(start) = group
             .iter()
             .position(|index| work_item(&rows[*index]["item"]))
@@ -393,11 +828,7 @@ fn defer_rows(
         let mut folded = rows[first].clone();
         let mut marker = json!({"cursor":deferred_cursor(&rows[last],turns,subagents),
             "itemCount":group.len(),"lastOrdinal":rows[last]["item"]["ordinal"]});
-        if turns {
-            marker["deferredTurn"] = json!(true);
-        }
-        folded["item"]["deferredWork"] = marker;
-        anchors.insert(first, folded);
+        let mut omitted_content = false;
         for index in &group[1..] {
             if retain.is_some_and(|id| {
                 rows[*index]["sourceItemId"] == id || rows[*index]["item"]["messageId"] == id
@@ -405,13 +836,51 @@ fn defer_rows(
                 continue;
             }
             omitted.insert(*index);
+            if matches!(
+                rows[*index]["item"]["type"].as_str(),
+                Some("assistant_message" | "subagent")
+            ) {
+                omitted_content = true;
+            }
         }
+        if turns && omitted_content {
+            marker["deferredTurn"] = json!(true);
+        }
+        folded["item"]["deferredWork"] = marker;
+        anchors.insert(first, folded);
     }
     rows.iter()
         .enumerate()
         .filter(|(index, _)| !omitted.contains(index))
         .map(|(index, row)| anchors.remove(&index).unwrap_or_else(|| row.clone()))
         .collect()
+}
+
+/// Index of a row among the rows of its run, as the turn fold info indexes them.
+fn infos_index(
+    rows: &[Value],
+    row: &Value,
+    source: &str,
+    run: &str,
+    projection: &Value,
+    blocked: &std::collections::HashSet<&str>,
+) -> Option<usize> {
+    let mut index = 0;
+    for candidate in rows {
+        let item = &candidate["item"];
+        if item["runId"].as_str() != Some(run)
+            || candidate["sourceThreadId"].as_str().unwrap_or_default() != source
+            || run_status(projection, item) != "completed"
+            || blocked.contains(run)
+        {
+            continue;
+        }
+        if std::ptr::eq(candidate, row) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
 }
 
 fn compact_bodies(result: &mut Value, query: &Options, projection: bool) {
