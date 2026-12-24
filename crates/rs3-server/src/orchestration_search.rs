@@ -600,6 +600,39 @@ fn thread_usage_boost(thread: &Value, now: i64) -> f64 {
     (1.0 + recency + 0.5 * (1.0 + opens).log2() + lifecycle).min(2.5)
 }
 
+/// Thread use for message matches: the user's last message, else when the thread began.
+fn message_usage_boost(thread: &Value, latest: Option<&str>, any_user: bool, now: i64) -> f64 {
+    let opens = &thread["opens"];
+    let created_by = thread["createdBy"].as_str();
+    let untouched = latest.is_none()
+        && opens.is_null()
+        && (created_by.is_some_and(|by| by != "user") || any_user);
+    if untouched {
+        return 0.65;
+    }
+    let activity = latest
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.timestamp_millis())
+        .or_else(|| epoch_ms(&thread["createdAt"]));
+    let recency = activity.map(|at| decay(now - at)).unwrap_or(0.0);
+    let opened = opens["score"].as_f64().unwrap_or(0.0)
+        * decay(
+            now - epoch_ms(&opens["scoredAt"])
+                .or_else(|| epoch_ms(&opens["openedAt"]))
+                .unwrap_or(now),
+        );
+    let lifecycle = if !thread["pinnedAt"].is_null() {
+        0.15
+    } else {
+        0.0
+    } - if thread["settledOverride"] == "settled" {
+        0.15
+    } else {
+        0.0
+    };
+    (1.0 + recency + 0.5 * (1.0 + opened).log2() + lifecycle).min(2.5)
+}
+
 /// Latest message the user wrote in each thread, and whether any user-role message exists.
 fn latest_user_messages(
     db: &crate::db::Database,
@@ -692,6 +725,7 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
         .filter_map(|row| row["id"].as_str().map(|id| (id, row)))
         .collect();
     let now = crate::auth::now_ms();
+    let activity = latest_user_messages(&state.db)?;
     let rank = |row: &Value| {
         let quality = row["quality"].as_f64().unwrap_or(1.0);
         let hits = row["hits"].as_u64().unwrap_or(1);
@@ -699,8 +733,15 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
         let picked_at = shell
             .map(|shell| active_pick(shell, &query, now))
             .unwrap_or(0);
+        // Use follows what the user last wrote, as the clients rank messages.
         let usage = shell
-            .map(|shell| thread_usage_boost(shell, now))
+            .map(|shell| {
+                let (latest, any_user) = shell["id"]
+                    .as_str()
+                    .and_then(|id| activity.get(id).cloned())
+                    .unwrap_or((None, false));
+                message_usage_boost(shell, latest.as_deref(), any_user, now)
+            })
             .unwrap_or(1.0);
         let source = if row["source"] == "user" { 1.35 } else { 1.0 };
         let tier = if quality >= 1.25 {
@@ -757,7 +798,6 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
                     .is_none_or(|ids| ids.contains(&thread["projectId"]))
         })
         .collect();
-    let activity = latest_user_messages(&state.db)?;
     let candidates: Vec<_> = older_threads
         .iter()
         .filter_map(|thread| {
