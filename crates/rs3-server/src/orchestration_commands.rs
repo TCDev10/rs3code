@@ -205,10 +205,24 @@ fn pr_link(key: &(String, String, Option<u64>), url: &str, source: &str, now: &V
 
 fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String> {
     let kind = required(cmd, "type")?;
-    let mut links = thread["pullRequests"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    // A thread from before pull request lists shows its legacy linked pull request.
+    let mut links = match thread["pullRequests"].as_array() {
+        Some(links) => links.clone(),
+        None if thread["linkedPullRequest"].is_object() => {
+            let linked = &thread["linkedPullRequest"];
+            let mut link = pr_link(
+                &pr_key(linked),
+                linked["url"].as_str().unwrap_or_default(),
+                "manual",
+                &json!("1970-01-01T00:00:00.000Z"),
+            );
+            vec![{
+                link["linkedAt"] = json!("1970-01-01T00:00:00.000Z");
+                link
+            }]
+        }
+        None => Vec::new(),
+    };
     if kind == "thread.pull-request.sync" {
         copy_field(thread, cmd, "branchPullRequest");
         if let Some(replacement) = cmd.get("linkedPullRequest") {
