@@ -320,6 +320,46 @@ fn without_file_text(item: &Value) -> Value {
     shown
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GuestStreamEnd {
+    Open,
+    /// Closing the share, archiving, deleting or expiry ends the stream with `ended`.
+    Ended,
+    /// Unlinking T3 Connect or turning guest sharing off closes the stream quietly.
+    Quiet,
+}
+
+/// Decides whether a live guest stream stays open, like the TypeScript guest stream.
+fn guest_stream_end(
+    state: &AppState,
+    thread_id: &str,
+    share_id: &str,
+    share_host: &str,
+) -> GuestStreamEnd {
+    if !setting_bool(state, "guestSharingEnabled") {
+        return GuestStreamEnd::Quiet;
+    }
+    if connect_host(state).as_deref() != Some(share_host) {
+        return GuestStreamEnd::Quiet;
+    }
+    let Some(thread) = state.db.thread_payload(thread_id) else {
+        return GuestStreamEnd::Ended;
+    };
+    let set = |key: &str| thread.get(key).map(|v| !v.is_null()).unwrap_or(false);
+    if set("archivedAt") || set("deletedAt") {
+        return GuestStreamEnd::Ended;
+    }
+    let share = thread.get("guestShare").cloned().unwrap_or(Value::Null);
+    if share.get("id").and_then(Value::as_str) != Some(share_id) {
+        return GuestStreamEnd::Ended;
+    }
+    let expires = share.get("expiresAt").and_then(Value::as_str).unwrap_or("");
+    if parse_iso_ms(expires).unwrap_or(0) <= now_ms() {
+        return GuestStreamEnd::Ended;
+    }
+    GuestStreamEnd::Open
+}
+
 pub async fn http(state: Arc<AppState>, req: Request) -> Response {
     let (method, uri, headers, body) = read_body(req).await;
     let path = crate::integrations::percent_decode(uri.path());
@@ -443,7 +483,7 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
     let verified = verify_session(&state, &token);
 
     if path == "/api/guest/stream" && method == axum::http::Method::GET {
-        let (thread_id, _share_id, thread, share) = match verified {
+        let (thread_id, share_id, thread, share) = match verified {
             Ok(v) => v,
             Err(reason) => return access_response(reason),
         };
@@ -473,23 +513,63 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
                 json!({ "type": "thread", "item": snapshot })
             ));
         }
+        let share_host = share
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let expires_at = share
+            .get("expiresAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_ms)
+            .unwrap_or(0);
+        let until_expiry =
+            std::time::Duration::from_millis(expires_at.saturating_sub(now_ms()).max(0) as u64);
+        let expiry = tokio::time::sleep(until_expiry);
+        let mut expired = false;
         let mut changes = state.thread_changes.subscribe();
+        let stream_state = state.clone();
         tokio::spawn(async move {
+            tokio::pin!(expiry);
+            let ended = format!("data: {}\n\n", json!({ "type": "ended" }));
+            // Access that ends without a thread event (expiry, unlink, the beta switch) is
+            // rechecked on the TypeScript interval.
+            let mut recheck = tokio::time::interval(std::time::Duration::from_secs(30));
+            recheck.tick().await;
+            let mut ping = tokio::time::interval(std::time::Duration::from_secs(20));
+            ping.tick().await;
             loop {
+                let forward;
                 tokio::select! {
                     item = changes.recv() => {
                         match item {
-                            Ok((tid, value)) if tid == thread_id => {
-                                let event = json!({ "type": "thread", "item": value });
-                                if tx.send(format!("data: {event}\n\n")).is_err() { break; }
-                            }
-                            Ok(_) => {}
+                            Ok((tid, value)) if tid == thread_id => forward = Some(value),
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(_) => break,
                         }
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
+                    _ = ping.tick() => {
                         if tx.send(": ping\n\n".into()).is_err() { break; }
+                        continue;
                     }
+                    _ = recheck.tick() => forward = None,
+                    _ = &mut expiry, if !expired => {
+                        expired = true;
+                        forward = None;
+                    }
+                }
+                match guest_stream_end(&stream_state, &thread_id, &share_id, &share_host) {
+                    GuestStreamEnd::Ended => {
+                        let _ = tx.send(ended);
+                        break;
+                    }
+                    GuestStreamEnd::Quiet => break,
+                    GuestStreamEnd::Open => {}
+                }
+                if let Some(value) = forward {
+                    let event = json!({ "type": "thread", "item": value });
+                    if tx.send(format!("data: {event}\n\n")).is_err() { break; }
                 }
             }
         });
@@ -800,5 +880,40 @@ mod tests {
         assert_eq!(created["share"]["host"], "guest.example.test");
         let token = created["url"].as_str().unwrap().split('#').nth(1).unwrap();
         assert!(verify_invite(&state, token).is_ok());
+    }
+    #[test]
+    fn guest_stream_ends_when_the_share_closes_and_closes_quietly_when_unlinked() {
+        let (_home, state) = test_state();
+        state
+            .settings
+            .apply_patch(&json!({ "guestSharingEnabled": true }));
+        *state.integrations.guest_host.lock().unwrap() = Some("guest.example.test".into());
+        insert_thread(
+            &state,
+            &json!({
+                "id": "thread-s",
+                "projectId": "p",
+                "title": "Shared",
+                "providerInstanceId": "codex",
+                "createdAt": now_iso(),
+                "updatedAt": now_iso(),
+            }),
+        );
+        let created = create(&state, &json!({ "threadId": "thread-s" })).unwrap();
+        let share_id = created["share"]["id"].as_str().unwrap().to_string();
+        let check = || guest_stream_end(&state, "thread-s", &share_id, "guest.example.test");
+        assert_eq!(check(), GuestStreamEnd::Open);
+
+        let mut thread = state.db.thread_payload("thread-s").unwrap();
+        thread["guestShare"]["expiresAt"] = json!("2000-01-01T00:00:00.000Z");
+        save_thread_payload(&state, "thread-s", &thread).unwrap();
+        assert_eq!(check(), GuestStreamEnd::Ended);
+
+        thread["guestShare"] = Value::Null;
+        save_thread_payload(&state, "thread-s", &thread).unwrap();
+        assert_eq!(check(), GuestStreamEnd::Ended);
+
+        *state.integrations.guest_host.lock().unwrap() = None;
+        assert_eq!(check(), GuestStreamEnd::Quiet);
     }
 }

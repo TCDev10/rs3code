@@ -17,11 +17,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 260  | 13      | 0          | 1       |
 | HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 39   | 26      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 40   | 25      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 412  | 61      | 0          | 1       |
+| **Total**                                              | 474   | 413  | 60      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -448,7 +448,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.fork | partial | Creates a fork with lineage, inherited items up to the source run or checkpoint, and portable context or native Codex lineage when available. Portable handoff summaries and some copied thread fields still differ. Checkpoint forks share the source worktree, matching TypeScript. |
 | thread.group.set | done | Honors feature gating and the expected group, and inherits a sleeping group's latest wake time when the joining thread can sleep. |
 | thread.guest-message.dismiss | done | Dismisses pending submissions and durably schedules deletion of their unreferenced attachments. |
-| thread.guest-share.close | partial | Closes the persisted share and removes unreferenced pending attachments. Live tunnel teardown remains. |
+| thread.guest-share.close | done | Closes the persisted share and removes unreferenced pending attachments. Open guest streams end with `ended` when the share closes, the thread is archived or deleted, or the share expires, and close quietly when T3 Connect is unlinked or guest sharing is turned off. |
 | thread.interaction-mode.set | done | Updates the thread projection and indexed interaction mode |
 | thread.issue.link | done | Adds a normalized issue linkage without duplicate links |
 | thread.issue.unlink | done | Removes the issue matching the normalized tracker key |
