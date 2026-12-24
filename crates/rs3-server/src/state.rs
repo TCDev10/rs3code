@@ -43,6 +43,7 @@ pub struct AppState {
     pub preview: Arc<crate::preview::Preview>,
     pub devices: Arc<crate::devices::Devices>,
     pub voice: Arc<crate::voice::Voice>,
+    pub integrations: Arc<crate::integrations::Runtime>,
     config_template: Value,
     environment_template: Value,
 }
@@ -124,6 +125,7 @@ impl AppState {
             preview: Arc::new(crate::preview::Preview::new()),
             devices: Arc::new(crate::devices::Devices::new()),
             voice: Arc::new(crate::voice::Voice::new()),
+            integrations: Arc::new(crate::integrations::Runtime::new()),
             config_template: serde_json::from_str(CONFIG_TEMPLATE).expect("config template"),
             environment_template: serde_json::from_str(ENVIRONMENT).expect("environment template"),
         }

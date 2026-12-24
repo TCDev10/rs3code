@@ -71,7 +71,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/voice/{*rest}", any(crate::voice::http))
         .route("/api/device-hub/{*rest}", any(crate::devices::hub))
         .route("/api/pull-requests/diff", post(pull_requests_diff))
-        .fallback(static_or_not_found)
+        .fallback(fallback)
         .with_state(state)
 }
 
@@ -505,6 +505,14 @@ async fn pull_requests_diff(
         Ok(v) => json_response(StatusCode::OK, v),
         Err(message) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": message })),
     }
+}
+
+async fn fallback(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+    let path = percent_decode(req.uri().path());
+    if crate::integrations::handles_http(&path) {
+        return crate::integrations::http(state, req).await;
+    }
+    static_or_not_found(State(state), req.uri().clone()).await
 }
 
 async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {

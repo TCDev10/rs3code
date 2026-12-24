@@ -352,9 +352,6 @@ fn handle_request(
                 }
             }
         }
-        "peerLinks.names" => {
-            let _ = tx.send(success(&id, json!({ "links": [] })));
-        }
         "server.getProviderRuntimeModeLimits" => {
             let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
             let limits = if crate::claude::is_claude_instance(state, instance_id) {
@@ -775,6 +772,9 @@ fn handle_request(
         }
         other if crate::providers::handles_rpc(other) => {
             dispatch_provider_rpc(state, tx, streams, id, other, payload, owner);
+        }
+        other if crate::integrations::handles_rpc(other) => {
+            crate::integrations::handle_rpc(state, tx, streams, id, other, payload);
         }
         other if is_stream_method(other) => {
             // Unknown stream: send an empty first chunk is unsafe, so fail the
