@@ -16,12 +16,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 258  | 15      | 0          | 1       |
-| HTTP endpoints                                         | 98    | 89   | 9       | 0          | 0       |
+| HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 39   | 26      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
-| Feature areas                                          | 24    | 17   | 6       | 0          | 1       |
-| **Total**                                              | 474   | 408  | 64      | 0          | 2       |
+| Feature areas                                          | 24    | 17   | 7       | 0          | 0       |
+| **Total**                                              | 474   | 409  | 64      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -370,7 +370,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /api/voice/acceleration | done | stores speechAcceleration |
 | POST | /api/voice/model-unload-timeout | done | stores speechModelUnloadTimeout |
 | POST | /api/voice/transcribe | partial | PCM decode is complete; inference uses transcribe-cpp via node or whisper CLI |
-| POST | /api/voice/post-process | partial | filler and custom-word cleanup; no provider LLM rewrite yet |
+| POST | /api/voice/post-process | done | Cleans the transcript with the speech cleanup or text generation model using the TypeScript prompt, parses the JSON reply and applies custom words |
 | POST | /api/connect/link-proof | done | signs a relay link proof with the environment key |
 | POST | /api/connect/relay-config | partial | stores relay link secrets; does not start cloudflared |
 | GET | /api/connect/link-state | done | reads stored T3 Connect link state |
@@ -526,5 +526,5 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Workflows and delegated tasks | partial | workflows.* RPCs; no JS engine to start runs; delegated_task commands remain partial |
 | Usage, diagnostics, resource telemetry | done |  |
 | Keybindings (server.upsertKeybinding, server.removeKeybinding) | done |  |
-| Text generation (titles, commit messages, branch names) | missing |  |
+| Text generation (titles, commit messages, branch names) | partial | Thread titles use the TypeScript prompts and JSON replies through text generators, Codex, Claude, Cursor, Pi and Antigravity. Commit messages, feature branch names, pull request title and body, and launch-time worktree branch renaming follow the configured writer model and writing style. OpenCode and Muse text generation, provider fallback selection and linked PR/issue context for titles remain. |
 | Server updates / storage cleanup | done |  |
