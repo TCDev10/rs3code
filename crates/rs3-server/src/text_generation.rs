@@ -24,6 +24,13 @@ pub(crate) enum Backend {
     Claude {
         model: String,
     },
+    /// Cursor, Pi or Antigravity, run through their CLI.
+    Cli {
+        driver: String,
+        binary: String,
+        api_key: String,
+        model: String,
+    },
 }
 
 pub(crate) fn driver_for_instance(state: &AppState, instance_id: &str) -> Option<String> {
@@ -72,6 +79,20 @@ pub(crate) fn backend_for(state: &AppState, selection: &Value) -> Result<Backend
         Some("codex") => Ok(Backend::Codex {
             model: model.to_owned(),
         }),
+        Some(driver @ ("cursor" | "pi" | "antigravity")) => {
+            let cfg = crate::providers::instance_config(state, instance_id, driver);
+            let default_binary = match driver {
+                "pi" => "pi",
+                "antigravity" => "agy",
+                _ => "cursor-agent",
+            };
+            Ok(Backend::Cli {
+                driver: driver.to_owned(),
+                binary: cfg.binary(default_binary),
+                api_key: cfg.string("apiKey").unwrap_or_default(),
+                model: model.to_owned(),
+            })
+        }
         _ => Err("The selected text generation provider is unavailable.".into()),
     }
 }
@@ -214,7 +235,239 @@ pub(crate) async fn generate_text(
             let model = if model.is_empty() { chosen } else { model };
             crate::codex_session::title(cwd, model, prompt).await
         }
+        Backend::Cli {
+            driver,
+            binary,
+            api_key,
+            model: chosen,
+        } => {
+            let model = if model.is_empty() {
+                chosen.as_str()
+            } else {
+                model
+            };
+            let reply = match driver.as_str() {
+                "cursor" => generate_with_cursor(binary, api_key, cwd, model, prompt).await,
+                "pi" => generate_with_pi(binary, cwd, model, prompt).await,
+                _ => generate_with_antigravity(binary, cwd, prompt).await,
+            }?;
+            let reply = reply.trim().to_owned();
+            if reply.is_empty() || reply == "(no reply)" {
+                Err(format!("{driver} returned empty output."))
+            } else {
+                Ok(reply)
+            }
+        }
     }
+}
+
+const CLI_TIMEOUT_MS: u64 = 180_000;
+
+async fn generate_with_cursor(
+    binary: &str,
+    api_key: &str,
+    cwd: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    use crate::providers::process::{run_cmd, which};
+    let bin = if binary != "cursor-agent" {
+        Some(binary.to_owned())
+    } else {
+        which("cursor-agent")
+            .or_else(|| which("agent"))
+            .map(|path| path.to_string_lossy().into_owned())
+    };
+    if let Some(bin) = bin {
+        let mut args = vec!["--print", "--output-format", "text"];
+        if !model.is_empty() && model != "default" {
+            args.push("--model");
+            args.push(model);
+        }
+        args.push(prompt);
+        let out = run_cmd(
+            &bin,
+            &args,
+            Some(std::path::Path::new(cwd)),
+            &[],
+            CLI_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|error| format!("Cursor could not generate text: {error}"))?;
+        if out.code != 0 && out.stdout.trim().is_empty() {
+            return Err(if out.stderr.trim().is_empty() {
+                format!("cursor-agent exited with {}", out.code)
+            } else {
+                out.stderr.trim().to_owned()
+            });
+        }
+        return Ok(out.stdout);
+    }
+    let key = std::env::var("CURSOR_API_KEY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| api_key.to_owned());
+    if key.trim().is_empty() {
+        return Err("Sign in with Grok Build or add CURSOR_API_KEY in provider settings.".into());
+    }
+    let endpoint =
+        std::env::var("CURSOR_BACKEND_URL").unwrap_or_else(|_| "https://api.cursor.com".into());
+    let endpoint = endpoint.trim_end_matches('/').to_owned();
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{endpoint}/v0/agents"))
+        .bearer_auth(&key)
+        .json(&json!({
+            "prompt": { "text": prompt },
+            "model": if model.is_empty() { "composer-2" } else { model },
+            "source": { "repository": cwd }
+        }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status().as_u16();
+    let parsed: Value = response.json().await.unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        return Err(format!("Cursor agent request returned HTTP {status}"));
+    }
+    if let Some(text) = parsed
+        .pointer("/target/text")
+        .or_else(|| parsed.get("text"))
+        .and_then(Value::as_str)
+    {
+        return Ok(text.to_owned());
+    }
+    let id = parsed["id"].as_str().unwrap_or_default().to_owned();
+    if id.is_empty() {
+        return Err("Cursor agent request returned no conversation.".into());
+    }
+    for _ in 0..90 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Ok(response) = client
+            .get(format!("{endpoint}/v0/agents/{id}/conversation"))
+            .bearer_auth(&key)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        let mut reply = String::new();
+        for message in body["messages"].as_array().into_iter().flatten() {
+            if (message["type"] == "assistant" || message["role"] == "assistant")
+                && message["text"].as_str().is_some()
+            {
+                if !reply.is_empty() {
+                    reply.push_str(
+                        "
+
+",
+                    );
+                }
+                reply.push_str(message["text"].as_str().unwrap_or_default());
+            }
+        }
+        if !reply.is_empty() {
+            return Ok(reply);
+        }
+    }
+    Err("Cursor agent did not finish in time.".into())
+}
+
+async fn generate_with_pi(
+    binary: &str,
+    cwd: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+    let mut cmd = Command::new(binary);
+    cmd.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--offline",
+        "--no-extensions",
+        "--no-tools",
+    ])
+    .current_dir(cwd)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    if !model.is_empty() && model != "default" {
+        if let Some((provider, id)) = model.split_once('/') {
+            cmd.args(["--provider", provider, "--model", id]);
+        } else {
+            cmd.args(["--model", model]);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("cannot start pi: {error}"))?;
+    let mut stdin = child.stdin.take().ok_or("pi stdin missing")?;
+    let stdout = child.stdout.take().ok_or("pi stdout missing")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let write = |value: Value| value.to_string();
+    crate::providers::process::write_line(
+        &mut stdin,
+        &write(json!({ "id": "t3-prompt", "type": "prompt", "message": prompt })),
+    )
+    .await?;
+    let mut reply = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(CLI_TIMEOUT_MS);
+    let result = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let line = match tokio::time::timeout(left, lines.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => break Ok(reply.clone()),
+            Ok(Err(error)) => break Err(error.to_string()),
+            Err(_) => break Err("Pi request timed out.".to_owned()),
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let kind = value["type"].as_str().unwrap_or_default();
+        if kind == "message_update" {
+            if let Some(delta) = value["assistantMessageEvent"]["delta"].as_str() {
+                reply.push_str(delta);
+            }
+        }
+        if kind == "response" && value["id"] == "t3-prompt" && value["success"] == false {
+            break Err(value["error"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Pi could not generate text.".into()));
+        }
+        if kind == "agent_settled" || kind == "agent_end" {
+            break Ok(reply.clone());
+        }
+    };
+    let _ = child.kill().await;
+    result
+}
+
+async fn generate_with_antigravity(
+    binary: &str,
+    cwd: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let (_, reply) = crate::providers::acp::run_acp_turn(
+        binary,
+        &["acp"],
+        std::path::Path::new(cwd),
+        prompt,
+        None,
+    )
+    .await?;
+    Ok(reply)
 }
 
 /// Generates using the selection's backend, creating the scratch cwd used by

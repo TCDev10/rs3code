@@ -1,9 +1,9 @@
 //! Other providers and provider management for the Rust server.
 
-mod acp;
+pub(crate) mod acp;
 mod manage;
 mod probe;
-mod process;
+pub(crate) mod process;
 mod turn;
 
 #[cfg(test)]
