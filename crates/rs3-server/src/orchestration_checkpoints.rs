@@ -785,6 +785,24 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
     let cwd = Path::new(required(scope, "cwd")?);
     let ignore = input["ignoreWhitespace"].as_bool().unwrap_or(true);
     let mut remaining = PATCH_LIMIT;
+    // A folder that became a repository after the range still belongs to the thread's patch,
+    // so only scopes recorded by the end of the range are left to their own scope.
+    let nested_scopes: Vec<Value> = scopes
+        .iter()
+        .filter(|candidate| {
+            candidate["id"] == scope["id"]
+                || (candidate["repositoryPath"].is_string()
+                    && checkpoints.iter().any(|checkpoint| {
+                        checkpoint["scopeId"] == candidate["id"]
+                            && !checkpoint["runId"].is_null()
+                            && checkpoint["ordinalWithinScope"]
+                                .as_u64()
+                                .is_some_and(|ordinal| ordinal <= to)
+                    }))
+        })
+        .cloned()
+        .collect();
+    let scopes = nested_scopes.as_slice();
     if end["status"] == "ready" {
         let start = if from == 0 {
             let root = scopes
