@@ -711,10 +711,118 @@ fn summary(state: &AppState, payload: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-fn stack(_state: &AppState, payload: &Value) -> Result<Value, String> {
-    // GitHub stacks are not exposed by `gh pr view`; a lone pull request is not in a stack.
-    let _ = payload;
-    Ok(Value::Null)
+fn stack_state(pull_request: &Value) -> &'static str {
+    if pull_request["merged_at"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty())
+        || pull_request["state"]
+            .as_str()
+            .is_some_and(|state| state.trim().eq_ignore_ascii_case("merged"))
+    {
+        "merged"
+    } else if pull_request["state"]
+        .as_str()
+        .is_some_and(|state| state.trim().eq_ignore_ascii_case("closed"))
+    {
+        "closed"
+    } else {
+        "open"
+    }
+}
+
+fn trimmed_str(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Maps the first stack of a GitHub stacks response, as the TypeScript decoder does.
+fn decode_stack(raw: &Value) -> Result<Value, String> {
+    let stacks = raw
+        .as_array()
+        .ok_or("GitHub returned an invalid stack response.")?;
+    let Some(stack) = stacks.first() else {
+        return Ok(Value::Null);
+    };
+    let number = stack["number"]
+        .as_i64()
+        .ok_or("GitHub returned an invalid stack response.")?;
+    let id = match &stack["id"] {
+        Value::Number(id) => id.to_string(),
+        Value::String(id) => id.clone(),
+        _ => trimmed_str(&stack["node_id"]).unwrap_or_else(|| number.to_string()),
+    };
+    let url = trimmed_str(&stack["html_url"])
+        .or_else(|| stack["url"].as_str().map(str::to_owned))
+        .ok_or("GitHub returned an invalid stack response.")?;
+    let base = if stack["base"].is_string() {
+        stack["base"].as_str().unwrap_or_default().to_owned()
+    } else {
+        stack["base"]["ref"].as_str().unwrap_or_default().to_owned()
+    };
+    let layers = stack["pull_requests"]
+        .as_array()
+        .ok_or("GitHub returned an invalid stack response.")?
+        .iter()
+        .map(|pull_request| {
+            let mut layer = json!({
+                "number": pull_request["number"],
+                "headBranch": pull_request["head"]["ref"],
+                "state": stack_state(pull_request),
+            });
+            if let Some(title) = pull_request.get("title") {
+                layer["title"] = title.clone();
+            }
+            if let Some(draft) = pull_request.get("draft") {
+                layer["isDraft"] = draft.clone();
+            }
+            if let Some(sha) = pull_request["head"].get("sha") {
+                layer["headSha"] = sha.clone();
+            }
+            layer
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "id": id, "number": number, "url": url, "base": base, "layers": layers }))
+}
+
+fn gh_api_json(host: &str, path: &str) -> Result<Value, String> {
+    gh_json(&["api", "--hostname", host, path])
+}
+
+fn stack(state: &AppState, payload: &Value) -> Result<Value, String> {
+    let project_id = str_field(payload, "projectId")?;
+    let project = project_repo(state, project_id)?;
+    // Only GitHub exposes stacks.
+    if project.identity.kind != "github" {
+        return Ok(Value::Null);
+    }
+    let (_, repository, number) = require_ref(state, payload)?;
+    let host = project.identity.host.clone();
+    let unsupported_or = |error: String| {
+        if error.contains("404") || error.contains("Not Found") {
+            Ok(Value::Null)
+        } else {
+            Err(error)
+        }
+    };
+    let listed = match gh_api_json(
+        &host,
+        &format!("repos/{repository}/stacks?pull_request={number}"),
+    ) {
+        Ok(value) => value,
+        Err(error) => return unsupported_or(error),
+    };
+    let summary = decode_stack(&listed)?;
+    if summary.is_null() || payload["includeDetails"] == false {
+        return Ok(summary);
+    }
+    let stack_number = summary["number"].clone();
+    match gh_api_json(&host, &format!("repos/{repository}/stacks/{stack_number}")) {
+        Ok(value) => decode_stack(&json!([value])),
+        Err(error) => unsupported_or(error),
+    }
 }
 
 fn linked_threads(state: &AppState, payload: &Value) -> Result<Value, String> {
@@ -1690,6 +1798,26 @@ mod tests {
     use crate::forge::parse_remote_url;
 
     #[test]
+    #[test]
+    fn decodes_github_stacks_like_typescript() {
+        assert!(decode_stack(&json!([])).unwrap().is_null());
+        let stack = decode_stack(&json!([{
+            "number": 7, "node_id": "S_1", "url": "https://api.github.com/x", "html_url": "https://github.com/o/r/stacks/7",
+            "base": { "ref": "main" },
+            "pull_requests": [
+                { "number": 1, "title": "a", "draft": false, "head": { "ref": "one", "sha": "abc" }, "state": "closed", "merged_at": "2026-01-01T00:00:00Z" },
+                { "number": 2, "head": { "ref": "two" }, "state": "open" }
+            ]
+        }])).unwrap();
+        assert_eq!(stack["id"], "S_1");
+        assert_eq!(stack["url"], "https://github.com/o/r/stacks/7");
+        assert_eq!(stack["base"], "main");
+        assert_eq!(stack["layers"][0]["state"], "merged");
+        assert_eq!(stack["layers"][0]["headSha"], "abc");
+        assert_eq!(stack["layers"][1]["state"], "open");
+        assert!(stack["layers"][1].get("title").is_none());
+    }
+
     fn maps_merged_and_open_states() {
         assert_eq!(map_state(&json!({ "state": "OPEN" })), "open");
         assert_eq!(map_state(&json!({ "state": "CLOSED" })), "closed");

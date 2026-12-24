@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 258  | 15      | 0          | 1       |
+| RPC methods and streams                                | 274   | 259  | 14      | 0          | 1       |
 | HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 39   | 26      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 17   | 7       | 0          | 0       |
-| **Total**                                              | 474   | 409  | 64      | 0          | 1       |
+| **Total**                                              | 474   | 410  | 63      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -111,7 +111,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | pullRequests.routing | request | done | returns the signed-in GitHub account and project checkout |
 | pullRequests.routingIdentity | request | done | returns the signed-in GitHub account for a host |
 | pullRequests.summary | request | done | GitHub pull request summary |
-| pullRequests.stack | request | partial | returns null; GitHub stack membership is not read |
+| pullRequests.stack | request | done | Reads GitHub stacks through the stacks REST endpoints, loads details unless includeDetails is false, returns null when unsupported or absent, and maps layers like the TypeScript decoder |
 | pullRequests.linkedThreads | request | done | threads linked to the pull request in the projection |
 | pullRequests.detail | request | done | GitHub pull request detail with checks, labels and reviewers |
 | pullRequests.preview | request | done | GitHub pull request preview |
