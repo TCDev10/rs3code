@@ -458,6 +458,7 @@ fn search_rows(
     db: &crate::db::Database,
     projects: &Value,
     terms: &[&str],
+    exact: bool,
 ) -> Result<Vec<Value>, String> {
     use rusqlite::params;
     let connection = db.conn.lock().unwrap();
@@ -466,12 +467,29 @@ fn search_rows(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_message_search')",
         [],|row| row.get(0),
     ).map_err(check)?;
-    let search = terms
+    let long: Vec<&str> = terms
         .iter()
+        .copied()
         .filter(|word| word.chars().count() >= 3)
+        .collect();
+    let phrases = long
+        .iter()
         .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ");
+    // An exact query's words sit together, so the index reads only hits that hold
+    // them that close, as the TypeScript NEAR query does.
+    let search = if exact && long.len() > 1 {
+        let distance = terms
+            .iter()
+            .map(|word| word.encode_utf16().count())
+            .sum::<usize>()
+            + terms.len().saturating_sub(1)
+            + (terms.len() - 1) * (16 + 3);
+        format!("NEAR({phrases}, {distance})")
+    } else {
+        phrases
+    };
     let indexed = index && !search.is_empty();
     let (source, condition) = if indexed {
         ("orchestration_v2_message_search f JOIN orchestration_v2_projection_messages m ON m.rowid=f.rowid",
@@ -592,7 +610,7 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
             .iter()
             .any(|word| word.chars().count() >= if word.is_ascii() { 3 } else { 2 })
     {
-        for mut row in search_rows(&state.db, &input["projectIds"], &words)? {
+        for mut row in search_rows(&state.db, &input["projectIds"], &words, exact)? {
             let id = required(&row, "threadId")?.to_owned();
             let raw = row
                 .as_object_mut()
@@ -847,13 +865,13 @@ mod tests {
             now,
         )
         .unwrap();
-        let rows = search_rows(&db, &json!(["project"]), &["fresh", "cafe"]).unwrap();
+        let rows = search_rows(&db, &json!(["project"]), &["fresh", "cafe"], false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["messageId"], "message");
-        assert!(search_rows(&db, &json!(["other"]), &["fresh"])
+        assert!(search_rows(&db, &json!(["other"]), &["fresh"], false)
             .unwrap()
             .is_empty());
-        assert!(search_rows(&db, &Value::Null, &["unrelated"])
+        assert!(search_rows(&db, &Value::Null, &["unrelated"], false)
             .unwrap()
             .is_empty());
     }
