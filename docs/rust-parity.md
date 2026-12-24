@@ -255,11 +255,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | device.action | request | done | Android appearance, text size, toggles, orientation, location, apps and permissions |
 | subscribeDeviceState | stream | partial | live local/SSH snapshot; Expo and Simlock inventories are not merged yet |
 | orchestration.dispatchCommand | request | partial | Dispatches durable receipts and live Codex and Claude controls, including Codex sends, queue controls, steering, interrupts, and runtime request responses. Remaining command-specific differences are listed below. |
-| orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. Walk-reflogs import proof, merge path listing and nested-scope range selection still differ. |
+| orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. Import proof walks reflogs, merge paths and nested-scope selection follow TypeScript; remaining differences are unverified. |
 | orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. Remaining range and import-proof differences match getTurnDiff. |
 | orchestration.searchThread | request | done | Searches rendered Markdown messages and plans with occurrence counts, nearby-text matching and skill labels. |
 | orchestration.searchThreadStream | stream | done | Streams progressive results and a final occurrence count over rendered thread content. |
-| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. FTS phrase/NEAR matching, markdown search text and older-settled title ranking still differ. |
+| orchestration.searchThreads | request | partial | Queries the SQLite trigram index with accent folding, visibility filters, snippets, phrase and prefix tiers, pick recency and thread-usage ranking. Exact phrase searches use the NEAR query, and readable search text and hidden messages match TypeScript; older-settled title ranking still differs. |
 | orchestration.getArchivedShellSnapshot | request | done | Returns archived shells with repository identity and optional compact and interned ID encoding. |
 | orchestration.getThreadFamily | request | done | Reads active shells with the selected thread family root |
 | orchestration.getThreadTitles | request | done | Maps requested live and archived thread IDs to their stored titles |
@@ -272,7 +272,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | orchestration.getWorkflowScript | request | done | Reads bounded JavaScript from the contained Claude projects directory and rejects invalid paths |
 | orchestration.getNativeChildWork | request | partial | Reads bounded Antigravity conversation DB and transcript evidence, including truncated launch-prompt prefixes. Ambiguous sibling matches and scans past the record bound still return no children. |
 | orchestration.getTurnItem | request | done | Reads an individual stored turn item by thread and item ID |
-| orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates titles through the configured text generation backend. Title provider fallback remains, and worktree preparation runs before the launch reply. |
+| orchestration.launchThread | request | partial | Creates the thread and first run, prepares tracked Git worktrees, claims pending attachments, remaps composer context and generates titles through the configured text generation backend. Title provider fallback is done and initial titles retry like TypeScript; worktree preparation and the branch rename still run before the launch reply. |
 | orchestration.subscribeShell | stream | done | Streams snapshots or bounded event-log replay, synchronization markers and subsequent project and thread changes. |
 | orchestration.subscribeThread | stream | done | snapshot plus live thread changes |
 | orchestration.subscribeCommandOutput | stream | partial | Coalesces bounded Codex and Claude command output after terminal screen folding, carriage-return overwrite and SGR preservation. Other providers' live tails remain. |
@@ -454,7 +454,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.issue.unlink | done | Removes the issue matching the normalized tracker key |
 | thread.mark-unread | done | Rewinds the visit watermark to just before the latest completion and retires an expired snooze |
 | thread.merge_back | partial | Records a portable transfer to the parent and adds fork conversation to its next supported turn. Native merge-back and summaries remain. |
-| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration through the configured text generation backend. Title provider fallback and some limit-recovery effects remain. |
+| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration through the configured text generation backend. Title provider fallback is done and initial titles retry like TypeScript; limit-recovery validation depends on provider failure items Rust does not record yet. |
 | thread.model-selection.set | partial | Checks provider availability and changes selection with compatible native resume or portable context. Live reuse and recovery across provider/model changes remain. |
 | thread.pin | done | applied to the projection |
 | thread.pin.reorder | done | Persists the requested pin order key and avoids bumping unchanged keys |
