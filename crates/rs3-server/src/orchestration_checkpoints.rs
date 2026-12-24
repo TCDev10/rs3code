@@ -791,6 +791,7 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
         .iter()
         .filter(|candidate| {
             candidate["id"] == scope["id"]
+                || candidate["kind"] == "root_run"
                 || (candidate["repositoryPath"].is_string()
                     && checkpoints.iter().any(|checkpoint| {
                         checkpoint["scopeId"] == candidate["id"]
