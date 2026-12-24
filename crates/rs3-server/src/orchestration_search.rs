@@ -499,7 +499,7 @@ fn search_rows(
             "?2 IS NOT NULL AND m.rowid>(SELECT COALESCE(MAX(rowid),0)-20000 FROM orchestration_v2_projection_messages)")
     };
     let sql = format!(
-        "SELECT m.message_id,m.thread_id,t.project_id,m.role,m.created_at,json_extract(m.payload_json,'$.text')
+        "SELECT m.message_id,m.thread_id,t.project_id,m.role,m.created_at,COALESCE(m.search_text,json_extract(m.payload_json,'$.text'))
           FROM {source} JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id
           JOIN projection_projects p ON p.project_id=t.project_id
           LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id
@@ -511,6 +511,14 @@ fn search_rows(
            AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
            AND (m.role != 'user' OR COALESCE(json_extract(m.payload_json,'$.createdBy'),'user') = 'user')
            AND m.role IN ('user','assistant') AND m.streaming=0 AND r.status IS NOT 'rolled_back'
+           AND m.message_id NOT LIKE 'async-answer:%'
+           AND NOT (r.status = 'cancelled' AND NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_turn_items items
+               WHERE items.thread_id = m.thread_id AND items.run_id = r.run_id
+               AND items.type IN ('user_message','assistant_message') AND json_valid(items.payload_json)
+               AND json_extract(items.payload_json,'$.messageId') = +m.message_id
+               AND (json_extract(items.payload_json,'$.inputIntent') IS NOT 'queued_turn'
+                    OR json_extract(r.payload_json,'$.startedAt') IS NOT NULL)))
            AND (?1='null' OR t.project_id IN (SELECT value FROM json_each(?1)))
           ORDER BY m.rowid DESC LIMIT 10000"
     );
