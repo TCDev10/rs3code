@@ -569,7 +569,9 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
                 }
                 if let Some(value) = forward {
                     let event = json!({ "type": "thread", "item": value });
-                    if tx.send(format!("data: {event}\n\n")).is_err() { break; }
+                    if tx.send(format!("data: {event}\n\n")).is_err() {
+                        break;
+                    }
                 }
             }
         });
