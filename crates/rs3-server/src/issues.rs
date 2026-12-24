@@ -1,8 +1,8 @@
 //! Issue RPCs and standalone tracker connections (Linear, Jira).
 
 use crate::forge::{
-    actor_from_gh, gh, gh_available, gh_json, gh_viewer, http_json, identity_for_cwd, label_from_gh,
-    now_iso, secrets_dir,
+    actor_from_gh, gh, gh_available, gh_json, gh_viewer, http_json, identity_for_cwd,
+    label_from_gh, now_iso, secrets_dir,
 };
 use crate::state::AppState;
 use serde_json::{json, Map, Value};
@@ -110,7 +110,11 @@ fn project_scope(state: &AppState, payload: &Value) -> Result<Scope, String> {
         let host = payload
             .get("host")
             .and_then(Value::as_str)
-            .unwrap_or(if tracker == "linear" { "linear.app" } else { "atlassian.net" })
+            .unwrap_or(if tracker == "linear" {
+                "linear.app"
+            } else {
+                "atlassian.net"
+            })
             .to_string();
         return Ok(Scope {
             project,
@@ -187,14 +191,28 @@ fn summary_from_gh(scope: &Scope, issue: &Value) -> Value {
 }
 
 fn list(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let state_filter = payload.get("state").and_then(Value::as_str).unwrap_or("open");
-    let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200);
+    let state_filter = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open");
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200);
     let query = payload.get("query").and_then(Value::as_str);
-    let involvement = payload.get("involvement").and_then(Value::as_str).unwrap_or("all");
+    let involvement = payload
+        .get("involvement")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
     let exclude: Vec<String> = payload
         .get("excludeProjectIds")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let host_filter = payload.get("host").and_then(Value::as_str);
     let projects: Vec<Value> = if let Some(id) = payload.get("projectId").and_then(Value::as_str) {
@@ -213,7 +231,10 @@ fn list(state: &AppState, payload: &Value) -> Result<Value, String> {
         if exclude.iter().any(|id| id == project_id) {
             continue;
         }
-        let root = project.get("workspaceRoot").and_then(Value::as_str).unwrap_or("");
+        let root = project
+            .get("workspaceRoot")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let Some(identity) = identity_for_cwd(root) else {
             continue;
         };
@@ -265,7 +286,8 @@ fn list(state: &AppState, payload: &Value) -> Result<Value, String> {
             "--limit".to_string(),
             limit.to_string(),
             "--json".to_string(),
-            "number,title,url,author,state,createdAt,updatedAt,closedAt,assignees,labels,comments".to_string(),
+            "number,title,url,author,state,createdAt,updatedAt,closedAt,assignees,labels,comments"
+                .to_string(),
         ];
         match state_filter {
             "closed" => {
@@ -335,8 +357,15 @@ fn list(state: &AppState, payload: &Value) -> Result<Value, String> {
         }
     }
 
-    let sort = payload.get("sort").and_then(Value::as_str).unwrap_or("updated");
-    let key = if sort == "created" { "createdAt" } else { "updatedAt" };
+    let sort = payload
+        .get("sort")
+        .and_then(Value::as_str)
+        .unwrap_or("updated");
+    let key = if sort == "created" {
+        "createdAt"
+    } else {
+        "updatedAt"
+    };
     entries.sort_by(|a, b| {
         b.get(key)
             .and_then(Value::as_str)
@@ -357,7 +386,10 @@ fn linear_token(state: &AppState) -> Option<String> {
 }
 
 fn secret_name(tracker: &str, account_id: Option<&str>) -> String {
-    let kind = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, tracker.as_bytes());
+    let kind = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        tracker.as_bytes(),
+    );
     match account_id {
         Some(id) => format!("issue-tracker-{kind}-account-{id}-token"),
         None => format!("issue-tracker-{kind}-token"),
@@ -374,7 +406,13 @@ fn read_secret(t3_home: &Path, tracker: &str, account_id: Option<&str>) -> Optio
     Some(text)
 }
 
-fn write_secret(t3_home: &Path, tracker: &str, account_id: Option<&str>, token: Option<&str>, fields: &Value) -> Result<(), String> {
+fn write_secret(
+    t3_home: &Path,
+    tracker: &str,
+    account_id: Option<&str>,
+    token: Option<&str>,
+    fields: &Value,
+) -> Result<(), String> {
     let dir = secrets_dir(t3_home);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.bin", secret_name(tracker, account_id)));
@@ -409,8 +447,14 @@ fn linear_graphql(token: &str, query: &str, variables: Value) -> Result<Value, S
     Ok(data.get("data").cloned().unwrap_or(Value::Null))
 }
 
-fn list_linear(state: &AppState, project: &Value, binding: &Value, payload: &Value) -> Result<Vec<Value>, String> {
-    let token = linear_token(state).ok_or_else(|| "This tracker has no working credentials.".to_string())?;
+fn list_linear(
+    state: &AppState,
+    project: &Value,
+    binding: &Value,
+    payload: &Value,
+) -> Result<Vec<Value>, String> {
+    let token = linear_token(state)
+        .ok_or_else(|| "This tracker has no working credentials.".to_string())?;
     let scope = binding.get("scope").and_then(Value::as_str).unwrap_or("");
     let data = linear_graphql(
         &token,
@@ -432,7 +476,10 @@ fn list_linear(state: &AppState, project: &Value, binding: &Value, payload: &Val
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let state_filter = payload.get("state").and_then(Value::as_str).unwrap_or("open");
+    let state_filter = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open");
     Ok(nodes
         .into_iter()
         .filter(|issue| {
@@ -515,7 +562,8 @@ fn detail(state: &AppState, payload: &Value) -> Result<Value, String> {
 }
 
 fn linear_detail(state: &AppState, scope: &Scope, key: &str) -> Result<Value, String> {
-    let token = linear_token(state).ok_or_else(|| "This tracker has no working credentials.".to_string())?;
+    let token = linear_token(state)
+        .ok_or_else(|| "This tracker has no working credentials.".to_string())?;
     let data = linear_graphql(
         &token,
         "query($id: String!) { issue(id: $id) { identifier title description url createdAt updatedAt completedAt state { name type } creator { displayName } comments { nodes { id body createdAt user { displayName } url } } } }",
@@ -578,8 +626,14 @@ fn linear_detail(state: &AppState, scope: &Scope, key: &str) -> Result<Value, St
 }
 
 fn linked_threads(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let tracker = payload.get("tracker").and_then(Value::as_str).unwrap_or("github");
-    let host = payload.get("host").and_then(Value::as_str).unwrap_or("github.com");
+    let tracker = payload
+        .get("tracker")
+        .and_then(Value::as_str)
+        .unwrap_or("github");
+    let host = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("github.com");
     let scope = str_field(payload, "scope")?;
     let key = str_field(payload, "key")?;
     Ok(json!({ "threads": state.db.linked_issue_threads(tracker, host, scope, key) }))
@@ -670,14 +724,21 @@ fn create(state: &AppState, payload: &Value) -> Result<Value, String> {
     let title = str_field(payload, "title")?;
     let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
     if scope.tracker == "linear" {
-        let token = linear_token(state).ok_or_else(|| "This tracker has no working credentials.".to_string())?;
+        let token = linear_token(state)
+            .ok_or_else(|| "This tracker has no working credentials.".to_string())?;
         let data = linear_graphql(
             &token,
             "mutation($team: String!, $title: String!, $body: String!) { issueCreate(input: { teamId: $team, title: $title, description: $body }) { issue { identifier url } } }",
             json!({ "team": scope.scope, "title": title, "body": body }),
         )?;
-        let issue = data.pointer("/issueCreate/issue").cloned().unwrap_or(Value::Null);
-        let key = issue.get("identifier").and_then(Value::as_str).unwrap_or("");
+        let issue = data
+            .pointer("/issueCreate/issue")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let key = issue
+            .get("identifier")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         return Ok(json!({
             "key": key,
             "displayKey": key,
@@ -723,12 +784,17 @@ fn create(state: &AppState, payload: &Value) -> Result<Value, String> {
 fn comment(state: &AppState, payload: &Value) -> Result<Value, String> {
     let scope = project_scope(state, payload)?;
     let key = str_field(payload, "key")?;
-    let body = payload.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if body.is_empty() {
         return Err("A comment cannot be empty.".into());
     }
     if scope.tracker == "linear" {
-        let token = linear_token(state).ok_or_else(|| "This tracker has no working credentials.".to_string())?;
+        let token = linear_token(state)
+            .ok_or_else(|| "This tracker has no working credentials.".to_string())?;
         linear_graphql(
             &token,
             "mutation($id: String!, $body: String!) { commentCreate(input: { issueId: $id, body: $body }) { success } }",

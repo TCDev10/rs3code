@@ -28,7 +28,14 @@ fn test_state() -> (Arc<AppState>, PathBuf) {
         desktop_bootstrap_token: None,
         desktop_readiness_secret: None,
     };
-    let state = Arc::new(AppState::new(bootstrap, home.clone(), db, auth, settings, None));
+    let state = Arc::new(AppState::new(
+        bootstrap,
+        home.clone(),
+        db,
+        auth,
+        settings,
+        None,
+    ));
     (state, home)
 }
 
@@ -60,7 +67,10 @@ async fn disabled_cursor_stays_disabled_without_a_live_probe() {
         .iter()
         .find(|p| p.get("instanceId").and_then(Value::as_str) == Some("cursor"))
         .unwrap();
-    assert_eq!(cursor.get("status").and_then(Value::as_str), Some("disabled"));
+    assert_eq!(
+        cursor.get("status").and_then(Value::as_str),
+        Some("disabled")
+    );
 }
 
 #[tokio::test]
@@ -125,9 +135,14 @@ exit 1
         .unwrap();
     assert_eq!(fx.get("installed").and_then(Value::as_bool), Some(true));
     assert_eq!(fx.get("version").and_then(Value::as_str), Some("0.0.14"));
-    assert_eq!(fx.pointer("/auth/status").and_then(Value::as_str), Some("authenticated"));
+    assert_eq!(
+        fx.pointer("/auth/status").and_then(Value::as_str),
+        Some("authenticated")
+    );
     let models = fx.get("models").and_then(Value::as_array).unwrap();
-    assert!(models.iter().any(|m| m.get("slug").and_then(Value::as_str) == Some("composer")));
+    assert!(models
+        .iter()
+        .any(|m| m.get("slug").and_then(Value::as_str) == Some("composer")));
 }
 
 #[tokio::test]
@@ -182,7 +197,9 @@ async fn agent_session_scan_finds_claude_transcripts() {
     if let Some(previous_home) = previous_home {
         std::env::set_var("HOME", previous_home);
     }
-    let super::RpcOut::Value(scan) = scan else { panic!("expected value") };
+    let super::RpcOut::Value(scan) = scan else {
+        panic!("expected value")
+    };
     let candidates = scan.get("candidates").and_then(Value::as_array).unwrap();
     assert!(candidates.iter().any(|c| {
         c.get("path").and_then(Value::as_str) == Some(workspace.to_string_lossy().as_ref())

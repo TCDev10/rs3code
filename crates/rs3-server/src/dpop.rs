@@ -97,7 +97,10 @@ pub fn verify_dpop_proof(
     verifying
         .verify_prehash(&hash, &sig)
         .map_err(|_| DpopFailure::Invalid)?;
-    let iat = payload.get("iat").and_then(Value::as_i64).ok_or(DpopFailure::Invalid)?;
+    let iat = payload
+        .get("iat")
+        .and_then(Value::as_i64)
+        .ok_or(DpopFailure::Invalid)?;
     if (now_epoch_seconds - iat).abs() > DPOP_MAX_CLOCK_SKEW_SECONDS {
         return Err(DpopFailure::TimeWindow);
     }

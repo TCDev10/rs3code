@@ -38,7 +38,10 @@ fn thread_root(state: &AppState, thread_id: &str) -> Option<PathBuf> {
 }
 
 fn find_favicon(root: &Path) -> Option<PathBuf> {
-    FAVICON_CANDIDATES.iter().map(|c| root.join(c)).find(|p| p.is_file())
+    FAVICON_CANDIDATES
+        .iter()
+        .map(|c| root.join(c))
+        .find(|p| p.is_file())
 }
 
 fn file_name_of(path: &Path, fallback: &str) -> String {
@@ -49,7 +52,13 @@ fn file_name_of(path: &Path, fallback: &str) -> String {
         .to_string();
     let safe: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if safe.is_empty() || safe == "." || safe == ".." {
         fallback.to_string()
@@ -71,7 +80,11 @@ fn resolve_resource(state: &AppState, resource: &Value) -> Option<PathBuf> {
             let cwd = resource.get("cwd").and_then(Value::as_str)?;
             if let Some(p) = resource.get("path").and_then(Value::as_str) {
                 let candidate = Path::new(p);
-                let full = if candidate.is_absolute() { candidate.to_path_buf() } else { Path::new(cwd).join(candidate) };
+                let full = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    Path::new(cwd).join(candidate)
+                };
                 if full.is_file() {
                     return Some(full);
                 }
@@ -91,14 +104,20 @@ fn resolve_resource(state: &AppState, resource: &Value) -> Option<PathBuf> {
             let cwd = resource.get("cwd").and_then(Value::as_str)?;
             let path = resource.get("path").and_then(Value::as_str)?;
             let p = Path::new(path);
-            Some(if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(path) })
+            Some(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                Path::new(cwd).join(path)
+            })
         }
         _ => None,
     }
 }
 
 fn inside_allowed(state: &AppState, path: &Path) -> bool {
-    let Ok(real) = std::fs::canonicalize(path) else { return false };
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
     if real.starts_with(&state.t3_home) {
         return true;
     }
@@ -171,7 +190,12 @@ pub fn serve(state: &AppState, path: &str) -> Option<(u16, &'static str, Vec<u8>
 }
 
 fn mime_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
@@ -202,13 +226,25 @@ fn safe_thread_segment(thread_id: &str) -> Option<String> {
         .trim()
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     while segment.contains("--") {
         segment = segment.replace("--", "-");
     }
-    let segment = segment.trim_matches(|c| c == '-' || c == '_').chars().take(80).collect::<String>();
-    let segment = segment.trim_end_matches(|c| c == '-' || c == '_').to_string();
+    let segment = segment
+        .trim_matches(|c| c == '-' || c == '_')
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let segment = segment
+        .trim_end_matches(|c| c == '-' || c == '_')
+        .to_string();
     if segment.is_empty() {
         None
     } else if segment == "pending" {
@@ -232,7 +268,10 @@ fn infer_image_extension(mime: &str, file_name: &str) -> &'static str {
         "image/webp" => ".webp",
         _ => {
             let lower = file_name.to_lowercase();
-            for ext in [".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff", ".webp"] {
+            for ext in [
+                ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg",
+                ".tiff", ".webp",
+            ] {
                 if lower.ends_with(ext) {
                     return match ext {
                         ".jpeg" => ".jpeg",
@@ -262,7 +301,11 @@ fn attachment_file_extension(file_name: &str) -> String {
         .and_then(|e| e.to_str())
         .map(|e| format!(".{}", e.to_lowercase()))
         .unwrap_or_else(|| ".bin".into());
-    if ext == ".part" || !ext[1..].chars().all(|c| c.is_ascii_alphanumeric()) || ext.len() < 2 || ext.len() > 11 {
+    if ext == ".part"
+        || !ext[1..].chars().all(|c| c.is_ascii_alphanumeric())
+        || ext.len() < 2
+        || ext.len() > 11
+    {
         ".bin".into()
     } else {
         ext
@@ -276,12 +319,19 @@ fn parse_base64_data_url(data_url: &str) -> Option<(String, String)> {
     }
     let comma = trimmed.find(',')?;
     let header = &trimmed[5..comma];
-    let parts: Vec<&str> = header.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = header
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     if parts.len() < 2 || !parts.last()?.eq_ignore_ascii_case("base64") {
         return None;
     }
     let mime = parts[0].to_lowercase();
-    let payload: String = trimmed[comma + 1..].chars().filter(|c| !c.is_whitespace()).collect();
+    let payload: String = trimmed[comma + 1..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if payload.is_empty() || payload.len() % 4 != 0 {
         return None;
     }
@@ -310,8 +360,14 @@ fn chat_stable_key(message_id: &str, index: usize, bytes: &[u8]) -> String {
 }
 
 pub fn persist_chat_attachments(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).ok_or("threadId is required")?;
-    let message_id = payload.get("messageId").and_then(Value::as_str).ok_or("messageId is required")?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or("threadId is required")?;
+    let message_id = payload
+        .get("messageId")
+        .and_then(Value::as_str)
+        .ok_or("messageId is required")?;
     let attachments = payload
         .get("attachments")
         .and_then(Value::as_array)
@@ -320,10 +376,22 @@ pub fn persist_chat_attachments(state: &AppState, payload: &Value) -> Result<Val
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for (index, attachment) in attachments.iter().enumerate() {
-        let name = attachment.get("name").and_then(Value::as_str).unwrap_or("image");
-        let mime = attachment.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        let size = attachment.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
-        let data_url = attachment.get("dataUrl").and_then(Value::as_str).unwrap_or("");
+        let name = attachment
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("image");
+        let mime = attachment
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let size = attachment
+            .get("sizeBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let data_url = attachment
+            .get("dataUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let (parsed_mime, b64) = parse_base64_data_url(data_url)
             .ok_or_else(|| format!("Attachment {name} has an invalid image payload."))?;
         if parsed_mime != mime.to_lowercase() {
@@ -334,10 +402,13 @@ pub fn persist_chat_attachments(state: &AppState, payload: &Value) -> Result<Val
             .decode(b64)
             .map_err(|_| format!("Attachment {name} is not valid base64."))?;
         if bytes.len() as u64 != size {
-            return Err(format!("Attachment {name} size does not match its payload."));
+            return Err(format!(
+                "Attachment {name} size does not match its payload."
+            ));
         }
-        let id = deterministic_attachment_id(thread_id, &chat_stable_key(message_id, index, &bytes))
-            .ok_or("Could not allocate an attachment identifier.")?;
+        let id =
+            deterministic_attachment_id(thread_id, &chat_stable_key(message_id, index, &bytes))
+                .ok_or("Could not allocate an attachment identifier.")?;
         let ext = infer_image_extension(mime, name);
         std::fs::write(dir.join(format!("{id}{ext}")), &bytes)
             .map_err(|_| format!("Could not persist attachment {name}."))?;
@@ -353,7 +424,9 @@ pub fn persist_chat_attachments(state: &AppState, payload: &Value) -> Result<Val
 }
 
 fn sweep_pending(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let now = now_ms();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -377,7 +450,9 @@ fn pending_id(extension: Option<&str>) -> String {
     match extension {
         Some(ext) => {
             let normalized = ext.trim_start_matches('.').to_lowercase();
-            if normalized.chars().all(|c| c.is_ascii_alphanumeric()) && (1..=10).contains(&normalized.len()) {
+            if normalized.chars().all(|c| c.is_ascii_alphanumeric())
+                && (1..=10).contains(&normalized.len())
+            {
                 format!("pending-{uuid}-{normalized}")
             } else {
                 format!("pending-{uuid}-bin")
@@ -389,17 +464,32 @@ fn pending_id(extension: Option<&str>) -> String {
 
 fn is_svg(name: &str, mime: &str) -> bool {
     let mime = mime.split(';').next().unwrap_or("").trim().to_lowercase();
-    mime == "image/svg+xml" || ((mime.is_empty() || mime == "application/octet-stream") && name.to_lowercase().ends_with(".svg"))
+    mime == "image/svg+xml"
+        || ((mime.is_empty() || mime == "application/octet-stream")
+            && name.to_lowercase().ends_with(".svg"))
 }
 
 pub fn create_upload_url(state: &AppState, payload: &Value) -> Result<Value, String> {
     let dir = attachments_dir(state);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     sweep_pending(&dir);
-    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("image");
-    let mut name = payload.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-    let mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("");
-    let size = payload.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+    let kind = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("image");
+    let mut name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mime = payload
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let size = payload
+        .get("sizeBytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     if name.is_empty() || size == 0 {
         return Err("name and sizeBytes are required".into());
     }
@@ -465,7 +555,10 @@ fn resolve_attachment_by_id(dir: &Path, attachment_id: &str) -> Option<PathBuf> 
             return Some(path);
         }
     }
-    for extension in [".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff", ".webp", ".bin"] {
+    for extension in [
+        ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg",
+        ".tiff", ".webp", ".bin",
+    ] {
         let path = dir.join(format!("{attachment_id}{extension}"));
         if path.is_file() {
             return Some(path);
@@ -475,7 +568,10 @@ fn resolve_attachment_by_id(dir: &Path, attachment_id: &str) -> Option<PathBuf> 
 }
 
 pub fn delete_attachment(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let attachment_id = payload.get("attachmentId").and_then(Value::as_str).unwrap_or("");
+    let attachment_id = payload
+        .get("attachmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let Some((segment, _)) = parse_attachment_id(attachment_id) else {
         return Ok(Value::Null);
     };
@@ -490,7 +586,12 @@ pub fn delete_attachment(state: &AppState, payload: &Value) -> Result<Value, Str
     Ok(Value::Null)
 }
 
-pub fn store_upload(state: &AppState, token: &str, content_length: Option<u64>, body: &[u8]) -> (u16, String) {
+pub fn store_upload(
+    state: &AppState,
+    token: &str,
+    content_length: Option<u64>,
+    body: &[u8],
+) -> (u16, String) {
     let Some(claims) = state.auth.verify_token(token) else {
         return (404, "Not Found".into());
     };
@@ -507,7 +608,10 @@ pub fn store_upload(state: &AppState, token: &str, content_length: Option<u64>, 
         }
     }
     if body.len() as u64 != size {
-        return (400, format!("Body was {} bytes, expected {size}.", body.len()));
+        return (
+            400,
+            format!("Body was {} bytes, expected {size}.", body.len()),
+        );
     }
     if size > MAX_FILE_BYTES && size > MAX_DIRECT_FILE_BYTES {
         return (413, "This connection accepts files up to 50 MB.".into());
@@ -516,8 +620,14 @@ pub fn store_upload(state: &AppState, token: &str, content_length: Option<u64>, 
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return (500, format!("Failed to persist upload: {e}"));
     }
-    let attachment_id = claims.get("attachmentId").and_then(Value::as_str).unwrap_or("");
-    let kind = claims.get("type").and_then(Value::as_str).unwrap_or("image");
+    let attachment_id = claims
+        .get("attachmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let kind = claims
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("image");
     let name = claims.get("name").and_then(Value::as_str).unwrap_or("");
     let mime = claims.get("mimeType").and_then(Value::as_str).unwrap_or("");
     let ext = if kind == "file" {
@@ -529,7 +639,10 @@ pub fn store_upload(state: &AppState, token: &str, content_length: Option<u64>, 
     if !final_path.starts_with(&dir) {
         return (500, "Failed to resolve attachment path.".into());
     }
-    let part_path = dir.join(format!("{attachment_id}{ext}.{}.part", uuid::Uuid::new_v4()));
+    let part_path = dir.join(format!(
+        "{attachment_id}{ext}.{}.part",
+        uuid::Uuid::new_v4()
+    ));
     if let Err(e) = std::fs::write(&part_path, body) {
         return (500, format!("Failed to persist upload: {e}"));
     }

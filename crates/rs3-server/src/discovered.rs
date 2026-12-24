@@ -62,7 +62,9 @@ pub fn parse_netstat(text: &str) -> Vec<Listener> {
         if !listening {
             continue;
         }
-        let Some((host, port)) = split_host_port(cols[1]) else { continue };
+        let Some((host, port)) = split_host_port(cols[1]) else {
+            continue;
+        };
         let pid = cols.last().and_then(|p| p.parse::<u32>().ok());
         out.push(Listener { host, port, pid });
     }
@@ -96,7 +98,13 @@ fn hex_ip_v6(hex: &str) -> Option<String> {
             groups[7] & 0xff
         ));
     }
-    Some(groups.iter().map(|g| format!("{g:x}")).collect::<Vec<_>>().join(":"))
+    Some(
+        groups
+            .iter()
+            .map(|g| format!("{g:x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
 }
 
 /// Parses `/proc/net/tcp` or `/proc/net/tcp6`. Inode owners are resolved separately.
@@ -107,12 +115,23 @@ pub fn parse_proc_net_tcp(text: &str, v6: bool) -> Vec<(Listener, u64)> {
         if cols.len() < 10 || cols[3] != "0A" {
             continue;
         }
-        let Some((ip, port)) = cols[1].split_once(':') else { continue };
-        let Ok(port) = u16::from_str_radix(port, 16) else { continue };
+        let Some((ip, port)) = cols[1].split_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port, 16) else {
+            continue;
+        };
         let host = if v6 { hex_ip_v6(ip) } else { hex_ip_v4(ip) };
         let Some(host) = host else { continue };
         let inode = cols[9].parse::<u64>().unwrap_or(0);
-        out.push((Listener { host, port, pid: None }, inode));
+        out.push((
+            Listener {
+                host,
+                port,
+                pid: None,
+            },
+            inode,
+        ));
     }
     out
 }
@@ -130,12 +149,18 @@ fn linux_listeners() -> Vec<Listener> {
     if let Ok(procs) = std::fs::read_dir("/proc") {
         for p in procs.flatten() {
             let name = p.file_name().to_string_lossy().into_owned();
-            let Ok(pid) = name.parse::<u32>() else { continue };
-            let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else { continue };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
+                continue;
+            };
             for fd in fds.flatten() {
                 if let Ok(target) = std::fs::read_link(fd.path()) {
                     let t = target.to_string_lossy();
-                    if let Some(inode) = t.strip_prefix("socket:[").and_then(|s| s.strip_suffix(']')) {
+                    if let Some(inode) =
+                        t.strip_prefix("socket:[").and_then(|s| s.strip_suffix(']'))
+                    {
                         if let Ok(inode) = inode.parse::<u64>() {
                             if wanted.contains(&inode) {
                                 inode_pid.entry(inode).or_insert(pid);
@@ -156,16 +181,23 @@ fn linux_listeners() -> Vec<Listener> {
 
 async fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 async fn listeners() -> Vec<Listener> {
     if cfg!(windows) {
-        let text = command_output("netstat.exe", &["-ano", "-p", "tcp"]).await.unwrap_or_default();
+        let text = command_output("netstat.exe", &["-ano", "-p", "tcp"])
+            .await
+            .unwrap_or_default();
         let mut all = parse_netstat(&text);
         if let Some(text6) = command_output("netstat.exe", &["-ano", "-p", "tcpv6"]).await {
             all.extend(parse_netstat(&text6));
@@ -182,7 +214,9 @@ async fn listeners() -> Vec<Listener> {
         }
     } else {
         // macOS and other Unix hosts: lsof lists listening sockets with their owners.
-        let text = command_output("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]).await.unwrap_or_default();
+        let text = command_output("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
+            .await
+            .unwrap_or_default();
         parse_lsof(&text)
     }
 }
@@ -196,7 +230,11 @@ pub fn parse_lsof(text: &str) -> Vec<Listener> {
         } else if let Some(n) = line.strip_prefix('n') {
             let addr = n.split("->").next().unwrap_or(n).trim();
             if let Some((host, port)) = split_host_port(addr) {
-                let host = if host == "*" { "0.0.0.0".to_string() } else { host };
+                let host = if host == "*" {
+                    "0.0.0.0".to_string()
+                } else {
+                    host
+                };
                 out.push(Listener { host, port, pid });
             }
         }
@@ -221,27 +259,45 @@ async fn process_parents() -> HashMap<u32, u32> {
         .unwrap_or_default();
         for line in text.lines() {
             let mut it = line.split_whitespace();
-            if let (Some(Ok(pid)), Some(Ok(ppid))) = (it.next().map(str::parse::<u32>), it.next().map(str::parse::<u32>)) {
+            if let (Some(Ok(pid)), Some(Ok(ppid))) = (
+                it.next().map(str::parse::<u32>),
+                it.next().map(str::parse::<u32>),
+            ) {
                 map.insert(pid, ppid);
             }
         }
     } else if cfg!(target_os = "linux") {
         if let Ok(procs) = std::fs::read_dir("/proc") {
             for p in procs.flatten() {
-                let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else { continue };
-                let Ok(stat) = std::fs::read_to_string(p.path().join("stat")) else { continue };
+                let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(p.path().join("stat")) else {
+                    continue;
+                };
                 // The command name may contain spaces; fields follow the closing parenthesis.
-                let Some(rest) = stat.rsplit_once(')').map(|r| r.1) else { continue };
-                if let Some(ppid) = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok()) {
+                let Some(rest) = stat.rsplit_once(')').map(|r| r.1) else {
+                    continue;
+                };
+                if let Some(ppid) = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
                     map.insert(pid, ppid);
                 }
             }
         }
     } else {
-        let text = command_output("ps", &["-axo", "pid=,ppid="]).await.unwrap_or_default();
+        let text = command_output("ps", &["-axo", "pid=,ppid="])
+            .await
+            .unwrap_or_default();
         for line in text.lines() {
             let mut it = line.split_whitespace();
-            if let (Some(Ok(pid)), Some(Ok(ppid))) = (it.next().map(str::parse::<u32>), it.next().map(str::parse::<u32>)) {
+            if let (Some(Ok(pid)), Some(Ok(ppid))) = (
+                it.next().map(str::parse::<u32>),
+                it.next().map(str::parse::<u32>),
+            ) {
                 map.insert(pid, ppid);
             }
         }
@@ -255,7 +311,9 @@ async fn process_names(pids: &HashSet<u32>) -> HashMap<u32, String> {
         return names;
     }
     if cfg!(windows) {
-        let text = command_output("tasklist.exe", &["/FO", "CSV", "/NH"]).await.unwrap_or_default();
+        let text = command_output("tasklist.exe", &["/FO", "CSV", "/NH"])
+            .await
+            .unwrap_or_default();
         for line in text.lines() {
             let cols: Vec<&str> = line.trim().split("\",\"").collect();
             if cols.len() >= 2 {
@@ -273,7 +331,9 @@ async fn process_names(pids: &HashSet<u32>) -> HashMap<u32, String> {
             }
         }
     } else {
-        let text = command_output("ps", &["-axo", "pid=,comm="]).await.unwrap_or_default();
+        let text = command_output("ps", &["-axo", "pid=,comm="])
+            .await
+            .unwrap_or_default();
         for line in text.lines() {
             let line = line.trim();
             if let Some((pid, comm)) = line.split_once(char::is_whitespace) {
@@ -290,7 +350,11 @@ async fn process_names(pids: &HashSet<u32>) -> HashMap<u32, String> {
 }
 
 /// Walks up from `pid` and returns the terminal that owns it, if any.
-pub fn owner_of<'a>(pid: u32, parents: &HashMap<u32, u32>, owners: &'a [TerminalOwner]) -> Option<&'a TerminalOwner> {
+pub fn owner_of<'a>(
+    pid: u32,
+    parents: &HashMap<u32, u32>,
+    owners: &'a [TerminalOwner],
+) -> Option<&'a TerminalOwner> {
     let mut current = pid;
     for _ in 0..64 {
         if let Some(owner) = owners.iter().find(|o| o.pid == current) {
@@ -324,22 +388,39 @@ fn url_host(host: &str) -> String {
 async fn probe(host: &str, port: u16, tls: bool) -> bool {
     if tls {
         // HTTPS listeners are accepted when the TCP connection opens; no TLS stack is linked.
-        let target = if is_wildcard(host) { "127.0.0.1".to_string() } else { host.to_string() };
+        let target = if is_wildcard(host) {
+            "127.0.0.1".to_string()
+        } else {
+            host.to_string()
+        };
         return matches!(
-            tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect((target.as_str(), port))).await,
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::net::TcpStream::connect((target.as_str(), port))
+            )
+            .await,
             Ok(Ok(_))
         );
     }
-    let target = if is_wildcard(host) { "127.0.0.1".to_string() } else { host.to_string() };
+    let target = if is_wildcard(host) {
+        "127.0.0.1".to_string()
+    } else {
+        host.to_string()
+    };
     let fut = async {
-        let mut stream = tokio::net::TcpStream::connect((target.as_str(), port)).await.ok()?;
+        let mut stream = tokio::net::TcpStream::connect((target.as_str(), port))
+            .await
+            .ok()?;
         let req = format!("GET / HTTP/1.1\r\nHost: {target}:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await.ok()?;
         let mut buf = [0u8; 16];
         let n = stream.read(&mut buf).await.ok()?;
         Some(buf[..n].starts_with(b"HTTP/"))
     };
-    matches!(tokio::time::timeout(Duration::from_secs(1), fut).await, Ok(Some(true)))
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), fut).await,
+        Ok(Some(true))
+    )
 }
 
 struct ConfiguredUrl {
@@ -370,7 +451,12 @@ fn parse_configured(raw: &str) -> Option<ConfiguredUrl> {
         return None;
     }
     let port = port.unwrap_or(if scheme == "http" { 80 } else { 443 });
-    Some(ConfiguredUrl { scheme, host, port, raw: raw.to_string() })
+    Some(ConfiguredUrl {
+        scheme,
+        host,
+        port,
+        raw: raw.to_string(),
+    })
 }
 
 const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
@@ -378,7 +464,9 @@ const AGENT_THREAD_ENV: &str = "T3CODE_THREAD_ID";
 fn parse_proc_environ_thread(raw: &[u8]) -> Option<String> {
     let prefix = format!("{AGENT_THREAD_ENV}=");
     for entry in raw.split(|b| *b == 0) {
-        let Ok(text) = std::str::from_utf8(entry) else { continue };
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
         if let Some(value) = text.strip_prefix(&prefix) {
             let value = value.trim();
             if !value.is_empty() {
@@ -439,8 +527,13 @@ fn agent_owner_of(pid: u32) -> Option<String> {
 /// One discovery scan. Returns the `DiscoveredLocalServerList` payload.
 pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
     let owners = terminal_owners(terminals);
-    let configured: Vec<ConfiguredUrl> = configured.iter().filter_map(|u| parse_configured(u)).collect();
-    let enabled = std::env::var("T3CODE_PORT_DISCOVERY").map(|v| v != "0").unwrap_or(true);
+    let configured: Vec<ConfiguredUrl> = configured
+        .iter()
+        .filter_map(|u| parse_configured(u))
+        .collect();
+    let enabled = std::env::var("T3CODE_PORT_DISCOVERY")
+        .map(|v| v != "0")
+        .unwrap_or(true);
     let mut servers: Vec<Value> = Vec::new();
     let mut seen: HashSet<u16> = HashSet::new();
     if enabled {
@@ -468,7 +561,11 @@ pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
                 continue;
             }
             seen.insert(l.port);
-            let host = if is_wildcard(&l.host) { "127.0.0.1".to_string() } else { l.host.clone() };
+            let host = if is_wildcard(&l.host) {
+                "127.0.0.1".to_string()
+            } else {
+                l.host.clone()
+            };
             servers.push(json!({
                 "host": host,
                 "port": l.port,
@@ -498,7 +595,8 @@ pub async fn scan(terminals: &Terminals, configured: &[String]) -> Value {
         }
     }
     servers.sort_by_key(|s| s["port"].as_u64().unwrap_or(0));
-    let mut out = json!({ "servers": servers, "scannedAt": crate::auth::iso(crate::auth::now_ms()) });
+    let mut out =
+        json!({ "servers": servers, "scannedAt": crate::auth::iso(crate::auth::now_ms()) });
     if !configured.is_empty() {
         out["configuredUrlProbing"] = json!(true);
     }
@@ -523,7 +621,9 @@ fn process_table() -> HashMap<u32, (u32, u32)> {
     {
         if let Ok(procs) = std::fs::read_dir("/proc") {
             for p in procs.flatten() {
-                let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else { continue };
+                let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
                 if let Some((parent, group)) = linux_stat(pid) {
                     table.insert(pid, (parent, group));
                 }
@@ -536,7 +636,10 @@ fn process_table() -> HashMap<u32, (u32, u32)> {
 /// Process group that can be signaled without hitting this server or an agent CLI.
 pub fn stoppable_process_group(pid: u32, server_pid: u32) -> Option<u32> {
     let table = process_table();
-    let group = table.get(&pid).map(|r| r.1).or_else(|| process_group(pid))?;
+    let group = table
+        .get(&pid)
+        .map(|r| r.1)
+        .or_else(|| process_group(pid))?;
     if group <= 1 {
         return None;
     }
@@ -616,22 +719,54 @@ mod tests {
         let text = "\nActive Connections\n\n  Proto  Local Address          Foreign Address        State           PID\n  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1200\n  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       4242\n  TCP    127.0.0.1:5173         127.0.0.1:52000        ESTABLISHED     4242\n  TCP    [::]:8080              [::]:0                 LISTENING       77\n";
         let l = parse_netstat(text);
         assert_eq!(l.len(), 3);
-        assert_eq!(l[1], Listener { host: "127.0.0.1".into(), port: 5173, pid: Some(4242) });
-        assert_eq!(l[2], Listener { host: "::".into(), port: 8080, pid: Some(77) });
+        assert_eq!(
+            l[1],
+            Listener {
+                host: "127.0.0.1".into(),
+                port: 5173,
+                pid: Some(4242)
+            }
+        );
+        assert_eq!(
+            l[2],
+            Listener {
+                host: "::".into(),
+                port: 8080,
+                pid: Some(77)
+            }
+        );
     }
 
     #[test]
     fn parses_proc_net_tcp() {
         let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55555 1\n   1: 0100007F:C001 0100007F:0050 01 00000000:00000000 00:00000000 00000000  1000        0 55556 1\n";
         let l = parse_proc_net_tcp(text, false);
-        assert_eq!(l, vec![(Listener { host: "127.0.0.1".into(), port: 8080, pid: None }, 55555)]);
+        assert_eq!(
+            l,
+            vec![(
+                Listener {
+                    host: "127.0.0.1".into(),
+                    port: 8080,
+                    pid: None
+                },
+                55555
+            )]
+        );
     }
 
     #[test]
     fn attributes_descendants_to_terminal() {
-        let owners = vec![TerminalOwner { thread_id: "t".into(), terminal_id: "term".into(), pid: 10 }];
-        let parents: HashMap<u32, u32> = [(30, 20), (20, 10), (10, 1), (99, 1)].into_iter().collect();
-        assert_eq!(owner_of(30, &parents, &owners).map(|o| o.terminal_id.as_str()), Some("term"));
+        let owners = vec![TerminalOwner {
+            thread_id: "t".into(),
+            terminal_id: "term".into(),
+            pid: 10,
+        }];
+        let parents: HashMap<u32, u32> =
+            [(30, 20), (20, 10), (10, 1), (99, 1)].into_iter().collect();
+        assert_eq!(
+            owner_of(30, &parents, &owners).map(|o| o.terminal_id.as_str()),
+            Some("term")
+        );
         assert!(owner_of(99, &parents, &owners).is_none());
     }
 

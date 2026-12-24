@@ -25,7 +25,9 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {bin}: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start {bin}: {e}"))?;
         let stdin = child.stdin.take().ok_or("ACP stdin missing")?;
         let stdout = child.stdout.take().ok_or("ACP stdout missing")?;
         Ok(Self {
@@ -36,7 +38,12 @@ impl AcpClient {
         })
     }
 
-    pub async fn request(&mut self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
+    pub async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -78,7 +85,12 @@ impl AcpClient {
     }
 
     /// Reads session/update notifications until the matching prompt response arrives.
-    pub async fn prompt(&mut self, session_id: &str, text: &str, timeout_ms: u64) -> Result<String, String> {
+    pub async fn prompt(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({
@@ -161,9 +173,16 @@ impl AcpClient {
 
 fn acp_update_text(value: &Value) -> Option<String> {
     let update = value.get("params")?.get("update")?;
-    let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if kind == "agent_message_chunk" || kind == "agent_message" {
-        if let Some(text) = update.get("content").and_then(|c| c.get("text")).and_then(Value::as_str) {
+        if let Some(text) = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
             return Some(text.to_string());
         }
         if let Some(text) = update.get("text").and_then(Value::as_str) {
@@ -221,7 +240,11 @@ pub async fn list_acp_sessions(bin: &str, args: &[&str], cwd: &Path) -> Result<V
     let mut client = AcpClient::spawn(bin, args, cwd).await?;
     let init = client.initialize().await?;
     let listed = client
-        .request("session/list", json!({ "cwd": cwd.to_string_lossy() }), 30_000)
+        .request(
+            "session/list",
+            json!({ "cwd": cwd.to_string_lossy() }),
+            30_000,
+        )
         .await
         .unwrap_or_else(|_| json!({ "sessions": [] }));
     client.shutdown().await;

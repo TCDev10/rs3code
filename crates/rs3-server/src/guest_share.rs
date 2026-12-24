@@ -36,8 +36,12 @@ fn access_message(reason: &str) -> &'static str {
         "empty" => "Write a message or attach a file.",
         "too_many_files" => "Attach up to 4 files to a message.",
         "too_large" => "Attached files can total up to 10 MB per message.",
-        "unsupported_file" => "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP.",
-        "files_busy" => "Wait for the owner to answer your earlier messages before you attach more files.",
+        "unsupported_file" => {
+            "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP."
+        }
+        "files_busy" => {
+            "Wait for the owner to answer your earlier messages before you attach more files."
+        }
         _ => "The owner's server rejected this request.",
     }
 }
@@ -103,7 +107,9 @@ fn sign_session(state: &AppState, thread_id: &str, share_id: &str) -> String {
 fn find_share_thread(state: &AppState, share_id: &str) -> Option<(String, Value)> {
     for archived in [false, true] {
         for shell in state.db.threads(archived) {
-            let Some(id) = shell.get("id").and_then(Value::as_str) else { continue };
+            let Some(id) = shell.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             if let Some(thread) = state.db.thread_payload(id) {
                 if thread.pointer("/guestShare/id").and_then(Value::as_str) == Some(share_id) {
                     return Some((id.to_string(), thread));
@@ -114,7 +120,12 @@ fn find_share_thread(state: &AppState, share_id: &str) -> Option<(String, Value)
     None
 }
 
-fn share_live(state: &AppState, thread: &Value, share_id: &str, session: bool) -> Result<Value, &'static str> {
+fn share_live(
+    state: &AppState,
+    thread: &Value,
+    share_id: &str,
+    session: bool,
+) -> Result<Value, &'static str> {
     if !setting_bool(state, "guestSharingEnabled") {
         return Err("inactive");
     }
@@ -122,8 +133,14 @@ fn share_live(state: &AppState, thread: &Value, share_id: &str, session: bool) -
     if share.get("id").and_then(Value::as_str) != Some(share_id) {
         return Err("inactive");
     }
-    if thread.get("archivedAt").map(|v| !v.is_null()).unwrap_or(false)
-        || thread.get("deletedAt").map(|v| !v.is_null()).unwrap_or(false)
+    if thread
+        .get("archivedAt")
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+        || thread
+            .get("deletedAt")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
     {
         return Err("inactive");
     }
@@ -155,7 +172,10 @@ fn verify_invite(state: &AppState, token: &str) -> Result<(String, String, Value
     Ok((thread_id, share_id.to_string(), thread))
 }
 
-fn verify_session(state: &AppState, token: &str) -> Result<(String, String, Value, Value), &'static str> {
+fn verify_session(
+    state: &AppState,
+    token: &str,
+) -> Result<(String, String, Value, Value), &'static str> {
     let (payload, sig) = token.split_once('.').ok_or("invalid")?;
     if token.matches('.').count() != 1 {
         return Err("invalid");
@@ -169,8 +189,16 @@ fn verify_session(state: &AppState, token: &str) -> Result<(String, String, Valu
     if claims.get("kind").and_then(Value::as_str) != Some("session") {
         return Err("invalid");
     }
-    let thread_id = claims.get("threadId").and_then(Value::as_str).ok_or("invalid")?.to_string();
-    let share_id = claims.get("shareId").and_then(Value::as_str).ok_or("invalid")?.to_string();
+    let thread_id = claims
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or("invalid")?
+        .to_string();
+    let share_id = claims
+        .get("shareId")
+        .and_then(Value::as_str)
+        .ok_or("invalid")?
+        .to_string();
     let thread = state.db.thread_payload(&thread_id).ok_or("inactive")?;
     let share = share_live(state, &thread, &share_id, true)?;
     Ok((thread_id, share_id, thread, share))
@@ -188,13 +216,20 @@ pub fn create(state: &AppState, input: &Value) -> Result<Value, RpcError> {
         .db
         .thread_payload(thread_id)
         .ok_or_else(|| create_error("thread_unavailable"))?;
-    if thread.get("archivedAt").map(|v| !v.is_null()).unwrap_or(false) {
+    if thread
+        .get("archivedAt")
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+    {
         return Err(create_error("thread_unavailable"));
     }
     if thread
         .pointer("/guestShare/messages")
         .and_then(Value::as_array)
-        .map(|m| m.iter().any(|msg| msg.get("status").and_then(Value::as_str) == Some("pending")))
+        .map(|m| {
+            m.iter()
+                .any(|msg| msg.get("status").and_then(Value::as_str) == Some("pending"))
+        })
         .unwrap_or(false)
     {
         return Err(create_error("thread_unavailable"));
@@ -213,7 +248,10 @@ pub fn create(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     thread["guestShare"] = share.clone();
     thread["updatedAt"] = json!(now);
     save_thread_payload(state, thread_id, &thread).map_err(|_| create_error("read_failed"))?;
-    let latest = state.db.thread_payload(thread_id).ok_or_else(|| create_error("read_failed"))?;
+    let latest = state
+        .db
+        .thread_payload(thread_id)
+        .ok_or_else(|| create_error("read_failed"))?;
     if latest.pointer("/guestShare/id").and_then(Value::as_str) != Some(share_id.as_str()) {
         return Err(create_error("changed"));
     }
@@ -247,7 +285,11 @@ fn guest_view(state: &AppState, thread: &Value, share: &Value) -> Option<Value> 
         .pointer("/modelSelection/instanceId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let providers = state.server_config().get("providers").cloned().unwrap_or(json!([]));
+    let providers = state
+        .server_config()
+        .get("providers")
+        .cloned()
+        .unwrap_or(json!([]));
     let provider = providers.as_array().and_then(|list| {
         list.iter()
             .find(|p| p.get("instanceId").and_then(Value::as_str) == Some(instance))
@@ -294,7 +336,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
                 )
             }
         };
-        let credential = payload.get("credential").and_then(Value::as_str).unwrap_or("");
+        let credential = payload
+            .get("credential")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
         if credential.is_empty() || !name_ok(name) {
             return json_status(
@@ -306,7 +351,11 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             Ok(v) => v,
             Err(reason) => return access_response(reason),
         };
-        if thread.pointer("/guestShare/guestName").map(|v| !v.is_null()).unwrap_or(false) {
+        if thread
+            .pointer("/guestShare/guestName")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+        {
             return access_response("used");
         }
         thread["guestShare"]["guestName"] = json!(name.trim());
@@ -348,7 +397,12 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
                 json!({ "reason": "invalid", "message": "The request was not valid." }),
             );
         }
-        let text = payload.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if text.is_empty() {
             return access_response("empty");
         }
@@ -358,12 +412,20 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
         let pending = share
             .get("messages")
             .and_then(Value::as_array)
-            .map(|m| m.iter().filter(|msg| msg.get("status").and_then(Value::as_str) == Some("pending")).count())
+            .map(|m| {
+                m.iter()
+                    .filter(|msg| msg.get("status").and_then(Value::as_str) == Some("pending"))
+                    .count()
+            })
             .unwrap_or(0);
         if pending >= 3 {
             return access_response("busy");
         }
-        let mut messages = share.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut messages = share
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         messages.push(json!({
             "id": uuid::Uuid::new_v4().to_string(),
             "text": text,
@@ -387,10 +449,16 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
         };
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         if let Some(view) = guest_view(&state, &thread, &share) {
-            let _ = tx.send(format!("data: {}\n\n", json!({ "type": "view", "view": view })));
+            let _ = tx.send(format!(
+                "data: {}\n\n",
+                json!({ "type": "view", "view": view })
+            ));
         }
         if let Some(mut projection) = state.db.thread_projection(&thread_id) {
-            if let Some(items) = projection.get_mut("turnItems").and_then(Value::as_array_mut) {
+            if let Some(items) = projection
+                .get_mut("turnItems")
+                .and_then(Value::as_array_mut)
+            {
                 for item in items.iter_mut() {
                     *item = without_file_text(item);
                 }
@@ -434,7 +502,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             Err(reason) => return access_response(reason),
         };
         let Some(item_id) = query_param(&uri, "item") else {
-            return json_status(StatusCode::BAD_REQUEST, json!({ "reason": "invalid", "message": "The request was not valid." }));
+            return json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "reason": "invalid", "message": "The request was not valid." }),
+            );
         };
         match turn_item(&state, &thread_id, &item_id) {
             Some(mut body) => {
@@ -453,7 +524,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             Err(reason) => return access_response(reason),
         };
         let Some(cursor) = query_param(&uri, "cursor") else {
-            return json_status(StatusCode::BAD_REQUEST, json!({ "reason": "invalid", "message": "The request was not valid." }));
+            return json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "reason": "invalid", "message": "The request was not valid." }),
+            );
         };
         match thread_history_page(&state, &thread_id, &cursor) {
             Some(page) => json_status(StatusCode::OK, page),
@@ -464,13 +538,20 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             return access_response(verified.err().unwrap());
         }
         if query_param(&uri, "item").is_none() {
-            return json_status(StatusCode::BAD_REQUEST, json!({ "reason": "invalid", "message": "The request was not valid." }));
+            return json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "reason": "invalid", "message": "The request was not valid." }),
+            );
         }
         let (thread_id, _, _, _) = match verified {
             Ok(v) => v,
             Err(reason) => return access_response(reason),
         };
-        let Some(body) = turn_item(&state, &thread_id, &query_param(&uri, "item").unwrap_or_default()) else {
+        let Some(body) = turn_item(
+            &state,
+            &thread_id,
+            &query_param(&uri, "item").unwrap_or_default(),
+        ) else {
             return access_response("unavailable");
         };
         if body.pointer("/item/type").and_then(Value::as_str) != Some("command_execution") {
@@ -513,7 +594,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             Err(reason) => return access_response(reason),
         };
         let Some(item_id) = query_param(&uri, "item") else {
-            return json_status(StatusCode::BAD_REQUEST, json!({ "reason": "invalid", "message": "The request was not valid." }));
+            return json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "reason": "invalid", "message": "The request was not valid." }),
+            );
         };
         let Some(body) = turn_item(&state, &thread_id, &item_id) else {
             return access_response("unavailable");
@@ -527,8 +611,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             return access_response("unavailable");
         }
         let mut res = (StatusCode::OK, html.to_string()).into_response();
-        res.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         res.headers_mut().insert(
@@ -541,7 +627,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             return access_response(verified.err().unwrap());
         }
         let Some(attachment_id) = query_param(&uri, "id") else {
-            return json_status(StatusCode::BAD_REQUEST, json!({ "reason": "invalid", "message": "The request was not valid." }));
+            return json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "reason": "invalid", "message": "The request was not valid." }),
+            );
         };
         if attachment_id.contains(['/', '\\', '.']) {
             return access_response("unavailable");
@@ -564,11 +653,17 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
                     .iter(),
             )
             .find_map(|message| {
-                message.get("attachments").and_then(Value::as_array).and_then(|atts| {
-                    atts.iter()
-                        .find(|att| att.get("id").and_then(Value::as_str) == Some(attachment_id.as_str()))
-                        .cloned()
-                })
+                message
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .and_then(|atts| {
+                        atts.iter()
+                            .find(|att| {
+                                att.get("id").and_then(Value::as_str)
+                                    == Some(attachment_id.as_str())
+                            })
+                            .cloned()
+                    })
             });
         let _ = thread;
         let Some(attachment) = found else {
@@ -588,13 +683,18 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
         };
         match std::fs::read(&path) {
             Ok(bytes) => {
-                let mime = attachment.get("mimeType").and_then(Value::as_str).unwrap_or("application/octet-stream");
+                let mime = attachment
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream");
                 let mut res = (StatusCode::OK, bytes).into_response();
                 if let Ok(v) = HeaderValue::from_str(mime) {
                     res.headers_mut().insert(header::CONTENT_TYPE, v);
                 }
-                res.headers_mut()
-                    .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+                res.headers_mut().insert(
+                    "x-content-type-options",
+                    HeaderValue::from_static("nosniff"),
+                );
                 res
             }
             Err(_) => access_response("unavailable"),
@@ -605,10 +705,17 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
             Err(reason) => return access_response(reason),
         };
         let Some(media) = query_param(&uri, "path") else {
-            return json_status(StatusCode::BAD_REQUEST, json!({ "reason": "invalid", "message": "The request was not valid." }));
+            return json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "reason": "invalid", "message": "The request was not valid." }),
+            );
         };
         let media_path = std::path::PathBuf::from(&media);
-        if !media_path.is_absolute() || media_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        if !media_path.is_absolute()
+            || media_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return access_response("unavailable");
         }
         let text = thread.to_string();
@@ -617,7 +724,11 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
         }
         match std::fs::read(&media_path) {
             Ok(bytes) => {
-                let mime = match media_path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                let mime = match media_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                {
                     "png" => "image/png",
                     "jpg" | "jpeg" => "image/jpeg",
                     "gif" => "image/gif",
@@ -627,8 +738,10 @@ pub async fn http(state: Arc<AppState>, req: Request) -> Response {
                 let mut res = (StatusCode::OK, bytes).into_response();
                 res.headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-                res.headers_mut()
-                    .insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+                res.headers_mut().insert(
+                    "x-content-type-options",
+                    HeaderValue::from_static("nosniff"),
+                );
                 res
             }
             Err(_) => access_response("unavailable"),
@@ -659,7 +772,9 @@ mod tests {
     #[test]
     fn create_needs_connect_when_enabled() {
         let (_home, state) = test_state();
-        state.settings.apply_patch(&json!({ "guestSharingEnabled": true }));
+        state
+            .settings
+            .apply_patch(&json!({ "guestSharingEnabled": true }));
         insert_thread(
             &state,
             &json!({
@@ -678,7 +793,10 @@ mod tests {
         }
         *state.integrations.guest_host.lock().unwrap() = Some("guest.example.test".into());
         let created = create(&state, &json!({ "threadId": "thread-g" })).unwrap();
-        assert!(created["url"].as_str().unwrap().starts_with("https://guest.example.test/guest#"));
+        assert!(created["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://guest.example.test/guest#"));
         assert_eq!(created["share"]["host"], "guest.example.test");
         let token = created["url"].as_str().unwrap().split('#').nth(1).unwrap();
         assert!(verify_invite(&state, token).is_ok());

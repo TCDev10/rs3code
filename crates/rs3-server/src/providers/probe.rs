@@ -27,7 +27,12 @@ pub async fn probe_instance(state: &AppState, instance_id: &str, driver: &str) -
     }
 }
 
-fn disabled_snapshot(instance_id: &str, driver: &str, cfg: &InstanceConfig, checked_at: &str) -> Value {
+fn disabled_snapshot(
+    instance_id: &str,
+    driver: &str,
+    cfg: &InstanceConfig,
+    checked_at: &str,
+) -> Value {
     json!({
         "instanceId": instance_id,
         "driver": driver,
@@ -130,7 +135,8 @@ async fn probe_cursor(cfg: &InstanceConfig, checked_at: &str) -> Value {
         Ok((status, body)) if (200..300).contains(&status) => {
             let user: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let email = user.get("userEmail").and_then(Value::as_str);
-            let models = match http_get(&format!("{endpoint}/v1/models"), Some(&key), 15_000).await {
+            let models = match http_get(&format!("{endpoint}/v1/models"), Some(&key), 15_000).await
+            {
                 Ok((s, b)) if (200..300).contains(&s) => cursor_models(&b),
                 _ => vec![],
             };
@@ -217,7 +223,9 @@ async fn probe_fx(cfg: &InstanceConfig, checked_at: &str) -> Value {
             default_model("default", "Default"),
         ),
         Ok((_, version)) => {
-            let status = run_cmd(&bin, &["status", "--json"], None, &[], 10_000).await.ok();
+            let status = run_cmd(&bin, &["status", "--json"], None, &[], 10_000)
+                .await
+                .ok();
             let parsed = status
                 .as_ref()
                 .and_then(|o| serde_json::from_str::<Value>(o.stdout.trim()).ok());
@@ -227,10 +235,14 @@ async fn probe_fx(cfg: &InstanceConfig, checked_at: &str) -> Value {
                 .and_then(Value::as_str);
             let auth = match auth_method {
                 Some("missing") => json!({ "status": "unauthenticated" }),
-                Some(method) if !method.is_empty() => json!({ "status": "authenticated", "label": method }),
+                Some(method) if !method.is_empty() => {
+                    json!({ "status": "authenticated", "label": method })
+                }
                 _ => json!({ "status": "unknown" }),
             };
-            let models_out = run_cmd(&bin, &["models", "--json"], None, &[], 10_000).await.ok();
+            let models_out = run_cmd(&bin, &["models", "--json"], None, &[], 10_000)
+                .await
+                .ok();
             let mut models = default_model("default", "Default");
             if let Some(ids) = models_out
                 .as_ref()
@@ -271,7 +283,10 @@ async fn probe_fx(cfg: &InstanceConfig, checked_at: &str) -> Value {
 async fn probe_opencode(cfg: &InstanceConfig, checked_at: &str) -> Value {
     let bin = cfg.binary("opencode");
     let version = match version_of(&bin).await {
-        Err(err) if err.starts_with("missing:") && cfg.string("serverUrl").unwrap_or_default().is_empty() => {
+        Err(err)
+            if err.starts_with("missing:")
+                && cfg.string("serverUrl").unwrap_or_default().is_empty() =>
+        {
             return missing(cfg, checked_at, &bin);
         }
         Err(_) => None,
@@ -292,7 +307,12 @@ async fn probe_opencode(cfg: &InstanceConfig, checked_at: &str) -> Value {
     )
 }
 
-async fn probe_opencode_server(cfg: &InstanceConfig, checked_at: &str, version: Option<String>, url: &str) -> Value {
+async fn probe_opencode_server(
+    cfg: &InstanceConfig,
+    checked_at: &str,
+    version: Option<String>,
+    url: &str,
+) -> Value {
     let health = http_get(&format!("{url}/global/health"), None, 5_000).await;
     let info = http_get(&format!("{url}/api/info"), None, 5_000).await;
     let ok = matches!(health, Ok((s, _)) if (200..300).contains(&s))
@@ -305,7 +325,9 @@ async fn probe_opencode_server(cfg: &InstanceConfig, checked_at: &str, version: 
             version,
             "error",
             json!({ "status": "unknown" }),
-            Some(format!("OpenCode server at {url} did not answer a health check.")),
+            Some(format!(
+                "OpenCode server at {url} did not answer a health check."
+            )),
             vec![],
         );
     }
@@ -335,7 +357,10 @@ fn opencode_models(body: &str) -> Vec<Value> {
         .cloned()
         .unwrap_or_default();
     for provider in providers {
-        let pid = provider.get("id").and_then(Value::as_str).unwrap_or("opencode");
+        let pid = provider
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("opencode");
         if let Some(map) = provider.get("models").and_then(Value::as_object) {
             for (id, model) in map {
                 models.push(json!({
@@ -444,7 +469,10 @@ fn kiro_auth(output: Option<&super::process::CmdOut>) -> Value {
     let first = output.stdout.trim().lines().next().unwrap_or("");
     let parsed: Value = serde_json::from_str(first).unwrap_or(Value::Null);
     if parsed.get("accountType").and_then(Value::as_str) == Some("ApiKey")
-        || std::env::var("KIRO_API_KEY").ok().filter(|v| !v.trim().is_empty()).is_some()
+        || std::env::var("KIRO_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some()
     {
         return json!({ "status": "authenticated", "type": "api_key", "label": "Kiro API key" });
     }
@@ -513,7 +541,11 @@ async fn probe_pi(cfg: &InstanceConfig, checked_at: &str) -> Value {
                 checked_at,
                 true,
                 version,
-                if models.is_empty() { "warning" } else { "ready" },
+                if models.is_empty() {
+                    "warning"
+                } else {
+                    "ready"
+                },
                 json!({ "status": if authenticated { "authenticated" } else { "unauthenticated" } }),
                 None,
                 if models.is_empty() {
@@ -557,9 +589,7 @@ async fn pi_inventory(bin: &str) -> Result<(Vec<Value>, bool), String> {
     write_line(&mut stdin, r#"{"id":"t3-1","type":"get_available_models"}"#).await?;
     let models_data = read_pi_response(&mut lines, "t3-1").await?;
     let _ = child.kill().await;
-    let authenticated = state
-        .get("model")
-        .is_some()
+    let authenticated = state.get("model").is_some()
         || models_data
             .get("models")
             .and_then(Value::as_array)

@@ -470,7 +470,9 @@ fn turn_start(item: &Value, started: &mut std::collections::HashSet<String>) -> 
     if item["type"] == "notification" {
         first
     } else {
-        user_turn(item) || item["inputIntent"] == "turn_start" || item["inputIntent"] == "queued_turn"
+        user_turn(item)
+            || item["inputIntent"] == "turn_start"
+            || item["inputIntent"] == "queued_turn"
     }
 }
 
@@ -529,9 +531,9 @@ fn history_needs_full(projection: &Value, query: &Options) -> bool {
     let Ok(cursor) = serde_json::from_slice::<Value>(&decoded) else {
         return false;
     };
-    !list(projection, "visibleTurnItems").iter().any(|row| {
-        row["sourceItemId"] == cursor["si"] && row["sourceThreadId"] == cursor["st"]
-    })
+    !list(projection, "visibleTurnItems")
+        .iter()
+        .any(|row| row["sourceItemId"] == cursor["si"] && row["sourceThreadId"] == cursor["st"])
 }
 
 fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap, query: &Options) -> Response {
@@ -721,7 +723,15 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
         end = through_end;
         row_window(&rows[..end], 500, 500, 20, 150, false, 1_048_576)
     } else if anchor.is_some() {
-        row_window(&rows[..end], 4000, 4000, usize::MAX, usize::MAX, false, 8_388_608)
+        row_window(
+            &rows[..end],
+            4000,
+            4000,
+            usize::MAX,
+            usize::MAX,
+            false,
+            8_388_608,
+        )
     } else {
         row_window(&rows[..end], 150, 1000, 40, 300, true, 2_097_152)
     };
@@ -836,7 +846,11 @@ mod tests {
             json!({"position":index,"sourceThreadId":"thread","sourceItemId":format!("item-{index}"),
             "visibility":"local","item":{"ordinal":index,"type":kind,"inputIntent":"turn_start","createdBy":"user"}})
         };
-        let rows = [row(1, "user_message"), row(2, "assistant_message"), row(3, "user_message")];
+        let rows = [
+            row(1, "user_message"),
+            row(2, "assistant_message"),
+            row(3, "user_message"),
+        ];
         let missing = URL_SAFE_NO_PAD.encode(
             json!({"v":1,"seq":10,"st":"thread","si":"item-missing","p":2,"o":2}).to_string(),
         );

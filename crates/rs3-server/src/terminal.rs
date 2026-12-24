@@ -94,8 +94,16 @@ pub fn metadata_snapshot(t: &Terminals) -> Value {
 
 fn key(payload: &Value) -> (String, String) {
     (
-        payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string(),
-        payload.get("terminalId").and_then(Value::as_str).unwrap_or("default").to_string(),
+        payload
+            .get("threadId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        payload
+            .get("terminalId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string(),
     )
 }
 
@@ -148,7 +156,12 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
 
     let pty = native_pty_system();
     let pair = pty
-        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
         .map_err(|e| format!("cannot open pty: {e}"))?;
     let mut cmd = shell_command();
     cmd.cwd(&cwd);
@@ -161,19 +174,31 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
             }
         }
     }
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("cannot start shell: {e}"))?;
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("cannot start shell: {e}"))?;
     drop(pair.slave);
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let mut reader = pair.master.try_clone_reader().map_err(|e| format!("pty reader: {e}"))?;
-    let mut writer = pair.master.take_writer().map_err(|e| format!("pty writer: {e}"))?;
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("pty reader: {e}"))?;
+    let mut writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("pty writer: {e}"))?;
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     let session = Arc::new(Mutex::new(Session {
         thread_id: thread_id.clone(),
         terminal_id: terminal_id.clone(),
         cwd: cwd.clone(),
-        worktree_path: payload.get("worktreePath").and_then(Value::as_str).map(str::to_owned),
+        worktree_path: payload
+            .get("worktreePath")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         status: "running".into(),
         pid,
         history: String::new(),
@@ -218,7 +243,9 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
                         Err(e) => e.valid_up_to(),
                     };
                     if valid > 0 {
-                        let text = String::from_utf8_lossy(&pending[..valid]).into_owned().into_bytes();
+                        let text = String::from_utf8_lossy(&pending[..valid])
+                            .into_owned()
+                            .into_bytes();
                         pending.drain(..valid);
                         if out_tx.send(text).is_err() {
                             break;
@@ -246,7 +273,9 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
                 s.history.push_str(&text);
                 if s.history.len() > HISTORY_LIMIT {
                     let cut = s.history.len() - HISTORY_LIMIT;
-                    let cut = (cut..s.history.len()).find(|i| s.history.is_char_boundary(*i)).unwrap_or(0);
+                    let cut = (cut..s.history.len())
+                        .find(|i| s.history.is_char_boundary(*i))
+                        .unwrap_or(0);
                     s.history.drain(..cut);
                 }
                 s.sequence += 1;
@@ -258,10 +287,11 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
                 "sequence": seq, "data": text,
             }));
         }
-        let code = tokio::task::spawn_blocking(move || child.wait().ok().map(|st| st.exit_code() as i64))
-            .await
-            .ok()
-            .flatten();
+        let code =
+            tokio::task::spawn_blocking(move || child.wait().ok().map(|st| st.exit_code() as i64))
+                .await
+                .ok()
+                .flatten();
         let seq = {
             let mut s = sess.lock().unwrap();
             if s.status == "running" {
@@ -278,7 +308,9 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
             "sequence": seq, "exitCode": code, "exitSignal": null,
         }));
         let sum = summary(&sess.lock().unwrap());
-        let _ = t2.metadata.send(json!({ "type": "upsert", "terminal": sum }));
+        let _ = t2
+            .metadata
+            .send(json!({ "type": "upsert", "terminal": sum }));
     });
 
     let snap = snapshot(&session.lock().unwrap());
@@ -286,12 +318,16 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
         "type": "started", "threadId": snap["threadId"], "terminalId": snap["terminalId"], "snapshot": snap,
     }));
     let sum = summary(&session.lock().unwrap());
-    let _ = t.metadata.send(json!({ "type": "upsert", "terminal": sum }));
+    let _ = t
+        .metadata
+        .send(json!({ "type": "upsert", "terminal": sum }));
     Ok(snap)
 }
 
 pub fn write(t: &Terminals, payload: &Value) -> Result<(), String> {
-    let Some(session) = get(t, payload) else { return Err("terminal not found".into()) };
+    let Some(session) = get(t, payload) else {
+        return Err("terminal not found".into());
+    };
     let data = payload.get("data").and_then(Value::as_str).unwrap_or("");
     let s = session.lock().unwrap();
     if let Some(tx) = s.writer.as_ref() {
@@ -308,7 +344,12 @@ pub fn resize(t: &Terminals, payload: &Value) {
         s.cols = cols;
         s.rows = rows;
         if let Some(master) = s.master.as_ref() {
-            let _ = master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
         }
     }
 }
@@ -330,12 +371,21 @@ pub fn clear(t: &Terminals, payload: &Value) {
 }
 
 pub fn close(t: &Terminals, payload: &Value) {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
-    let terminal_id = payload.get("terminalId").and_then(Value::as_str).map(str::to_owned);
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let terminal_id = payload
+        .get("terminalId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let mut map = t.sessions.lock().unwrap();
     let keys: Vec<(String, String)> = map
         .keys()
-        .filter(|(th, te)| *th == thread_id && terminal_id.as_ref().map(|id| id == te).unwrap_or(true))
+        .filter(|(th, te)| {
+            *th == thread_id && terminal_id.as_ref().map(|id| id == te).unwrap_or(true)
+        })
         .cloned()
         .collect();
     for k in keys {
@@ -346,8 +396,12 @@ pub fn close(t: &Terminals, payload: &Value) {
             }
             s.writer = None;
             s.master = None;
-            let _ = t.events.send(json!({ "type": "closed", "threadId": k.0, "terminalId": k.1 }));
-            let _ = t.metadata.send(json!({ "type": "remove", "threadId": k.0, "terminalId": k.1 }));
+            let _ = t
+                .events
+                .send(json!({ "type": "closed", "threadId": k.0, "terminalId": k.1 }));
+            let _ = t
+                .metadata
+                .send(json!({ "type": "remove", "threadId": k.0, "terminalId": k.1 }));
         }
     }
 }

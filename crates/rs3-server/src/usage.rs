@@ -153,7 +153,14 @@ fn home_dir() -> PathBuf {
 }
 
 const USAGE_DRIVERS: [&str; 8] = [
-    "claude", "codex", "pi", "opencode", "muse", "antigravity", "cursor", "grok",
+    "claude",
+    "codex",
+    "pi",
+    "opencode",
+    "muse",
+    "antigravity",
+    "cursor",
+    "grok",
 ];
 
 fn usage_instances(settings: &Value) -> (Vec<UsageSource>, Vec<Value>) {
@@ -212,7 +219,11 @@ fn source_for_driver(driver: &str, home: &Path) -> UsageSource {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".claude"));
-            UsageSource { provider: "claude", home: claude.clone(), dir: claude.join("projects") }
+            UsageSource {
+                provider: "claude",
+                home: claude.clone(),
+                dir: claude.join("projects"),
+            }
         }
         "codex" => {
             let codex = std::env::var("CODEX_HOME")
@@ -220,7 +231,11 @@ fn source_for_driver(driver: &str, home: &Path) -> UsageSource {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex"));
-            UsageSource { provider: "codex", home: codex.clone(), dir: codex.join("sessions") }
+            UsageSource {
+                provider: "codex",
+                home: codex.clone(),
+                dir: codex.join("sessions"),
+            }
         }
         "grok" => UsageSource {
             provider: "grok",
@@ -232,13 +247,21 @@ fn source_for_driver(driver: &str, home: &Path) -> UsageSource {
             home: home.join(".cursor"),
             dir: home.join(".cursor"),
         },
-        "pi" => UsageSource { provider: "pi", home: home.join(".pi"), dir: home.join(".pi") },
+        "pi" => UsageSource {
+            provider: "pi",
+            home: home.join(".pi"),
+            dir: home.join(".pi"),
+        },
         "opencode" => UsageSource {
             provider: "opencode",
             home: home.join(".opencode"),
             dir: home.join(".opencode"),
         },
-        "muse" => UsageSource { provider: "muse", home: home.join(".muse"), dir: home.join(".muse") },
+        "muse" => UsageSource {
+            provider: "muse",
+            home: home.join(".muse"),
+            dir: home.join(".muse"),
+        },
         _ => UsageSource {
             provider: "antigravity",
             home: home.join(".antigravity"),
@@ -247,7 +270,12 @@ fn source_for_driver(driver: &str, home: &Path) -> UsageSource {
     }
 }
 
-fn scan_source(source: &UsageSource, since: &str, until: &str, rates: &HashMap<String, ModelRate>) -> SourceScan {
+fn scan_source(
+    source: &UsageSource,
+    since: &str,
+    until: &str,
+    rates: &HashMap<String, ModelRate>,
+) -> SourceScan {
     let fingerprint = json!({
         "hostId": hostname(),
         "provider": source.provider,
@@ -289,13 +317,17 @@ fn scan_source(source: &UsageSource, since: &str, until: &str, rates: &HashMap<S
                 malformed += 1;
                 continue;
             };
-            let Some(record) = usage_record(&parsed) else { continue };
+            let Some(record) = usage_record(&parsed) else {
+                continue;
+            };
             if record.day.as_str() < since || record.day.as_str() > until {
                 continue;
             }
             sessions.insert(record.session.clone());
             let key = (record.day.clone(), record.model.clone());
-            let entry = acc.entry(key).or_insert_with(|| BucketAcc::new(record.day.clone(), record.model.clone()));
+            let entry = acc
+                .entry(key)
+                .or_insert_with(|| BucketAcc::new(record.day.clone(), record.model.clone()));
             entry.add(&record, rates);
         }
     }
@@ -309,7 +341,10 @@ fn scan_source(source: &UsageSource, since: &str, until: &str, rates: &HashMap<S
             "distinctSessions": sessions.len(),
             "message": null,
         }),
-        buckets: acc.into_values().map(|b| b.into_json(source.provider)).collect(),
+        buckets: acc
+            .into_values()
+            .map(|b| b.into_json(source.provider))
+            .collect(),
     }
 }
 
@@ -365,7 +400,10 @@ impl BucketAcc {
         self.reasoning += rec.reasoning;
         self.records += 1;
         self.sessions.insert(rec.session.clone());
-        if let Some(rate) = rates.get(&rec.model).or_else(|| rates.get(&rec.model.to_lowercase())) {
+        if let Some(rate) = rates
+            .get(&rec.model)
+            .or_else(|| rates.get(&rec.model.to_lowercase()))
+        {
             self.cost += rec.input as f64 * rate.input
                 + rec.cached as f64 * rate.cache_read
                 + rec.cache_write as f64 * rate.cache_write
@@ -405,10 +443,35 @@ fn usage_record(parsed: &Value) -> Option<UsageRec> {
         .or_else(|| parsed.pointer("/message/usage"))
         .or_else(|| parsed.get("tokenUsage"))
         .or_else(|| parsed.pointer("/payload/usage"))?;
-    let input = num(usage, &["input_tokens", "inputTokens", "prompt_tokens", "uncachedInputTokens"]);
-    let cached = num(usage, &["cache_read_input_tokens", "cachedInputTokens", "cacheReadTokens"]);
-    let cache_write = num(usage, &["cache_creation_input_tokens", "cacheCreationTokens", "cacheWriteTokens"]);
-    let output = num(usage, &["output_tokens", "outputTokens", "completion_tokens"]);
+    let input = num(
+        usage,
+        &[
+            "input_tokens",
+            "inputTokens",
+            "prompt_tokens",
+            "uncachedInputTokens",
+        ],
+    );
+    let cached = num(
+        usage,
+        &[
+            "cache_read_input_tokens",
+            "cachedInputTokens",
+            "cacheReadTokens",
+        ],
+    );
+    let cache_write = num(
+        usage,
+        &[
+            "cache_creation_input_tokens",
+            "cacheCreationTokens",
+            "cacheWriteTokens",
+        ],
+    );
+    let output = num(
+        usage,
+        &["output_tokens", "outputTokens", "completion_tokens"],
+    );
     let reasoning = num(usage, &["reasoning_tokens", "reasoningTokens"]);
     if input + cached + cache_write + output + reasoning == 0 {
         return None;
@@ -419,7 +482,11 @@ fn usage_record(parsed: &Value) -> Option<UsageRec> {
         .or_else(|| parsed.get("time"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let day = if ts.len() >= 10 { ts[..10].to_string() } else { return None };
+    let day = if ts.len() >= 10 {
+        ts[..10].to_string()
+    } else {
+        return None;
+    };
     let model = parsed
         .get("model")
         .or_else(|| parsed.pointer("/message/model"))
@@ -457,12 +524,17 @@ fn num(value: &Value, keys: &[&str]) -> u64 {
 }
 
 fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
     for dirent in read.flatten() {
         let path = dirent.path();
         if path.is_dir() {
             collect_jsonl(&path, out);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("jsonl" | "json" | "ndjson")) {
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("jsonl" | "json" | "ndjson")
+        ) {
             out.push(path);
         }
     }
@@ -502,7 +574,10 @@ fn fetch_rates() -> Result<HashMap<String, ModelRate>, String> {
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client.get(LITELLM_RATES_URL).send().map_err(|e| e.to_string())?;
+    let response = client
+        .get(LITELLM_RATES_URL)
+        .send()
+        .map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err("rates unavailable".into());
     }
@@ -510,8 +585,14 @@ fn fetch_rates() -> Result<HashMap<String, ModelRate>, String> {
     let mut models = HashMap::new();
     if let Some(obj) = doc.as_object() {
         for (name, entry) in obj {
-            let input = entry.get("input_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0);
-            let output = entry.get("output_cost_per_token").and_then(Value::as_f64).unwrap_or(0.0);
+            let input = entry
+                .get("input_cost_per_token")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let output = entry
+                .get("output_cost_per_token")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             if input == 0.0 && output == 0.0 {
                 continue;
             }
@@ -520,7 +601,10 @@ fn fetch_rates() -> Result<HashMap<String, ModelRate>, String> {
                 ModelRate {
                     input,
                     output,
-                    cache_read: entry.get("cache_read_input_token_cost").and_then(Value::as_f64).unwrap_or(input),
+                    cache_read: entry
+                        .get("cache_read_input_token_cost")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(input),
                     cache_write: entry
                         .get("cache_creation_input_token_cost")
                         .and_then(Value::as_f64)
@@ -561,7 +645,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(summary["contractVersion"], 6);
-        assert!(summary["accessRequests"].as_array().unwrap().iter().any(|r| r["driver"] == "claude"));
+        assert!(summary["accessRequests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["driver"] == "claude"));
         assert!(summary["sources"].as_array().unwrap().is_empty());
     }
 
@@ -574,7 +662,15 @@ mod tests {
                 &json!({ "providerInstances": { "claude": { "driver": "claude", "usageAccess": "allowed" } } }),
             )
             .unwrap();
-        assert!(summary["sources"].as_array().unwrap().iter().any(|s| s["fingerprint"]["provider"] == "claude"));
-        assert!(!summary["accessRequests"].as_array().unwrap().iter().any(|r| r["instanceId"] == "claude"));
+        assert!(summary["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["fingerprint"]["provider"] == "claude"));
+        assert!(!summary["accessRequests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["instanceId"] == "claude"));
     }
 }

@@ -575,7 +575,10 @@ mod tests {
             }]}),
         )
         .unwrap();
-        assert_eq!(first["attachments"][0]["id"], second["attachments"][0]["id"]);
+        assert_eq!(
+            first["attachments"][0]["id"],
+            second["attachments"][0]["id"]
+        );
         assert!(path(&state, first["attachments"][0]["id"].as_str().unwrap()).is_some());
     }
 }

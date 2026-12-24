@@ -128,13 +128,17 @@ impl McpOAuth {
                 "error_description": format!("Register between 1 and {MAX_REDIRECT_URIS} redirect URIs."),
             }));
         }
-        if !redirect_uris.iter().all(|uri| parse_redirect(uri).is_some()) {
+        if !redirect_uris
+            .iter()
+            .all(|uri| parse_redirect(uri).is_some())
+        {
             return Err(json!({
                 "error": "invalid_redirect_uri",
                 "error_description": "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].",
             }));
         }
-        let peer_link = metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
+        let peer_link =
+            metadata.get("software_id").and_then(Value::as_str) == Some(MCP_PEER_LINK_SOFTWARE_ID);
         let payload = if peer_link {
             json!({ "v": 1, "n": name, "r": redirect_uris, "p": 1 })
         } else {
@@ -196,10 +200,16 @@ impl McpOAuth {
         request: &Value,
     ) -> Result<AuthorizationRequest, AuthzError> {
         let client = self
-            .parse_client_id(request.get("client_id").and_then(Value::as_str).unwrap_or(""))
+            .parse_client_id(
+                request
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
             .ok_or_else(|| {
                 AuthzError::Page(
-                    "This sign-in link names an unknown app. Start the sign-in again from it.".into(),
+                    "This sign-in link names an unknown app. Start the sign-in again from it."
+                        .into(),
                 )
             })?;
         let redirect_uri = request
@@ -216,7 +226,10 @@ impl McpOAuth {
                 "This sign-in link sends you to an address the app did not register.".into(),
             ));
         }
-        let state = request.get("state").and_then(Value::as_str).map(str::to_string);
+        let state = request
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let fail = |error: &'static str, description: &str| AuthzError::Redirect {
             error,
             description: description.into(),
@@ -302,10 +315,7 @@ impl McpOAuth {
     pub fn deny_redirect(authorization: &AuthorizationRequest) -> String {
         redirect_with(
             &authorization.redirect_uri,
-            &[
-                ("error", "access_denied"),
-                ("iss", &authorization.issuer),
-            ],
+            &[("error", "access_denied"), ("iss", &authorization.issuer)],
             authorization.state.as_deref(),
         )
     }
@@ -318,7 +328,20 @@ impl McpOAuth {
         )
     }
 
-    pub fn take_code(&self, code: &str) -> Option<(String, String, bool, String, String, String, String, u64, i64)> {
+    pub fn take_code(
+        &self,
+        code: &str,
+    ) -> Option<(
+        String,
+        String,
+        bool,
+        String,
+        String,
+        String,
+        String,
+        u64,
+        i64,
+    )> {
         let pending = self.codes.lock().unwrap().remove(code)?;
         Some((
             pending.client_id,
@@ -466,7 +489,8 @@ fn is_code_verifier(value: &str) -> bool {
 }
 
 fn redirect_with(redirect_uri: &str, params: &[(&str, &str)], state: Option<&str>) -> String {
-    let mut url = Url::parse(redirect_uri).unwrap_or_else(|_| Url::parse("http://localhost").unwrap());
+    let mut url =
+        Url::parse(redirect_uri).unwrap_or_else(|_| Url::parse("http://localhost").unwrap());
     for (k, v) in params {
         url.query_pairs_mut().append_pair(k, v);
     }
@@ -476,7 +500,10 @@ fn redirect_with(redirect_uri: &str, params: &[(&str, &str)], state: Option<&str
     url.to_string()
 }
 
-pub fn origin_from_headers(headers: &axum::http::HeaderMap, fallback_host: &str) -> (String, String) {
+pub fn origin_from_headers(
+    headers: &axum::http::HeaderMap,
+    fallback_host: &str,
+) -> (String, String) {
     let proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -487,4 +514,3 @@ pub fn origin_from_headers(headers: &axum::http::HeaderMap, fallback_host: &str)
         .unwrap_or(fallback_host);
     request_urls(host, proto)
 }
-

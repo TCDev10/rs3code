@@ -74,7 +74,10 @@ fn current_branch(cwd: &str) -> Option<String> {
     git_ok(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])
 }
 
-fn resolve_merge_base(cwd: &str, explicit: Option<&str>) -> Result<(Option<String>, String), String> {
+fn resolve_merge_base(
+    cwd: &str,
+    explicit: Option<&str>,
+) -> Result<(Option<String>, String), String> {
     let branch = current_branch(cwd);
     let base = if let Some(explicit) = explicit.filter(|s| !s.is_empty()) {
         Some(explicit.to_string())
@@ -89,8 +92,16 @@ fn resolve_merge_base(cwd: &str, explicit: Option<&str>) -> Result<(Option<Strin
             ],
         )
         .or_else(|| {
-            git_ok(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-                .map(|s| s.trim_start_matches("origin/").to_string())
+            git_ok(
+                cwd,
+                &[
+                    "symbolic-ref",
+                    "--quiet",
+                    "--short",
+                    "refs/remotes/origin/HEAD",
+                ],
+            )
+            .map(|s| s.trim_start_matches("origin/").to_string())
         })
         .or_else(|| {
             if git_ok(cwd, &["rev-parse", "--verify", "--quiet", "main"]).is_some() {
@@ -187,7 +198,10 @@ fn parse_numstat(numstat: &str, namestatus: &str) -> Vec<Value> {
             let status = parts[0];
             if status.starts_with('R') || status.starts_with('C') {
                 if parts.len() >= 3 {
-                    status_by_path.insert(parts[2].to_string(), (status.to_string(), Some(parts[1].to_string())));
+                    status_by_path.insert(
+                        parts[2].to_string(),
+                        (status.to_string(), Some(parts[1].to_string())),
+                    );
                 }
             } else {
                 status_by_path.insert(parts[1].to_string(), (status.to_string(), None));
@@ -200,8 +214,16 @@ fn parse_numstat(numstat: &str, namestatus: &str) -> Vec<Value> {
         if parts.len() < 3 {
             continue;
         }
-        let additions = if parts[0] == "-" { 0 } else { parts[0].parse::<i64>().unwrap_or(0) };
-        let deletions = if parts[1] == "-" { 0 } else { parts[1].parse::<i64>().unwrap_or(0) };
+        let additions = if parts[0] == "-" {
+            0
+        } else {
+            parts[0].parse::<i64>().unwrap_or(0)
+        };
+        let deletions = if parts[1] == "-" {
+            0
+        } else {
+            parts[1].parse::<i64>().unwrap_or(0)
+        };
         let path = parts[2].to_string();
         let (status, previous) = status_by_path
             .get(&path)
@@ -280,7 +302,11 @@ fn source(
     files: Vec<Value>,
     metadata_only: bool,
 ) -> Value {
-    let hash = sha256_hex(serde_json::to_string(&json!([diff, files])).unwrap_or_default().as_bytes());
+    let hash = sha256_hex(
+        serde_json::to_string(&json!([diff, files]))
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     let mut v = json!({
         "id": id,
         "kind": kind,
@@ -324,9 +350,15 @@ fn get_diff_preview(state: &AppState, payload: &Value) -> Result<Value, String> 
             return Err("Review source selectors must agree.".into());
         }
     }
-    let file_kind = file.and_then(|f| f.get("sourceKind")).and_then(Value::as_str);
+    let file_kind = file
+        .and_then(|f| f.get("sourceKind"))
+        .and_then(Value::as_str);
     let commit_sha = payload.get("commitSha").and_then(Value::as_str);
-    let limit = if file.is_some() { FILE_PATCH_LIMIT } else { PATCH_LIMIT };
+    let limit = if file.is_some() {
+        FILE_PATCH_LIMIT
+    } else {
+        PATCH_LIMIT
+    };
     let path_args: Vec<String> = file
         .map(|f| {
             let mut paths = vec![format!(
@@ -419,7 +451,8 @@ fn get_diff_preview(state: &AppState, payload: &Value) -> Result<Value, String> 
                 }
             }
         }
-        let numstat = git(&root, &["diff", "--numstat", "--find-renames", "HEAD"]).unwrap_or_default();
+        let numstat =
+            git(&root, &["diff", "--numstat", "--find-renames", "HEAD"]).unwrap_or_default();
         let namestatus =
             git(&root, &["diff", "--name-status", "--find-renames", "HEAD"]).unwrap_or_default();
         let mut files = parse_numstat(&numstat, &namestatus);
@@ -462,7 +495,12 @@ fn get_diff_preview(state: &AppState, payload: &Value) -> Result<Value, String> 
             let patch = run_diff(&root, ignore_ws, &extra).unwrap_or_default();
             let numstat = git(
                 &root,
-                &["diff", "--numstat", "--find-renames", &format!("{merge_base}...HEAD")],
+                &[
+                    "diff",
+                    "--numstat",
+                    "--find-renames",
+                    &format!("{merge_base}...HEAD"),
+                ],
             )
             .unwrap_or_default();
             let namestatus = git(
@@ -515,7 +553,10 @@ fn get_diff_file_contents(state: &AppState, payload: &Value) -> Result<Value, St
         .get("sourceKind")
         .and_then(Value::as_str)
         .ok_or_else(|| "sourceKind is required".to_string())?;
-    let change_type = payload.get("changeType").and_then(Value::as_str).unwrap_or("change");
+    let change_type = payload
+        .get("changeType")
+        .and_then(Value::as_str)
+        .unwrap_or("change");
     let old_path = payload.get("oldPath").and_then(Value::as_str).unwrap_or("");
     let new_path = payload.get("newPath").and_then(Value::as_str).unwrap_or("");
     let base_ref = payload.get("baseRef").and_then(Value::as_str);
@@ -526,7 +567,8 @@ fn get_diff_file_contents(state: &AppState, payload: &Value) -> Result<Value, St
         let parent = git(&root, &["rev-parse", &format!("{sha}^")])
             .unwrap_or_else(|_| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into());
         if let Some(base) = base_ref {
-            if base != parent && git_ok(&root, &["rev-parse", base]).as_deref() != Some(parent.as_str())
+            if base != parent
+                && git_ok(&root, &["rev-parse", base]).as_deref() != Some(parent.as_str())
             {
                 return Err("Selected commit changed. Refresh the comparison.".into());
             }
@@ -609,14 +651,7 @@ mod tests {
         let db = Database::open(&home).unwrap();
         let auth = Auth::load(&home, None).unwrap();
         let settings = SettingsStore::load(&home).unwrap();
-        AppState::new(
-            Bootstrap::from_env(),
-            home,
-            db,
-            auth,
-            settings,
-            None,
-        )
+        AppState::new(Bootstrap::from_env(), home, db, auth, settings, None)
     }
 
     // Tiny temp dir helper so tests do not need an extra crate.
@@ -665,7 +700,10 @@ mod tests {
         let sources = result["sources"].as_array().unwrap();
         assert!(sources.iter().any(|s| s["kind"] == "working-tree"));
         assert!(sources.iter().any(|s| s["kind"] == "branch-range"));
-        let working = sources.iter().find(|s| s["kind"] == "working-tree").unwrap();
+        let working = sources
+            .iter()
+            .find(|s| s["kind"] == "working-tree")
+            .unwrap();
         assert!(working["diff"].as_str().unwrap().contains("README.md"));
     }
 
@@ -693,7 +731,8 @@ mod tests {
     fn non_repo_preview_is_empty() {
         let dir = tempdir();
         let state = test_state();
-        let err = get_diff_preview(&state, &json!({ "cwd": dir.path().to_string_lossy() })).unwrap_err();
+        let err =
+            get_diff_preview(&state, &json!({ "cwd": dir.path().to_string_lossy() })).unwrap_err();
         assert!(err.contains("workspace root"));
     }
 }

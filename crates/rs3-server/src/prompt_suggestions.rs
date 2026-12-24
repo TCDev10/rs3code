@@ -88,7 +88,10 @@ pub fn sample_after_completed_turn(state: Arc<AppState>, thread_id: String, run_
         let Some(projection) = state.db.thread_projection(&thread_id) else {
             return;
         };
-        let messages = projection["messages"].as_array().cloned().unwrap_or_default();
+        let messages = projection["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let text_for = |role: &str| {
             messages
                 .iter()

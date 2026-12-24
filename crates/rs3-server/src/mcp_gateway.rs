@@ -2,8 +2,8 @@
 
 use crate::auth::now_ms;
 use crate::integrations::{
-    fail_tagged, json_status, now_iso, read_body, setting_bool, sha256_b64, turn_item, write_secret,
-    GatewayBinding, PendingMcpSignIn, RpcError,
+    fail_tagged, json_status, now_iso, read_body, setting_bool, sha256_b64, turn_item,
+    write_secret, GatewayBinding, PendingMcpSignIn, RpcError,
 };
 use crate::state::AppState;
 use axum::body::Bytes;
@@ -67,7 +67,10 @@ fn find_t3_mcp_app(value: &Value, depth: u8) -> Option<(String, String)> {
         }
         return None;
     }
-    if let Some(nested) = value.get("structuredContent").or_else(|| value.get("content")) {
+    if let Some(nested) = value
+        .get("structuredContent")
+        .or_else(|| value.get("content"))
+    {
         if let Some(app) = find_t3_mcp_app(nested, depth + 1) {
             return Some(app);
         }
@@ -104,8 +107,13 @@ fn mcp_app_from_item(item: &Value) -> Option<(String, String)> {
     }
 }
 
-fn resolve_app(state: &AppState, thread_id: &str, item_id: &str) -> Result<(Value, String, String), RpcError> {
-    let body = turn_item(state, thread_id, item_id).ok_or_else(|| app_error(thread_id, "request-failed"))?;
+fn resolve_app(
+    state: &AppState,
+    thread_id: &str,
+    item_id: &str,
+) -> Result<(Value, String, String), RpcError> {
+    let body = turn_item(state, thread_id, item_id)
+        .ok_or_else(|| app_error(thread_id, "request-failed"))?;
     let item = body.get("item").cloned().unwrap_or(Value::Null);
     if item.is_null() {
         return Err(app_error(thread_id, "not-an-app"));
@@ -113,13 +121,21 @@ fn resolve_app(state: &AppState, thread_id: &str, item_id: &str) -> Result<(Valu
     let Some((server, tool)) = mcp_app_from_item(&item) else {
         return Err(app_error(thread_id, "not-an-app"));
     };
-    if item.get("providerThreadId").map(|v| v.is_null()).unwrap_or(true) {
+    if item
+        .get("providerThreadId")
+        .map(|v| v.is_null())
+        .unwrap_or(true)
+    {
         return Err(app_error(thread_id, "not-an-app"));
     }
     Ok((item, server, tool))
 }
 
-fn session_running(state: &AppState, thread_id: &str, provider_thread_id: &str) -> Result<(), RpcError> {
+fn session_running(
+    state: &AppState,
+    thread_id: &str,
+    provider_thread_id: &str,
+) -> Result<(), RpcError> {
     let projection = state
         .db
         .thread_projection(thread_id)
@@ -172,7 +188,10 @@ pub fn app_tool_info(state: &AppState, input: &Value) -> Result<Value, RpcError>
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
     let name = input.get("name").and_then(Value::as_str).unwrap_or("");
     let (item, _server, _tool) = resolve_app(state, thread_id, item_id)?;
-    let provider_thread = item.get("providerThreadId").and_then(Value::as_str).unwrap_or("");
+    let provider_thread = item
+        .get("providerThreadId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     session_running(state, thread_id, provider_thread)?;
     let _ = name;
     Err(app_error(thread_id, "provider-unsupported"))
@@ -182,7 +201,10 @@ pub fn app_call_tool(state: &AppState, input: &Value) -> Result<Value, RpcError>
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
     let (item, _, _) = resolve_app(state, thread_id, item_id)?;
-    let provider_thread = item.get("providerThreadId").and_then(Value::as_str).unwrap_or("");
+    let provider_thread = item
+        .get("providerThreadId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     session_running(state, thread_id, provider_thread)?;
     Err(app_error(thread_id, "provider-unsupported"))
 }
@@ -191,7 +213,10 @@ pub fn app_read_resource(state: &AppState, input: &Value) -> Result<Value, RpcEr
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
     let (item, _, _) = resolve_app(state, thread_id, item_id)?;
-    let provider_thread = item.get("providerThreadId").and_then(Value::as_str).unwrap_or("");
+    let provider_thread = item
+        .get("providerThreadId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     session_running(state, thread_id, provider_thread)?;
     Err(app_error(thread_id, "provider-unsupported"))
 }
@@ -209,7 +234,10 @@ fn descends_from(state: &AppState, thread_id: &str, ancestor: &str) -> bool {
         current = state.db.thread_payload(&id).and_then(|t| {
             let lineage = t.get("lineage")?;
             if lineage.get("relationshipToParent").and_then(Value::as_str) == Some("fork") {
-                lineage.get("parentThreadId").and_then(Value::as_str).map(str::to_string)
+                lineage
+                    .get("parentThreadId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
             } else {
                 None
             }
@@ -237,7 +265,13 @@ pub fn app_update_context(state: &AppState, input: &Value) -> Result<Value, RpcE
             {
                 return Err(app_error(thread_id, "unsupported-content"));
             }
-            texts.push(block.get("text").and_then(Value::as_str).unwrap_or("").to_string());
+            texts.push(
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
         }
     }
     if let Some(structured) = input.get("structuredContent") {
@@ -293,7 +327,10 @@ fn transport_of(cfg: &Value) -> &Value {
 
 fn summary_of(transport: &Value) -> String {
     if transport.get("type").and_then(Value::as_str) == Some("stdio") {
-        let cmd = transport.get("command").and_then(Value::as_str).unwrap_or("");
+        let cmd = transport
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let args = transport
             .get("args")
             .and_then(Value::as_array)
@@ -310,7 +347,11 @@ fn summary_of(transport: &Value) -> String {
             format!("{cmd} {args}")
         }
     } else {
-        transport.get("url").and_then(Value::as_str).unwrap_or("").to_string()
+        transport
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     }
 }
 
@@ -322,7 +363,8 @@ fn credential_ok(url: &str) -> bool {
         return false;
     }
     parsed.scheme() == "https"
-        || (parsed.scheme() == "http" && crate::integrations::is_loopback_host(parsed.host_str().unwrap_or("")))
+        || (parsed.scheme() == "http"
+            && crate::integrations::is_loopback_host(parsed.host_str().unwrap_or("")))
 }
 
 fn oauth_secret_name(name: &str, url: &str) -> String {
@@ -376,7 +418,11 @@ pub async fn servers(state: &AppState) -> Result<Value, RpcError> {
         .current()
         .get("disabledAgentMcpServers")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let mut servers = Vec::new();
     for (name, cfg) in configured_servers(state) {
@@ -398,7 +444,10 @@ pub async fn servers(state: &AppState) -> Result<Value, RpcError> {
         let holds = http && holds_token(state, &name, url);
         let sign_in = if holds {
             "signed-in"
-        } else if !http || unavailable == Some("runs-locally") || unavailable == Some("insecure-address") {
+        } else if !http
+            || unavailable == Some("runs-locally")
+            || unavailable == Some("insecure-address")
+        {
             "no-sign-in"
         } else {
             probe_sign_in(state, url).await
@@ -425,7 +474,11 @@ pub async fn server_icons(state: &AppState) -> Result<Value, RpcError> {
         }
         let url = transport.get("url").and_then(Value::as_str).unwrap_or("");
         if let Ok(parsed) = reqwest::Url::parse(url) {
-            let favicon = format!("{}://{}/favicon.ico", parsed.scheme(), parsed.host_str().unwrap_or(""));
+            let favicon = format!(
+                "{}://{}/favicon.ico",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or("")
+            );
             if let Ok(res) = state.integrations.http.get(&favicon).send().await {
                 if res.status().is_success() {
                     if let Ok(bytes) = res.bytes().await {
@@ -442,33 +495,49 @@ pub async fn server_icons(state: &AppState) -> Result<Value, RpcError> {
 }
 
 fn find_server(state: &AppState, name: &str) -> Option<(String, String)> {
-    configured_servers(state).into_iter().find(|(n, _)| n == name).and_then(|(n, cfg)| {
-        let transport = transport_of(&cfg);
-        transport
-            .get("url")
-            .and_then(Value::as_str)
-            .map(|url| (n, url.to_string()))
-    })
+    configured_servers(state)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .and_then(|(n, cfg)| {
+            let transport = transport_of(&cfg);
+            transport
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|url| (n, url.to_string()))
+        })
 }
 
 pub async fn sign_in_start(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let name = input.get("server").and_then(Value::as_str).unwrap_or("");
     if !setting_bool(state, "mcpGatewayEnabled") {
-        return Err(sign_in_error(name, "Turn on Labs → MCP gateway to sign servers in here."));
+        return Err(sign_in_error(
+            name,
+            "Turn on Labs → MCP gateway to sign servers in here.",
+        ));
     }
     let Some((_, url)) = find_server(state, name) else {
-        return Err(sign_in_error(name, format!("{name} isn't one of this environment's servers.")));
+        return Err(sign_in_error(
+            name,
+            format!("{name} isn't one of this environment's servers."),
+        ));
     };
     if !credential_ok(&url) {
-        return Err(sign_in_error(name, format!("T3 Code can't sign {name} in for the gateway.")));
+        return Err(sign_in_error(
+            name,
+            format!("T3 Code can't sign {name} in for the gateway."),
+        ));
     }
-    let parsed = reqwest::Url::parse(&url).map_err(|_| sign_in_error(name, format!("{name} doesn't offer an OAuth sign-in.")))?;
+    let parsed = reqwest::Url::parse(&url)
+        .map_err(|_| sign_in_error(name, format!("{name} doesn't offer an OAuth sign-in.")))?;
     let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
     let meta_url = format!("{origin}/.well-known/oauth-authorization-server");
     let meta: Value = match state.integrations.http.get(&meta_url).send().await {
         Ok(res) if res.status().is_success() => res.json().await.unwrap_or(Value::Null),
         _ => {
-            return Err(sign_in_error(name, format!("{name} doesn't offer an OAuth sign-in.")));
+            return Err(sign_in_error(
+                name,
+                format!("{name} doesn't offer an OAuth sign-in."),
+            ));
         }
     };
     let authorization = meta
@@ -480,7 +549,11 @@ pub async fn sign_in_start(state: &AppState, input: &Value) -> Result<Value, Rpc
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let issuer = meta.get("issuer").and_then(Value::as_str).unwrap_or(&origin).to_string();
+    let issuer = meta
+        .get("issuer")
+        .and_then(Value::as_str)
+        .unwrap_or(&origin)
+        .to_string();
     let verifier = crate::integrations::random_b64(32);
     let challenge = sha256_b64(&verifier);
     let port = 20_000 + (rand::random::<u16>() % 40_000);
@@ -511,7 +584,10 @@ pub async fn sign_in_start(state: &AppState, input: &Value) -> Result<Value, Rpc
 
 pub async fn sign_in_complete(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let name = input.get("server").and_then(Value::as_str).unwrap_or("");
-    let callback = input.get("callbackUrl").and_then(Value::as_str).unwrap_or("");
+    let callback = input
+        .get("callbackUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let pending = state
         .integrations
         .oauth_pending
@@ -520,9 +596,13 @@ pub async fn sign_in_complete(state: &AppState, input: &Value) -> Result<Value, 
         .remove(name)
         .ok_or_else(|| sign_in_error(name, format!("Start the sign-in to {name} again.")))?;
     if now_ms() - pending.started_at_ms > 10 * 60 * 1000 {
-        return Err(sign_in_error(name, format!("Start the sign-in to {name} again.")));
+        return Err(sign_in_error(
+            name,
+            format!("Start the sign-in to {name} again."),
+        ));
     }
-    let parsed = reqwest::Url::parse(callback).map_err(|_| sign_in_error(name, "The callback address was not valid."))?;
+    let parsed = reqwest::Url::parse(callback)
+        .map_err(|_| sign_in_error(name, "The callback address was not valid."))?;
     let code = parsed
         .query_pairs()
         .find(|(k, _)| k == "code")
@@ -558,27 +638,44 @@ pub async fn sign_in_complete(state: &AppState, input: &Value) -> Result<Value, 
         "issuer": pending.issuer,
         "url": pending.url,
     });
-    write_secret(state, &oauth_secret_name(name, &pending.url), stored.to_string().as_bytes())
-        .map_err(|_| sign_in_error(name, format!("Couldn't save the sign-in to {name}.")))?;
+    write_secret(
+        state,
+        &oauth_secret_name(name, &pending.url),
+        stored.to_string().as_bytes(),
+    )
+    .map_err(|_| sign_in_error(name, format!("Couldn't save the sign-in to {name}.")))?;
     Ok(json!({ "signedInAt": now_iso() }))
 }
 
 pub fn sign_out(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let name = input.get("server").and_then(Value::as_str).unwrap_or("");
     let Some((_, url)) = find_server(state, name) else {
-        return Err(sign_in_error(name, format!("{name} isn't one of this environment's servers.")));
+        return Err(sign_in_error(
+            name,
+            format!("{name} isn't one of this environment's servers."),
+        ));
     };
     crate::integrations::remove_secret(state, &oauth_secret_name(name, &url));
     Ok(Value::Null)
 }
 
-fn resolve_mcp_session(state: &AppState, bearer: &str) -> Option<crate::integrations::McpProviderSession> {
+fn resolve_mcp_session(
+    state: &AppState,
+    bearer: &str,
+) -> Option<crate::integrations::McpProviderSession> {
     let hash = sha256_b64(bearer);
     let sessions = state.integrations.mcp_sessions.lock().unwrap();
-    sessions.get(&hash).cloned().filter(|s| s.expires_at_ms > now_ms())
+    sessions
+        .get(&hash)
+        .cloned()
+        .filter(|s| s.expires_at_ms > now_ms())
 }
 
-pub fn issue_provider_credential(state: &AppState, thread_id: &str, provider_session_id: &str) -> String {
+pub fn issue_provider_credential(
+    state: &AppState,
+    thread_id: &str,
+    provider_session_id: &str,
+) -> String {
     let token = crate::integrations::random_b64(32);
     let hash = sha256_b64(&token);
     state.integrations.mcp_sessions.lock().unwrap().insert(
@@ -613,7 +710,9 @@ pub fn issue_provider_credential(state: &AppState, thread_id: &str, provider_ses
 fn routed_url(state: &AppState, bearer: &str, name: &str) -> Option<String> {
     let hash = sha256_b64(bearer);
     let gateway = state.integrations.gateway.lock().unwrap();
-    gateway.get(&hash).and_then(|binding| binding.servers.get(name).cloned())
+    gateway
+        .get(&hash)
+        .and_then(|binding| binding.servers.get(name).cloned())
 }
 
 pub async fn relay(state: Arc<AppState>, req: Request) -> Response {
@@ -626,10 +725,15 @@ pub async fn relay(state: Arc<AppState>, req: Request) -> Response {
     if name.is_empty() || name.contains('/') {
         return crate::integrations::empty_status(StatusCode::NOT_FOUND);
     }
-    if method != axum::http::Method::POST && method != axum::http::Method::GET && method != axum::http::Method::DELETE {
+    if method != axum::http::Method::POST
+        && method != axum::http::Method::GET
+        && method != axum::http::Method::DELETE
+    {
         let mut res = crate::integrations::empty_status(StatusCode::METHOD_NOT_ALLOWED);
-        res.headers_mut()
-            .insert(axum::http::header::ALLOW, HeaderValue::from_static("GET, POST, DELETE"));
+        res.headers_mut().insert(
+            axum::http::header::ALLOW,
+            HeaderValue::from_static("GET, POST, DELETE"),
+        );
         return res;
     }
     let bearer = crate::integrations::bearer(&headers).unwrap_or_default();
@@ -661,7 +765,11 @@ pub async fn relay(state: Arc<AppState>, req: Request) -> Response {
     }
     let token = crate::integrations::read_secret(&state, &oauth_secret_name(name, &url))
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("accessToken").and_then(Value::as_str).map(str::to_string));
+        .and_then(|v| {
+            v.get("accessToken")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
     let Some(token) = token else {
         return json_status(
             StatusCode::UNAUTHORIZED,
@@ -692,7 +800,8 @@ pub async fn relay(state: Arc<AppState>, req: Request) -> Response {
                     json!({ "error": "mcp_upstream_redirect", "message": format!("{name} answered with a redirect.") }),
                 );
             }
-            let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let content_type = upstream
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -702,7 +811,8 @@ pub async fn relay(state: Arc<AppState>, req: Request) -> Response {
             let bytes = upstream.bytes().await.unwrap_or_default();
             let mut res = (status, Bytes::from(bytes.to_vec())).into_response();
             if let Ok(v) = HeaderValue::from_str(&content_type) {
-                res.headers_mut().insert(axum::http::header::CONTENT_TYPE, v);
+                res.headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, v);
             }
             res.headers_mut().insert(
                 axum::http::header::CACHE_CONTROL,

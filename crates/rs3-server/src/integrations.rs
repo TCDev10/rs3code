@@ -177,7 +177,9 @@ async fn dispatch(state: &AppState, method: &str, payload: Value) -> Result<Valu
         "workflows.getDefinition" => crate::workflows::get_definition(state),
         "workflows.saveDefinition" => crate::workflows::save_definition(state, &payload),
         "workflows.deleteDefinition" => crate::workflows::delete_definition(state, &payload),
-        other => Err(RpcError::Defect(format!("{other} is not implemented by the Rust server yet"))),
+        other => Err(RpcError::Defect(format!(
+            "{other} is not implemented by the Rust server yet"
+        ))),
     }
 }
 
@@ -282,7 +284,9 @@ pub fn percent_encode(input: &str) -> String {
 
 pub fn sse_response(rx: mpsc::UnboundedReceiver<String>) -> Response {
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<_, std::io::Error>(chunk), rx))
     });
     let mut res = Response::new(Body::from_stream(stream));
     res.headers_mut().insert(
@@ -347,7 +351,10 @@ pub fn hmac_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 pub fn sha256_b64(input: &str) -> String {
@@ -420,7 +427,11 @@ pub fn turn_item(state: &AppState, thread_id: &str, item_id: &str) -> Option<Val
     Some(json!({ "item": item }))
 }
 
-pub fn save_thread_payload(state: &AppState, thread_id: &str, thread: &Value) -> Result<(), String> {
+pub fn save_thread_payload(
+    state: &AppState,
+    thread_id: &str,
+    thread: &Value,
+) -> Result<(), String> {
     state.db.with_conn(|conn| {
         conn.execute(
             "UPDATE orchestration_v2_projection_threads SET payload_json = ?2, updated_at = ?3, title = ?4 WHERE thread_id = ?1",
@@ -442,7 +453,10 @@ pub fn save_thread_payload(state: &AppState, thread_id: &str, thread: &Value) ->
         ));
     }
     if let Some(shell) = state.db.thread_shell(thread_id) {
-        let archived = shell.get("archivedAt").map(|v| !v.is_null()).unwrap_or(false);
+        let archived = shell
+            .get("archivedAt")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
         let _ = state.shell_changes.send(json!({
             "kind": "thread.updated",
             "sequence": state.db.max_sequence(),
@@ -547,11 +561,14 @@ pub fn is_tailnet_host(host: &str) -> bool {
 }
 
 pub fn origin_of(url: &str) -> Result<String, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "That address is not an http or https address.".to_string())?;
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| "That address is not an http or https address.".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("That address is not an http or https address.".into());
     }
-    if parsed.scheme() == "http" && !is_loopback_host(parsed.host_str().unwrap_or("")) && !is_tailnet_host(parsed.host_str().unwrap_or(""))
+    if parsed.scheme() == "http"
+        && !is_loopback_host(parsed.host_str().unwrap_or(""))
+        && !is_tailnet_host(parsed.host_str().unwrap_or(""))
     {
         return Err(format!(
             "{} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.",
@@ -571,5 +588,7 @@ pub fn hostname_label(state: &AppState) -> String {
 }
 
 pub fn touch_path_ok(path: &Path) -> bool {
-    !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
 }

@@ -40,7 +40,9 @@ pub fn run(cwd: Option<&str>, program: &str, args: &[&str]) -> Result<String, St
 }
 
 pub fn run_ok(cwd: Option<&str>, program: &str, args: &[&str]) -> Option<String> {
-    run(cwd, program, args).ok().map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+    run(cwd, program, args)
+        .ok()
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
 }
 
 pub fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
@@ -325,7 +327,17 @@ pub fn classify_changed_file(path: &str) -> &'static str {
     if lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.starts_with("test_")
-        || in_dir(&["__tests__", "__test__", "cypress", "e2e", "evals", "spec", "specs", "test", "tests"])
+        || in_dir(&[
+            "__tests__",
+            "__test__",
+            "cypress",
+            "e2e",
+            "evals",
+            "spec",
+            "specs",
+            "test",
+            "tests",
+        ])
     {
         return "tests";
     }

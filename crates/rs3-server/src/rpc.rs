@@ -62,14 +62,31 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, owner: Strin
                 }
                 "Request" => {
                     let Some(id) = request_id(&m) else { continue };
-                    let method = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+                    let method = m
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
                     if method == "secrets.answerRequest" || method == "server.checkSecretSource" {
                         eprintln!("[rs3-server] rpc request {}: {method}", id.0);
                     } else {
-                        eprintln!("[rs3-server] rpc request {}: {method} {}", id.0, payload.to_string().chars().take(300).collect::<String>());
+                        eprintln!(
+                            "[rs3-server] rpc request {}: {method} {}",
+                            id.0,
+                            payload.to_string().chars().take(300).collect::<String>()
+                        );
                     }
-                    handle_request(&state, &tx, &mut streams, id, &owner, &method, payload, &owner);
+                    handle_request(
+                        &state,
+                        &tx,
+                        &mut streams,
+                        id,
+                        &owner,
+                        &method,
+                        payload,
+                        &owner,
+                    );
                 }
                 _ => {}
             }
@@ -91,8 +108,11 @@ fn request_id(m: &Value) -> Option<ReqId> {
 }
 
 pub(crate) fn failure(id: &ReqId, error: Value) -> Out {
-    Out::Text(json!({"_tag":"Exit","requestId":id.json(),
-        "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]}}).to_string())
+    Out::Text(
+        json!({"_tag":"Exit","requestId":id.json(),
+        "exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":error}]}})
+        .to_string(),
+    )
 }
 
 pub(crate) fn fail(id: &ReqId, error: Value) -> Out {
@@ -118,7 +138,16 @@ fn handle_request(
 ) {
     if crate::server_core::handles(method) {
         let rpc_client_id = id.0.clone();
-        crate::server_core::handle(state, tx, streams, id, method, payload, session_id, &rpc_client_id);
+        crate::server_core::handle(
+            state,
+            tx,
+            streams,
+            id,
+            method,
+            payload,
+            session_id,
+            &rpc_client_id,
+        );
         return;
     }
     if crate::git_dispatch::is_git_method(method) {
@@ -127,13 +156,21 @@ fn handle_request(
     }
     match method {
         "server.probe" => {
-            let _ = tx.send(success(&id, json!({ "serverTime": iso(crate::auth::now_ms()) })));
+            let _ = tx.send(success(
+                &id,
+                json!({ "serverTime": iso(crate::auth::now_ms()) }),
+            ));
         }
         "server.getConfig" => {
             crate::claude::Claude::ensure_probed(state);
             let (state, tx, id) = (state.clone(), tx.clone(), id.clone());
             tokio::spawn(async move {
-                if state.providers.try_snapshots().map(|s| s.is_empty()).unwrap_or(true) {
+                if state
+                    .providers
+                    .try_snapshots()
+                    .map(|s| s.is_empty())
+                    .unwrap_or(true)
+                {
                     state.providers.refresh_all(&state).await;
                 }
                 let _ = tx.send(success(&id, state.server_config()));
@@ -148,7 +185,7 @@ fn handle_request(
             let _ = tx.send(success(&id, settings));
         }
         "orchestration.subscribeShell" => {
-            crate::orchestration_shell::subscribe(state,tx,streams,id,payload);
+            crate::orchestration_shell::subscribe(state, tx, streams, id, payload);
         }
         "subscribeServerConfig" => {
             crate::claude::Claude::ensure_probed(state);
@@ -163,7 +200,12 @@ fn handle_request(
             let mut keybindings = state.core.keybindings.changes.subscribe();
             let (state, tx2, id2) = (state.clone(), tx.clone(), id.clone());
             let handle = tokio::spawn(async move {
-                if state.providers.try_snapshots().map(|s| s.is_empty()).unwrap_or(true) {
+                if state
+                    .providers
+                    .try_snapshots()
+                    .map(|s| s.is_empty())
+                    .unwrap_or(true)
+                {
                     state.providers.refresh_all(&state).await;
                     let event = json!({"version":1,"type":"providerStatuses","payload":{"providers":state.server_config()["providers"]}});
                     if tx2.send(chunk(&id2, vec![event])).is_err() {
@@ -229,8 +271,12 @@ fn handle_request(
                 let workspace = crate::claude::refresh_live(&state, &payload).await;
                 let mut result = crate::codex_catalog::refresh(&state, &payload).await;
                 if let Some((instance, fields)) = workspace {
-                    if let Some(providers) = result.get_mut("providers").and_then(Value::as_array_mut) {
-                        if let Some(provider) = providers.iter_mut().find(|p| p["instanceId"] == instance) {
+                    if let Some(providers) =
+                        result.get_mut("providers").and_then(Value::as_array_mut)
+                    {
+                        if let Some(provider) =
+                            providers.iter_mut().find(|p| p["instanceId"] == instance)
+                        {
                             if let Some(obj) = provider.as_object_mut() {
                                 for (key, value) in fields.as_object().into_iter().flatten() {
                                     obj.insert(key.clone(), value.clone());
@@ -246,7 +292,10 @@ fn handle_request(
             crate::claude::attachment_rpc(state, tx, id, method, payload)
         }
         "provider.consumeResetCredit" => {
-            let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if crate::claude::is_claude_instance(state, instance_id) {
                 crate::claude::reset_credit_rpc(state, tx, id, payload);
             } else {
@@ -254,7 +303,10 @@ fn handle_request(
             }
         }
         method if method.starts_with("provider.auth.") => {
-            let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if crate::claude::is_claude_instance(state, instance_id) {
                 if let Some(handle) = crate::claude::auth_rpc(
                     state,
@@ -270,10 +322,29 @@ fn handle_request(
                 dispatch_provider_rpc(state, tx, streams, id, method, payload, owner);
             }
         }
-        method if crate::preview::handle_rpc(state, tx, streams, id.clone(), method, payload.clone()) => {}
-        method if crate::devices::handle_rpc(state, tx, streams, id.clone(), method, payload.clone()) => {}
+        method
+            if crate::preview::handle_rpc(
+                state,
+                tx,
+                streams,
+                id.clone(),
+                method,
+                payload.clone(),
+            ) => {}
+        method
+            if crate::devices::handle_rpc(
+                state,
+                tx,
+                streams,
+                id.clone(),
+                method,
+                payload.clone(),
+            ) => {}
         "filesystem.browse" => {
-            let partial = payload.get("partialPath").and_then(Value::as_str).unwrap_or("~");
+            let partial = payload
+                .get("partialPath")
+                .and_then(Value::as_str)
+                .unwrap_or("~");
             match browse_filesystem(partial, payload.get("cwd").and_then(Value::as_str)) {
                 Ok(v) => {
                     let _ = tx.send(success(&id, v));
@@ -299,7 +370,10 @@ fn handle_request(
                         "title": "No project",
                         "workspaceRoot": root_str,
                     });
-                    match state.db.mutate_project(&mutation, &crate::auth::iso(crate::auth::now_ms())) {
+                    match state
+                        .db
+                        .mutate_project(&mutation, &crate::auth::iso(crate::auth::now_ms()))
+                    {
                         Ok((sequence, _)) => {
                             if let Some(project) = state.db.project(&new_id) {
                                 let _ = state.shell_changes.send(json!({
@@ -319,33 +393,46 @@ fn handle_request(
         }
         "projects.readFile" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-            let rel = payload.get("relativePath").and_then(Value::as_str).unwrap_or("");
+            let rel = payload
+                .get("relativePath")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let allow_missing = payload.get("allowMissing").and_then(Value::as_bool) == Some(true);
             let path = {
                 let rp = std::path::Path::new(rel);
-                if rp.is_absolute() { rp.to_path_buf() } else { std::path::Path::new(cwd).join(rp) }
+                if rp.is_absolute() {
+                    rp.to_path_buf()
+                } else {
+                    std::path::Path::new(cwd).join(rp)
+                }
             };
             const MAX: usize = 1024 * 1024;
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     let truncated = bytes.len() > MAX;
                     let slice = if truncated { &bytes[..MAX] } else { &bytes[..] };
-                    let _ = tx.send(success(&id, json!({
-                        "relativePath": rel,
-                        "contents": String::from_utf8_lossy(slice),
-                        "byteLength": bytes.len(),
-                        "truncated": truncated,
-                        "exists": true,
-                    })));
+                    let _ = tx.send(success(
+                        &id,
+                        json!({
+                            "relativePath": rel,
+                            "contents": String::from_utf8_lossy(slice),
+                            "byteLength": bytes.len(),
+                            "truncated": truncated,
+                            "exists": true,
+                        }),
+                    ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {
-                    let _ = tx.send(success(&id, json!({
-                        "relativePath": rel,
-                        "contents": "",
-                        "byteLength": 0,
-                        "truncated": false,
-                        "exists": false,
-                    })));
+                    let _ = tx.send(success(
+                        &id,
+                        json!({
+                            "relativePath": rel,
+                            "contents": "",
+                            "byteLength": 0,
+                            "truncated": false,
+                            "exists": false,
+                        }),
+                    ));
                 }
                 Err(e) => {
                     let _ = tx.send(defect(&id, format!("cannot read {}: {e}", path.display())));
@@ -353,7 +440,10 @@ fn handle_request(
             }
         }
         "server.getProviderRuntimeModeLimits" => {
-            let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let limits = if crate::claude::is_claude_instance(state, instance_id) {
                 crate::claude::runtime_mode_limits(state, &payload)
             } else {
@@ -362,7 +452,10 @@ fn handle_request(
             let _ = tx.send(success(&id, limits));
         }
         "scheduledTasks.subscribe" => {
-            let _ = tx.send(chunk(&id, vec![crate::scheduled_tasks::list_snapshot(state)]));
+            let _ = tx.send(chunk(
+                &id,
+                vec![crate::scheduled_tasks::list_snapshot(state)],
+            ));
             let mut changes = state.scheduled_changes.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
@@ -382,8 +475,15 @@ fn handle_request(
             streams.insert(id, handle);
         }
         "orchestration.subscribePromptSuggestion" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
-            let _ = tx.send(chunk(&id, vec![state.prompt_suggestions.payload(state, &thread_id)]));
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let _ = tx.send(chunk(
+                &id,
+                vec![state.prompt_suggestions.payload(state, &thread_id)],
+            ));
             let mut changes = state.prompt_suggestions.changes.subscribe();
             let state2 = state.clone();
             let tx2 = tx.clone();
@@ -434,7 +534,10 @@ fn handle_request(
                     let _ = tx.send(defect(&id, message));
                 }
                 None => {
-                    let _ = tx.send(defect(&id, format!("{method} is not implemented by the Rust server yet")));
+                    let _ = tx.send(defect(
+                        &id,
+                        format!("{method} is not implemented by the Rust server yet"),
+                    ));
                 }
             }
         }
@@ -459,7 +562,11 @@ fn handle_request(
             let configured: Vec<String> = payload
                 .get("configuredUrls")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
                 .unwrap_or_default();
             let state2 = state.clone();
             let tx2 = tx.clone();
@@ -484,7 +591,10 @@ fn handle_request(
             streams.insert(id, handle);
         }
         "subscribeTerminalMetadata" => {
-            let _ = tx.send(chunk(&id, vec![crate::terminal::metadata_snapshot(&state.terminals)]));
+            let _ = tx.send(chunk(
+                &id,
+                vec![crate::terminal::metadata_snapshot(&state.terminals)],
+            ));
             let mut meta = state.terminals.metadata.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
@@ -514,7 +624,9 @@ fn handle_request(
         "terminal.attach" | "terminal.observe" => {
             let terminals = state.terminals.clone();
             let mut events = terminals.events.subscribe();
-            let opened = if method == "terminal.attach" || crate::terminal::get(&terminals, &payload).is_none() {
+            let opened = if method == "terminal.attach"
+                || crate::terminal::get(&terminals, &payload).is_none()
+            {
                 crate::terminal::open(&terminals, &payload)
             } else {
                 crate::terminal::get(&terminals, &payload)
@@ -523,24 +635,41 @@ fn handle_request(
             };
             match opened {
                 Ok(snap) => {
-                    let _ = tx.send(chunk(&id, vec![json!({ "type": "snapshot", "snapshot": snap })]));
-                    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
-                    let terminal_id = payload.get("terminalId").and_then(Value::as_str).unwrap_or("default").to_string();
+                    let _ = tx.send(chunk(
+                        &id,
+                        vec![json!({ "type": "snapshot", "snapshot": snap })],
+                    ));
+                    let thread_id = payload
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let terminal_id = payload
+                        .get("terminalId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_string();
                     let tx2 = tx.clone();
                     let id2 = id.clone();
                     let handle = tokio::spawn(async move {
                         loop {
                             match events.recv().await {
                                 Ok(item) => {
-                                    let same = item.get("threadId").and_then(Value::as_str) == Some(thread_id.as_str())
-                                        && item.get("terminalId").and_then(Value::as_str) == Some(terminal_id.as_str());
-                                    if same && item.get("type").and_then(Value::as_str) != Some("started")
+                                    let same = item.get("threadId").and_then(Value::as_str)
+                                        == Some(thread_id.as_str())
+                                        && item.get("terminalId").and_then(Value::as_str)
+                                            == Some(terminal_id.as_str());
+                                    if same
+                                        && item.get("type").and_then(Value::as_str)
+                                            != Some("started")
                                         && tx2.send(chunk(&id2, vec![item])).is_err()
                                     {
                                         break;
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -578,7 +707,10 @@ fn handle_request(
                 }
             }
         }
-        method if crate::pull_requests::is_stream(method) && method == "pullRequests.subscribeRefreshes" => {
+        method
+            if crate::pull_requests::is_stream(method)
+                && method == "pullRequests.subscribeRefreshes" =>
+        {
             let scoped = payload.get("scoped").and_then(Value::as_bool) == Some(true);
             let first = if scoped {
                 json!({ "revision": 0, "streamId": state.environment_id })
@@ -649,16 +781,14 @@ fn handle_request(
                 }
             }
         }
-        "assets.createUrl" => {
-            match crate::assets::create_url(state, &payload) {
-                Ok(v) => {
-                    let _ = tx.send(success(&id, v));
-                }
-                Err(e) => {
-                    let _ = tx.send(defect(&id, e));
-                }
+        "assets.createUrl" => match crate::assets::create_url(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
             }
-        }
+            Err(e) => {
+                let _ = tx.send(defect(&id, e));
+            }
+        },
         method if crate::workspace_files::handles(method) => {
             match crate::workspace_files::dispatch(state, method, &payload) {
                 Ok(v) => {
@@ -670,10 +800,19 @@ fn handle_request(
             }
         }
         "orchestration.launchThread" | "orchestration.dispatchCommand" => {
-            crate::orchestration::command_rpc(state, tx, id, payload, method == "orchestration.launchThread");
+            crate::orchestration::command_rpc(
+                state,
+                tx,
+                id,
+                payload,
+                method == "orchestration.launchThread",
+            );
         }
         "orchestration.getThreadProjection" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match state.db.thread_projection(thread_id) {
                 Some(v) => {
                     let _ = tx.send(success(&id, v));
@@ -684,7 +823,11 @@ fn handle_request(
             }
         }
         "orchestration.subscribeThread" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let mut changes = state.thread_changes.subscribe();
             match state.db.thread_projection(&thread_id) {
                 Some(projection) => {
@@ -696,7 +839,11 @@ fn handle_request(
                             "projection": projection,
                         })],
                     ));
-                    if payload.get("requestCompletionMarker").and_then(Value::as_bool) == Some(true) {
+                    if payload
+                        .get("requestCompletionMarker")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
                         let _ = tx.send(chunk(&id, vec![json!({ "kind": "synchronized" })]));
                     }
                     let tx2 = tx.clone();
@@ -705,11 +852,15 @@ fn handle_request(
                         loop {
                             match changes.recv().await {
                                 Ok((tid, item)) => {
-                                    if tid == thread_id && tx2.send(chunk(&id2, vec![item])).is_err() {
+                                    if tid == thread_id
+                                        && tx2.send(chunk(&id2, vec![item])).is_err()
+                                    {
                                         break;
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -721,15 +872,27 @@ fn handle_request(
                 }
             }
         }
-        "orchestration.getArchivedShellSnapshot" | "orchestration.getThreadFamily"
-        | "orchestration.getThreadTitles" | "orchestration.getThreadLinkMetadata"
-        | "orchestration.getWorktreeThreadIds" | "orchestration.getOlderSettledThreads"
-        | "orchestration.getTurnItem" | "orchestration.getNativeChildWork" | "orchestration.searchThread" | "orchestration.searchThreads"
-        | "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
-            let _ = tx.send(match crate::orchestration::request(state, method, &payload) {
-                Ok(value) => success(&id, value),
-                Err(message) => failure(&id, crate::orchestration::query_error(method, &payload, message)),
-            });
+        "orchestration.getArchivedShellSnapshot"
+        | "orchestration.getThreadFamily"
+        | "orchestration.getThreadTitles"
+        | "orchestration.getThreadLinkMetadata"
+        | "orchestration.getWorktreeThreadIds"
+        | "orchestration.getOlderSettledThreads"
+        | "orchestration.getTurnItem"
+        | "orchestration.getNativeChildWork"
+        | "orchestration.searchThread"
+        | "orchestration.searchThreads"
+        | "orchestration.getTurnDiff"
+        | "orchestration.getFullThreadDiff" => {
+            let _ = tx.send(
+                match crate::orchestration::request(state, method, &payload) {
+                    Ok(value) => success(&id, value),
+                    Err(message) => failure(
+                        &id,
+                        crate::orchestration::query_error(method, &payload, message),
+                    ),
+                },
+            );
         }
         "orchestration.getWorkflowScript" => {
             let _ = tx.send(match crate::orchestration_work::script(&payload) {
@@ -747,7 +910,10 @@ fn handle_request(
             let (state, tx) = (state.clone(), tx.clone());
             let method = method.to_string();
             tokio::spawn(async move {
-                let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+                let thread_id = payload
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let codex = state.db.thread_payload(thread_id).is_some_and(|thread| {
                     crate::codex_app_server::is_codex(
                         &state,
@@ -761,14 +927,15 @@ fn handle_request(
                 };
                 let _ = tx.send(match result {
                     Ok(value) => success(&id, value),
-                    Err(message) => {
-                        failure(&id, crate::orchestration::query_error(&method, &payload, message))
-                    }
+                    Err(message) => failure(
+                        &id,
+                        crate::orchestration::query_error(&method, &payload, message),
+                    ),
                 });
             });
         }
         "orchestration.searchThreadStream" => {
-            crate::orchestration_search::subscribe(state,tx,streams,id,payload);
+            crate::orchestration_search::subscribe(state, tx, streams, id, payload);
         }
         other if crate::providers::handles_rpc(other) => {
             dispatch_provider_rpc(state, tx, streams, id, other, payload, owner);
@@ -818,7 +985,10 @@ fn dispatch_provider_rpc(
         let method2 = method.clone();
         let handle = tokio::spawn(async move {
             match crate::providers::dispatch(&state, &owner, &method2, payload).await {
-                Ok(crate::providers::RpcOut::Stream(first) | crate::providers::RpcOut::Value(first)) => {
+                Ok(
+                    crate::providers::RpcOut::Stream(first)
+                    | crate::providers::RpcOut::Value(first),
+                ) => {
                     let chunk_value = if method2 == "subscribeServerConfig" {
                         first
                     } else {
@@ -848,9 +1018,13 @@ fn dispatch_provider_rpc(
                         loop {
                             match events.recv().await {
                                 Ok(event) => {
-                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                        break;
+                                    }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -859,9 +1033,13 @@ fn dispatch_provider_rpc(
                         loop {
                             match events.recv().await {
                                 Ok(event) => {
-                                    if tx2.send(chunk(&id2, vec![event])).is_err() { break; }
+                                    if tx2.send(chunk(&id2, vec![event])).is_err() {
+                                        break;
+                                    }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -877,7 +1055,9 @@ fn dispatch_provider_rpc(
     }
     tokio::spawn(async move {
         match crate::providers::dispatch(&state, &owner, &method, payload).await {
-            Ok(crate::providers::RpcOut::Value(value) | crate::providers::RpcOut::Stream(value)) => {
+            Ok(
+                crate::providers::RpcOut::Value(value) | crate::providers::RpcOut::Stream(value),
+            ) => {
                 let _ = tx.send(success(&id, value));
             }
             Err(message) => {
@@ -926,7 +1106,9 @@ fn browse_filesystem(partial: &str, cwd: Option<&str>) -> Result<Value, String> 
         || partial.starts_with('~')
         || (partial.len() >= 2 && partial.as_bytes()[1] == b':'));
     let target: PathBuf = if relative {
-        let cwd = cwd.ok_or_else(|| format!("A current project is required to browse relative workspace path '{partial}'."))?;
+        let cwd = cwd.ok_or_else(|| {
+            format!("A current project is required to browse relative workspace path '{partial}'.")
+        })?;
         Path::new(&expand_home(cwd)).join(partial)
     } else {
         PathBuf::from(expand_home(partial))
@@ -936,8 +1118,14 @@ fn browse_filesystem(partial: &str, cwd: Option<&str>) -> Result<Value, String> 
         (target.clone(), String::new())
     } else {
         (
-            target.parent().map(Path::to_path_buf).unwrap_or_else(|| target.clone()),
-            target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| target.clone()),
+            target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         )
     };
     let show_hidden = ends_with_sep || prefix.starts_with('.');

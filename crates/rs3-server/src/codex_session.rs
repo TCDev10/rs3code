@@ -171,7 +171,9 @@ async fn execute(
     };
     let result = if let Some(result) = prepared {
         let (native, turn_id) = result?;
-        state.db.set_native_thread_id(thread, &turn.run, &native, &turn.cwd);
+        state
+            .db
+            .set_native_thread_id(thread, &turn.run, &native, &turn.cwd);
         crate::orchestration_runtime::session_started(state, thread, &turn)?;
         drive(
             &mut channel,

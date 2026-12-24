@@ -165,7 +165,10 @@ pub fn update_preferences(state: &AppState, payload: &Value) -> Result<Value, St
         PUBLISH_AGENT_ACTIVITY_SECRET,
         if publish { b"true" } else { b"false" },
     )?;
-    if let Some(hold) = payload.get("holdWebhooksWhileOffline").and_then(Value::as_bool) {
+    if let Some(hold) = payload
+        .get("holdWebhooksWhileOffline")
+        .and_then(Value::as_bool)
+    {
         write_secret(
             &state.t3_home,
             HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET,
@@ -205,7 +208,10 @@ pub fn reachability(state: &AppState) -> Value {
 }
 
 pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u16, String)> {
-    let relay_url = payload.get("relayUrl").and_then(Value::as_str).unwrap_or("");
+    let relay_url = payload
+        .get("relayUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if !is_secure_relay_url(relay_url) {
         return Err((400, "Invalid relayUrl.".into()));
     }
@@ -239,7 +245,10 @@ pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u
     }
     if let Some(existing) = read_secret_string(&state.t3_home, CLOUD_LINKED_USER_ID) {
         if existing != cloud_user_id {
-            return Err((409, "This environment is already linked to another account.".into()));
+            return Err((
+                409,
+                "This environment is already linked to another account.".into(),
+            ));
         }
     }
     let runtime = payload.get("endpointRuntime");
@@ -247,10 +256,7 @@ pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u
         if !runtime.is_null()
             && runtime.get("providerKind").and_then(Value::as_str) != Some("cloudflare_tunnel")
         {
-            return Err((
-                503,
-                "The managed tunnel runtime is not available.".into(),
-            ));
+            return Err((503, "The managed tunnel runtime is not available.".into()));
         }
     }
     write_secret(&state.t3_home, RELAY_URL_SECRET, relay_url.as_bytes()).map_err(|e| (500, e))?;
@@ -265,7 +271,8 @@ pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u
         credential.as_bytes(),
     )
     .map_err(|e| (500, e))?;
-    write_secret(&state.t3_home, CLOUD_MINT_PUBLIC_KEY, mint_key.as_bytes()).map_err(|e| (500, e))?;
+    write_secret(&state.t3_home, CLOUD_MINT_PUBLIC_KEY, mint_key.as_bytes())
+        .map_err(|e| (500, e))?;
     remove_secret(&state.t3_home, CLOUD_LINK_REVOKED);
     remove_secret(&state.t3_home, CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
     remove_secret(&state.t3_home, CLOUD_ENDPOINT_RUNTIME_CONFIG);
@@ -277,26 +284,45 @@ pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u
                 runtime.to_string().as_bytes(),
             )
             .map_err(|e| (500, e))?;
-            write_secret(&state.t3_home, CLOUD_LINKED_USER_ID, cloud_user_id.as_bytes())
-                .map_err(|e| (500, e))?;
-            return Err((
-                503,
-                "The managed tunnel could not be started.".into(),
-            ));
+            write_secret(
+                &state.t3_home,
+                CLOUD_LINKED_USER_ID,
+                cloud_user_id.as_bytes(),
+            )
+            .map_err(|e| (500, e))?;
+            return Err((503, "The managed tunnel could not be started.".into()));
         }
     }
-    write_secret(&state.t3_home, CLOUD_LINKED_USER_ID, cloud_user_id.as_bytes()).map_err(|e| (500, e))?;
+    write_secret(
+        &state.t3_home,
+        CLOUD_LINKED_USER_ID,
+        cloud_user_id.as_bytes(),
+    )
+    .map_err(|e| (500, e))?;
     Ok(json!({ "ok": true, "endpointRuntimeStatus": { "status": "disabled" } }))
 }
 
-pub fn link_proof(state: &AppState, keys: &ConnectKeys, payload: &Value) -> Result<String, (u16, String)> {
+pub fn link_proof(
+    state: &AppState,
+    keys: &ConnectKeys,
+    payload: &Value,
+) -> Result<String, (u16, String)> {
     let endpoint = payload.get("endpoint").cloned().unwrap_or(Value::Null);
-    let provider = endpoint.get("providerKind").and_then(Value::as_str).unwrap_or("");
+    let provider = endpoint
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if provider != "cloudflare_tunnel" && provider != "manual" {
         return Err((400, "Invalid endpoint.".into()));
     }
-    let challenge = payload.get("challenge").and_then(Value::as_str).unwrap_or("");
-    let relay_issuer = payload.get("relayIssuer").and_then(Value::as_str).unwrap_or("");
+    let challenge = payload
+        .get("challenge")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let relay_issuer = payload
+        .get("relayIssuer")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if challenge.is_empty() || relay_issuer.is_empty() {
         return Err((400, "Invalid link proof request.".into()));
     }
@@ -338,7 +364,11 @@ pub fn link_proof(state: &AppState, keys: &ConnectKeys, payload: &Value) -> Resu
     Ok(keys.sign_jwt(RELAY_LINK_PROOF_TYP, &jwt_payload))
 }
 
-pub fn answer_health(state: &AppState, keys: &ConnectKeys, payload: &Value) -> Result<Value, (u16, String)> {
+pub fn answer_health(
+    state: &AppState,
+    keys: &ConnectKeys,
+    payload: &Value,
+) -> Result<Value, (u16, String)> {
     let proof = payload.get("proof").and_then(Value::as_str).unwrap_or("");
     let mint_key = read_secret_string(&state.t3_home, CLOUD_MINT_PUBLIC_KEY)
         .ok_or((500, "Cloud mint public key is missing.".into()))?;
@@ -493,7 +523,11 @@ pub fn mint_response(
 
 fn consume_replay(t3_home: &Path, prefix: &str, value: &str) -> bool {
     let hash = hex::encode(Sha256::digest(value.as_bytes()));
-    create_secret_once(t3_home, &format!("{prefix}{hash}"), iso(now_ms()).as_bytes())
+    create_secret_once(
+        t3_home,
+        &format!("{prefix}{hash}"),
+        iso(now_ms()).as_bytes(),
+    )
 }
 
 fn bounded_lifetime(claims: &Value, now_seconds: i64) -> bool {
@@ -570,4 +604,3 @@ fn is_secure_relay_url(value: &str) -> bool {
         && url.fragment().is_none()
         && url.path().chars().all(|c| c == '/')
 }
-

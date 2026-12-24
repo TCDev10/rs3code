@@ -25,33 +25,96 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/browser-session", post(browser_session))
         .route("/oauth/token", post(crate::http_auth::oauth_token))
-        .route("/api/auth/websocket-ticket", post(crate::http_auth::websocket_ticket))
-        .route("/api/auth/websocket-ticket/{use}", post(crate::http_auth::websocket_ticket_for))
-        .route("/api/auth/pairing-token", post(crate::http_auth::pairing_token))
-        .route("/api/auth/pairing-links/revoke", post(crate::http_auth::revoke_pairing_link))
-        .route("/api/auth/clients/revoke", post(crate::http_auth::revoke_client))
-        .route("/api/auth/clients/revoke-others", post(crate::http_auth::revoke_other_clients))
-        .route("/api/auth/connect-devices/approve", post(crate::http_auth::approve_connect_device))
-        .route("/api/auth/connect-devices/revoke", post(crate::http_auth::revoke_connect_device))
-        .route("/.well-known/oauth-protected-resource", get(crate::http_auth::protected_resource))
-        .route("/.well-known/oauth-protected-resource/mcp", get(crate::http_auth::protected_resource))
-        .route("/.well-known/oauth-authorization-server", get(crate::http_auth::authorization_server))
+        .route(
+            "/api/auth/websocket-ticket",
+            post(crate::http_auth::websocket_ticket),
+        )
+        .route(
+            "/api/auth/websocket-ticket/{use}",
+            post(crate::http_auth::websocket_ticket_for),
+        )
+        .route(
+            "/api/auth/pairing-token",
+            post(crate::http_auth::pairing_token),
+        )
+        .route(
+            "/api/auth/pairing-links/revoke",
+            post(crate::http_auth::revoke_pairing_link),
+        )
+        .route(
+            "/api/auth/clients/revoke",
+            post(crate::http_auth::revoke_client),
+        )
+        .route(
+            "/api/auth/clients/revoke-others",
+            post(crate::http_auth::revoke_other_clients),
+        )
+        .route(
+            "/api/auth/connect-devices/approve",
+            post(crate::http_auth::approve_connect_device),
+        )
+        .route(
+            "/api/auth/connect-devices/revoke",
+            post(crate::http_auth::revoke_connect_device),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::http_auth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::http_auth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::http_auth::authorization_server),
+        )
         .route("/oauth/mcp/register", post(crate::http_auth::mcp_register))
         .route("/oauth/mcp/authorize", get(crate::http_auth::mcp_authorize))
         .route("/oauth/mcp/approval", post(crate::http_auth::mcp_approval))
         .route("/oauth/mcp/decision", post(crate::http_auth::mcp_decision))
         .route("/oauth/mcp/token", post(crate::http_auth::mcp_token))
         .route("/oauth/mcp/revoke", post(crate::http_auth::mcp_revoke))
-        .route("/api/connect/link-proof", post(crate::http_auth::connect_link_proof))
-        .route("/api/connect/relay-config", post(crate::http_auth::connect_relay_config))
-        .route("/api/connect/link-state", get(crate::http_auth::connect_link_state))
-        .route("/api/connect/reachability", post(crate::http_auth::connect_reachability))
-        .route("/api/connect/unlink", post(crate::http_auth::connect_unlink))
-        .route("/api/connect/preferences", post(crate::http_auth::connect_preferences))
-        .route("/api/connect/live-activity-preference", post(crate::http_auth::connect_live_activity))
-        .route("/api/t3-connect/health", post(crate::http_auth::t3_connect_health))
-        .route("/api/t3-connect/mint-credential", post(crate::http_auth::t3_connect_mint))
-        .route("/api/peer-link/client-pairing", post(crate::http_auth::peer_client_pairing))
+        .route(
+            "/api/connect/link-proof",
+            post(crate::http_auth::connect_link_proof),
+        )
+        .route(
+            "/api/connect/relay-config",
+            post(crate::http_auth::connect_relay_config),
+        )
+        .route(
+            "/api/connect/link-state",
+            get(crate::http_auth::connect_link_state),
+        )
+        .route(
+            "/api/connect/reachability",
+            post(crate::http_auth::connect_reachability),
+        )
+        .route(
+            "/api/connect/unlink",
+            post(crate::http_auth::connect_unlink),
+        )
+        .route(
+            "/api/connect/preferences",
+            post(crate::http_auth::connect_preferences),
+        )
+        .route(
+            "/api/connect/live-activity-preference",
+            post(crate::http_auth::connect_live_activity),
+        )
+        .route(
+            "/api/t3-connect/health",
+            post(crate::http_auth::t3_connect_health),
+        )
+        .route(
+            "/api/t3-connect/mint-credential",
+            post(crate::http_auth::t3_connect_mint),
+        )
+        .route(
+            "/api/peer-link/client-pairing",
+            post(crate::http_auth::peer_client_pairing),
+        )
         .route("/callback", get(crate::http_auth::callback))
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
@@ -67,7 +130,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/preview/tunnel", get(crate::preview::tunnel))
         .route("/ws/voice", get(crate::voice::ws_upgrade))
-        .route("/api/voice/synthesis/audio", get(crate::voice::synthesis_audio))
+        .route(
+            "/api/voice/synthesis/audio",
+            get(crate::voice::synthesis_audio),
+        )
         .route("/api/voice/{*rest}", any(crate::voice::http))
         .route("/api/device-hub/{*rest}", any(crate::devices::hub))
         .route("/api/pull-requests/diff", post(pull_requests_diff))
@@ -92,7 +158,10 @@ async fn desktop_readiness(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    match crate::server_core::desktop_readiness_response(&state.bootstrap, query.get("challenge").map(String::as_str)) {
+    match crate::server_core::desktop_readiness_response(
+        &state.bootstrap,
+        query.get("challenge").map(String::as_str),
+    ) {
         Some(proof) => proof.into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -100,7 +169,11 @@ async fn desktop_readiness(
 
 const OTLP_MAX_BODY_BYTES: usize = 1024 * 1024;
 
-async fn otlp_traces(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn otlp_traces(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let Some(session) = authenticate(&state, &headers) else {
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -112,7 +185,10 @@ async fn otlp_traces(State(state): State<Arc<AppState>>, headers: HeaderMap, bod
             }),
         );
     };
-    if !state.db.session_has_scope(&session.session_id, "orchestration:operate") {
+    if !state
+        .db
+        .session_has_scope(&session.session_id, "orchestration:operate")
+    {
         return json_response(
             StatusCode::FORBIDDEN,
             json!({
@@ -186,8 +262,14 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Session> {
-    if let Some(authz) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(token) = authz.strip_prefix("Bearer ").or_else(|| authz.strip_prefix("DPoP ")) {
+    if let Some(authz) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(token) = authz
+            .strip_prefix("Bearer ")
+            .or_else(|| authz.strip_prefix("DPoP "))
+        {
             if let Some(s) = state.auth.session_from_token(token.trim(), &state.db) {
                 if s.subject == crate::auth::MCP_CLIENT_SUBJECT {
                     return None;
@@ -237,7 +319,11 @@ fn record_session(state: &AppState, session: &Session) {
 async fn browser_session(State(state): State<Arc<AppState>>, body: String) -> Response {
     let credential = serde_json::from_str::<Value>(&body)
         .ok()
-        .and_then(|v| v.get("credential").and_then(Value::as_str).map(str::to_string))
+        .and_then(|v| {
+            v.get("credential")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .unwrap_or_default();
     let (session, token) = if state.auth.check_bootstrap(&credential) {
         state.auth.new_session("browser-session-cookie")
@@ -287,7 +373,10 @@ pub fn form_decode(input: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(percent_decode(&k.replace('+', " ")), percent_decode(&v.replace('+', " ")));
+        out.insert(
+            percent_decode(&k.replace('+', " ")),
+            percent_decode(&v.replace('+', " ")),
+        );
     }
     out
 }
@@ -309,7 +398,6 @@ fn percent_decode(input: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-
 
 async fn ws_upgrade(
     State(state): State<Arc<AppState>>,
@@ -356,7 +444,12 @@ pub fn find_static_dir() -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("client"));
             candidates.push(dir.join("..").join("client"));
-            candidates.push(dir.join("resources").join("server").join("dist").join("client"));
+            candidates.push(
+                dir.join("resources")
+                    .join("server")
+                    .join("dist")
+                    .join("client"),
+            );
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -415,7 +508,11 @@ async fn projects_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMa
         .db
         .projects()
         .iter()
-        .filter_map(|p| p.get("id").and_then(Value::as_str).and_then(|id| state.db.project_http(id)))
+        .filter_map(|p| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| state.db.project_http(id))
+        })
         .collect();
     json_response(
         StatusCode::OK,
@@ -423,15 +520,25 @@ async fn projects_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMa
     )
 }
 
-async fn projects_mutate(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn projects_mutate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     if authenticate(&state, &headers).is_none() {
         return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
     }
     let mutation: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" })),
+        Err(_) => {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" }))
+        }
     };
-    let project_id = mutation.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
+    let project_id = mutation
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let before = state.db.project_http(&project_id);
     match state.db.mutate_project(&mutation, &iso(now_ms())) {
         Ok((sequence, removed)) => {
@@ -463,10 +570,12 @@ async fn attachment_upload(
     axum::extract::Path(token): axum::extract::Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    let kind = state
-        .auth
-        .verify_token(&token)
-        .and_then(|claims| claims.get("kind").and_then(Value::as_str).map(str::to_string));
+    let kind = state.auth.verify_token(&token).and_then(|claims| {
+        claims
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
     if kind.as_deref() == Some("attachment-upload") {
         let content_length = request
             .headers()
@@ -499,7 +608,9 @@ async fn pull_requests_diff(
     }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" })),
+        Err(_) => {
+            return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_json" }))
+        }
     };
     match crate::pull_requests::diff_http(&state, &payload) {
         Ok(v) => json_response(StatusCode::OK, v),
@@ -517,7 +628,9 @@ async fn fallback(State(state): State<Arc<AppState>>, req: axum::extract::Reques
 
 async fn static_or_not_found(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = percent_decode(uri.path());
-    if let Some(response) = crate::claude::attachment_download(&state, &path).await { return response; }
+    if let Some(response) = crate::claude::attachment_download(&state, &path).await {
+        return response;
+    }
     if let Some((status, mime, bytes)) = crate::assets::serve(&state, &path) {
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         return (code, [(header::CONTENT_TYPE, mime)], bytes).into_response();

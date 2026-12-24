@@ -61,7 +61,9 @@ impl Bootstrap {
 /// The desktop shell closes its end after writing, so EOF afterwards is normal.
 pub fn read_bootstrap(fd: i32) -> Result<Bootstrap, String> {
     if fd != 0 {
-        return Err(format!("unsupported bootstrap fd {fd}; only fd 0 is supported"));
+        return Err(format!(
+            "unsupported bootstrap fd {fd}; only fd 0 is supported"
+        ));
     }
     let mut reader = BufReader::new(std::io::stdin());
     let mut line = String::new();

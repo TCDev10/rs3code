@@ -61,22 +61,30 @@ pub fn handle(
 ) {
     match method {
         "server.discoverSourceControl" => reply_ok(tx, &id, crate::source_control::discover()),
-        "sourceControl.lookupRepository" => match crate::source_control::lookup_repository(&payload) {
-            Ok(v) => reply_ok(tx, &id, v),
-            Err(e) => reply_err(tx, &id, e),
-        },
-        "sourceControl.cloneRepository" => match crate::source_control::clone_repository(&payload) {
-            Ok(v) => reply_ok(tx, &id, v),
-            Err(e) => reply_err(tx, &id, e),
-        },
-        "sourceControl.publishRepository" => match crate::source_control::publish_repository(&payload) {
-            Ok(v) => reply_ok(tx, &id, v),
-            Err(e) => reply_err(tx, &id, e),
-        },
-        "sourceControl.signInStart" => match crate::source_control::sign_in_start(state, &payload) {
-            Ok(v) => reply_ok(tx, &id, v),
-            Err(e) => reply_err(tx, &id, e),
-        },
+        "sourceControl.lookupRepository" => {
+            match crate::source_control::lookup_repository(&payload) {
+                Ok(v) => reply_ok(tx, &id, v),
+                Err(e) => reply_err(tx, &id, e),
+            }
+        }
+        "sourceControl.cloneRepository" => {
+            match crate::source_control::clone_repository(&payload) {
+                Ok(v) => reply_ok(tx, &id, v),
+                Err(e) => reply_err(tx, &id, e),
+            }
+        }
+        "sourceControl.publishRepository" => {
+            match crate::source_control::publish_repository(&payload) {
+                Ok(v) => reply_ok(tx, &id, v),
+                Err(e) => reply_err(tx, &id, e),
+            }
+        }
+        "sourceControl.signInStart" => {
+            match crate::source_control::sign_in_start(state, &payload) {
+                Ok(v) => reply_ok(tx, &id, v),
+                Err(e) => reply_err(tx, &id, e),
+            }
+        }
         "sourceControl.signInWait" => {
             let state2 = state.clone();
             let tx2 = tx.clone();
@@ -92,23 +100,37 @@ pub fn handle(
                 }
             });
         }
-        "sourceControl.signInCancel" => match crate::source_control::sign_in_cancel(state, &payload) {
-            Ok(v) => reply_ok(tx, &id, v),
-            Err(e) => reply_err(tx, &id, e),
-        },
+        "sourceControl.signInCancel" => {
+            match crate::source_control::sign_in_cancel(state, &payload) {
+                Ok(v) => reply_ok(tx, &id, v),
+                Err(e) => reply_err(tx, &id, e),
+            }
+        }
         "sourceControl.appAccess" => reply_ok(tx, &id, crate::source_control::app_access(&payload)),
-        "sourceControl.starred" => reply_ok(tx, &id, json!(crate::source_control::starred(&payload))),
+        "sourceControl.starred" => {
+            reply_ok(tx, &id, json!(crate::source_control::starred(&payload)))
+        }
         "sourceControl.star" => reply_ok(tx, &id, json!(crate::source_control::star(&payload))),
         "projectClone.start" => match crate::project_clone::start(state, &payload) {
             Ok(v) => reply_ok(tx, &id, v),
             Err(e) => reply_err(tx, &id, e),
         },
         "projectClone.cancel" => {
-            let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
-            reply_ok(tx, &id, json!({ "applied": crate::project_clone::cancel(state, project_id) }));
+            let project_id = payload
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            reply_ok(
+                tx,
+                &id,
+                json!({ "applied": crate::project_clone::cancel(state, project_id) }),
+            );
         }
         "projectClone.retry" => {
-            let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+            let project_id = payload
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match crate::project_clone::retry(state, project_id) {
                 Ok(applied) => reply_ok(tx, &id, json!({ "applied": applied })),
                 Err(e) => reply_err(tx, &id, e),
@@ -137,11 +159,21 @@ pub fn handle(
             );
         }
         "subscribeVcsStatus" => {
-            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
-            let omit = payload.get("omitWorkingTreeFiles").and_then(Value::as_bool).unwrap_or(false);
+            let cwd = payload
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_string();
+            let omit = payload
+                .get("omitWorkingTreeFiles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             crate::git_runtime::watch_cwd(state, &cwd);
             let (local, remote) = crate::vcs::enrich_status(&cwd, omit);
-            let _ = tx.send(chunk(&id, vec![json!({ "_tag": "snapshot", "local": local, "remote": remote })]));
+            let _ = tx.send(chunk(
+                &id,
+                vec![json!({ "_tag": "snapshot", "local": local, "remote": remote })],
+            ));
             let mut refresh_rx = state.vcs_refresh.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
@@ -154,8 +186,14 @@ pub fn handle(
                             Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 let next = crate::vcs::enrich_status(&cwd, omit);
                                 if next != last {
-                                    let _ = tx2.send(chunk(&id2, vec![json!({ "_tag": "localUpdated", "local": next.0 })]));
-                                    let _ = tx2.send(chunk(&id2, vec![json!({ "_tag": "remoteUpdated", "remote": next.1 })]));
+                                    let _ = tx2.send(chunk(
+                                        &id2,
+                                        vec![json!({ "_tag": "localUpdated", "local": next.0 })],
+                                    ));
+                                    let _ = tx2.send(chunk(
+                                        &id2,
+                                        vec![json!({ "_tag": "remoteUpdated", "remote": next.1 })],
+                                    ));
                                     last = next;
                                 }
                             }
@@ -169,7 +207,11 @@ pub fn handle(
             );
         }
         "subscribeVcsBranch" => {
-            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".").to_string();
+            let cwd = payload
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_string();
             crate::git_runtime::watch_cwd(state, &cwd);
             let _ = tx.send(chunk(&id, vec![crate::vcs::branch(&cwd)]));
             let mut refresh_rx = state.vcs_refresh.subscribe();
@@ -203,7 +245,10 @@ pub fn handle(
             reply_ok(
                 tx,
                 &id,
-                crate::vcs::refresh_status_result(cwd, payload.get("omitResult").and_then(Value::as_bool) == Some(true)),
+                crate::vcs::refresh_status_result(
+                    cwd,
+                    payload.get("omitResult").and_then(Value::as_bool) == Some(true),
+                ),
             );
         }
         "vcs.refreshBranch" => {
@@ -262,8 +307,15 @@ pub fn handle(
             Err(e) => reply_err(tx, &id, e),
         },
         "subscribeWorktreeSetup" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
-            let _ = tx.send(chunk(&id, vec![crate::git_worktrees::setup_snapshot(state, &thread_id)]));
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let _ = tx.send(chunk(
+                &id,
+                vec![crate::git_worktrees::setup_snapshot(state, &thread_id)],
+            ));
             let mut changes = state.git.setup_changes.subscribe();
             let tx2 = tx.clone();
             let id2 = id.clone();
@@ -285,8 +337,15 @@ pub fn handle(
             );
         }
         "worktreeSetup.cancel" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
-            reply_ok(tx, &id, json!({ "cancelled": crate::git_worktrees::cancel_setup(state, thread_id) }));
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            reply_ok(
+                tx,
+                &id,
+                json!({ "cancelled": crate::git_worktrees::cancel_setup(state, thread_id) }),
+            );
         }
         "git.runStackedAction" => {
             let tx2 = tx.clone();
@@ -317,13 +376,15 @@ pub fn handle(
             Ok(v) => reply_ok(tx, &id, v),
             Err(e) => reply_err(tx, &id, e),
         },
-        "git.preparePullRequestThread" => match crate::git_actions::prepare_pull_request_thread(state, &payload) {
-            Ok(v) => {
-                let _ = state.vcs_refresh.send(());
-                reply_ok(tx, &id, v);
+        "git.preparePullRequestThread" => {
+            match crate::git_actions::prepare_pull_request_thread(state, &payload) {
+                Ok(v) => {
+                    let _ = state.vcs_refresh.send(());
+                    reply_ok(tx, &id, v);
+                }
+                Err(e) => reply_err(tx, &id, e),
             }
-            Err(e) => reply_err(tx, &id, e),
-        },
+        }
         _ => {}
     }
 }

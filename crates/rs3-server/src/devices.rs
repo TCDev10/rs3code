@@ -267,8 +267,16 @@ impl Devices {
 
     fn update_tool(&self, state: &AppState, tool: &str) -> Result<(), String> {
         let (name, version, entry) = match tool {
-            "hub" => ("expo-device-hub", HUB_VERSION, &["dist", "server", "cli.mjs"][..]),
-            "agent" => ("agent-device", AGENT_VERSION, &["bin", "agent-device.mjs"][..]),
+            "hub" => (
+                "expo-device-hub",
+                HUB_VERSION,
+                &["dist", "server", "cli.mjs"][..],
+            ),
+            "agent" => (
+                "agent-device",
+                AGENT_VERSION,
+                &["bin", "agent-device.mjs"][..],
+            ),
             _ => return Err("unknown device tool".into()),
         };
         install_npm_tool(&state.t3_home, name, version, entry)
@@ -321,7 +329,9 @@ impl Devices {
                 && d.get("hostId").and_then(Value::as_str) == Some(host_id)
         });
         let Some(device) = device else {
-            return Err(format!("Device {device_id} was not found on host {host_id}."));
+            return Err(format!(
+                "Device {device_id} was not found on host {host_id}."
+            ));
         };
         let mut opened_id = device_id.to_string();
         if boot && device.get("booted").and_then(Value::as_bool) != Some(true) {
@@ -418,9 +428,14 @@ impl Devices {
                 && d.get("hostId").and_then(Value::as_str) == Some(host_id)
         });
         let Some(device) = device else {
-            return Err(format!("Device {device_id} was not found on host {host_id}."));
+            return Err(format!(
+                "Device {device_id} was not found on host {host_id}."
+            ));
         };
-        let platform = device.get("platform").and_then(Value::as_str).unwrap_or("android");
+        let platform = device
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("android");
         read_detail(host_id, platform, device_id)
     }
 
@@ -439,25 +454,39 @@ impl Devices {
         if !entry.is_file() {
             return Err("Device hub is not installed.".into());
         }
-        let node = which("node").ok_or_else(|| "Node is required to start the device hub.".to_string())?;
+        let node =
+            which("node").ok_or_else(|| "Node is required to start the device hub.".to_string())?;
         let port = free_port()?;
         let origin = format!("http://127.0.0.1:{port}");
         let mut cmd = Command::new(node);
         if cfg!(windows) {
             cmd.arg("--import").arg(windows_hub_preload());
         }
-        cmd.arg(&entry)
-            .args(["--port", &port.to_string(), "--host", "127.0.0.1", "--require-token", "--hide-sidebar", "--hide-boot-device"]);
+        cmd.arg(&entry).args([
+            "--port",
+            &port.to_string(),
+            "--host",
+            "127.0.0.1",
+            "--require-token",
+            "--hide-sidebar",
+            "--hide-boot-device",
+        ]);
         if !cfg!(target_os = "macos") {
             cmd.args(["--platform", "android"]);
         }
         cmd.env("FORCE_COLOR", "0").env("NO_COLOR", "1");
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start device hub: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start device hub: {e}"))?;
         let token = read_hub_token(&mut child).unwrap_or_default();
         wait_http_ready(&origin, "/readyz", 30_000)?;
-        *self.hub.lock().unwrap() = Some(HubProcess { child, origin, token });
+        *self.hub.lock().unwrap() = Some(HubProcess {
+            child,
+            origin,
+            token,
+        });
         Ok(())
     }
 
@@ -622,7 +651,12 @@ fn android_sdk() -> AndroidSdk {
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        candidates.push(PathBuf::from(&home).join("Library").join("Android").join("sdk"));
+        candidates.push(
+            PathBuf::from(&home)
+                .join("Library")
+                .join("Android")
+                .join("sdk"),
+        );
         candidates.push(PathBuf::from(&home).join("Android").join("Sdk"));
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             candidates.push(PathBuf::from(local).join("Android").join("Sdk"));
@@ -637,7 +671,11 @@ fn android_sdk() -> AndroidSdk {
         }
     }
     let adb_name = if cfg!(windows) { "adb.exe" } else { "adb" };
-    let emu_name = if cfg!(windows) { "emulator.exe" } else { "emulator" };
+    let emu_name = if cfg!(windows) {
+        "emulator.exe"
+    } else {
+        "emulator"
+    };
     let mut adb_only = None;
     for root in candidates {
         let adb = root.join("platform-tools").join(adb_name);
@@ -662,7 +700,12 @@ fn android_sdk() -> AndroidSdk {
     adb_only.unwrap_or(AndroidSdk {
         root: None,
         adb: which(if cfg!(windows) { "adb.exe" } else { "adb" }).map(PathBuf::from),
-        emulator: which(if cfg!(windows) { "emulator.exe" } else { "emulator" }).map(PathBuf::from),
+        emulator: which(if cfg!(windows) {
+            "emulator.exe"
+        } else {
+            "emulator"
+        })
+        .map(PathBuf::from),
     })
 }
 
@@ -695,7 +738,11 @@ fn discover_local_devices() -> Listed {
         }
     }
     if let Some(adb) = sdk.adb.as_ref() {
-        match run_cmd(adb.to_str().unwrap_or("adb"), &["devices", "-l"], sdk.root.as_deref()) {
+        match run_cmd(
+            adb.to_str().unwrap_or("adb"),
+            &["devices", "-l"],
+            sdk.root.as_deref(),
+        ) {
             Ok(out) if out.0 == 0 => devices.extend(parse_adb_devices(&out.1)),
             Ok(_) | Err(_) => {
                 android_incomplete = true;
@@ -704,7 +751,11 @@ fn discover_local_devices() -> Listed {
         }
     }
     if let Some(emulator) = sdk.emulator.as_ref() {
-        match run_cmd(emulator.to_str().unwrap_or("emulator"), &["-list-avds"], sdk.root.as_deref()) {
+        match run_cmd(
+            emulator.to_str().unwrap_or("emulator"),
+            &["-list-avds"],
+            sdk.root.as_deref(),
+        ) {
             Ok(out) if out.0 == 0 => {
                 for name in out.1.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     if !devices.iter().any(|d| {
@@ -790,7 +841,9 @@ fn parse_simctl(stdout: &str) -> Vec<Value> {
         return out;
     };
     for (runtime, list) in devices {
-        let Some(list) = list.as_array() else { continue };
+        let Some(list) = list.as_array() else {
+            continue;
+        };
         for device in list {
             if device.get("isAvailable").and_then(Value::as_bool) == Some(false) {
                 continue;
@@ -817,7 +870,9 @@ fn boot_device(platform: &str, device_id: &str) -> Result<String, String> {
     if platform == "ios" {
         let out = run_cmd("xcrun", &["simctl", "boot", device_id], None)?;
         if out.0 != 0 && !out.2.contains("already booted") {
-            return Err(format!("Device {device_id} failed to boot: The simulator or emulator could not start."));
+            return Err(format!(
+                "Device {device_id} failed to boot: The simulator or emulator could not start."
+            ));
         }
         let _ = run_cmd("xcrun", &["simctl", "bootstatus", device_id, "-b"], None);
         return Ok(device_id.to_string());
@@ -839,7 +894,11 @@ fn boot_device(platform: &str, device_id: &str) -> Result<String, String> {
     let adb = sdk.adb.ok_or_else(|| "adb is not available.".to_string())?;
     for _ in 0..60 {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        if let Ok(out) = run_cmd(adb.to_str().unwrap_or("adb"), &["devices"], sdk.root.as_deref()) {
+        if let Ok(out) = run_cmd(
+            adb.to_str().unwrap_or("adb"),
+            &["devices"],
+            sdk.root.as_deref(),
+        ) {
             for device in parse_adb_devices(&out.1) {
                 if device.get("booted").and_then(Value::as_bool) == Some(true)
                     && device.get("physical").and_then(Value::as_bool) == Some(false)
@@ -930,7 +989,11 @@ fn android_foreground(platform: &str, device_id: &str) -> Value {
     for line in out.lines() {
         if let Some(rest) = line.split("mResumedActivity").nth(1) {
             if let Some(pkg) = rest.split_whitespace().find(|p| p.contains('/')) {
-                let id = pkg.split('/').next().unwrap_or(pkg).trim_matches(|c| c == '{' || c == '}');
+                let id = pkg
+                    .split('/')
+                    .next()
+                    .unwrap_or(pkg)
+                    .trim_matches(|c| c == '{' || c == '}');
                 return json!({ "id": id });
             }
         }
@@ -947,16 +1010,26 @@ fn run_action(input: &Value) -> Result<(), String> {
     match kind {
         "setAppearance" => {
             let dark = input.get("value").and_then(Value::as_str) == Some("dark");
-            adb_shell(device_id, &["cmd", "uimode", "night", if dark { "yes" } else { "no" }])?;
+            adb_shell(
+                device_id,
+                &["cmd", "uimode", "night", if dark { "yes" } else { "no" }],
+            )?;
         }
         "setTextSize" => {
-            let value = match input.get("value").and_then(Value::as_str).unwrap_or("default") {
+            let value = match input
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+            {
                 "small" => "0.85",
                 "large" => "1.15",
                 "extra-large" => "1.3",
                 _ => "1.0",
             };
-            adb_shell(device_id, &["settings", "put", "system", "font_scale", value])?;
+            adb_shell(
+                device_id,
+                &["settings", "put", "system", "font_scale", value],
+            )?;
         }
         "setToggle" => {
             let setting = input.get("setting").and_then(Value::as_str).unwrap_or("");
@@ -981,19 +1054,31 @@ fn run_action(input: &Value) -> Result<(), String> {
             }
         }
         "setOrientation" => {
-            let value = input.get("value").and_then(Value::as_str).unwrap_or("portrait");
+            let value = input
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("portrait");
             let rotation = match value {
                 "landscape_left" => "1",
                 "portrait_upside_down" => "2",
                 "landscape_right" => "3",
                 _ => "0",
             };
-            adb_shell(device_id, &["cmd", "window", "user-rotation", "lock", rotation])?;
+            adb_shell(
+                device_id,
+                &["cmd", "window", "user-rotation", "lock", rotation],
+            )?;
         }
         "setLocation" => {
             let lat = input.get("latitude").and_then(Value::as_f64).unwrap_or(0.0);
-            let lon = input.get("longitude").and_then(Value::as_f64).unwrap_or(0.0);
-            adb_emu(device_id, &["geo", "fix", &lon.to_string(), &lat.to_string()])?;
+            let lon = input
+                .get("longitude")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            adb_emu(
+                device_id,
+                &["geo", "fix", &lon.to_string(), &lat.to_string()],
+            )?;
         }
         "clearLocation" => {}
         "openUrl" => {
@@ -1007,7 +1092,14 @@ fn run_action(input: &Value) -> Result<(), String> {
             let app = input.get("appId").and_then(Value::as_str).unwrap_or("");
             adb_shell(
                 device_id,
-                &["monkey", "-p", app, "-c", "android.intent.category.LAUNCHER", "1"],
+                &[
+                    "monkey",
+                    "-p",
+                    app,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
             )?;
         }
         "terminateApp" => {
@@ -1016,9 +1108,19 @@ fn run_action(input: &Value) -> Result<(), String> {
         }
         "setPermission" => {
             let app = input.get("appId").and_then(Value::as_str).unwrap_or("");
-            let perm = input.get("permission").and_then(Value::as_str).unwrap_or("");
-            let decision = input.get("decision").and_then(Value::as_str).unwrap_or("grant");
-            let verb = if decision == "grant" { "grant" } else { "revoke" };
+            let perm = input
+                .get("permission")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let decision = input
+                .get("decision")
+                .and_then(Value::as_str)
+                .unwrap_or("grant");
+            let verb = if decision == "grant" {
+                "grant"
+            } else {
+                "revoke"
+            };
             if let Some(android) = android_permission(perm) {
                 adb_shell(device_id, &["pm", verb, app, android])?;
             }
@@ -1066,7 +1168,11 @@ fn adb_emu(serial: &str, args: &[&str]) -> Result<String, String> {
     Ok(out.1)
 }
 
-fn run_cmd(bin: &str, args: &[&str], sdk_root: Option<&Path>) -> Result<(i32, String, String), String> {
+fn run_cmd(
+    bin: &str,
+    args: &[&str],
+    sdk_root: Option<&Path>,
+) -> Result<(i32, String, String), String> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     if let Some(root) = sdk_root {
@@ -1231,7 +1337,10 @@ fn ssh_adb_devices(host: &Value) -> Result<Vec<Value>, String> {
 fn probe_remote_host(state: &AppState, host_id: &str) -> Result<(), String> {
     let settings = state.settings.current();
     if let Some(list) = settings.get("deviceHosts").and_then(Value::as_array) {
-        if let Some(host) = list.iter().find(|h| h.get("id").and_then(Value::as_str) == Some(host_id)) {
+        if let Some(host) = list
+            .iter()
+            .find(|h| h.get("id").and_then(Value::as_str) == Some(host_id))
+        {
             probe_ssh(host)?;
             return Ok(());
         }
@@ -1246,7 +1355,10 @@ fn resolve_expo_token(state: &AppState, input: &Value) -> Result<(String, String
     if let Some(host_id) = input.get("hostId").and_then(Value::as_str) {
         let settings = state.settings.current();
         if let Some(list) = settings.get("easDeviceHosts").and_then(Value::as_array) {
-            if let Some(host) = list.iter().find(|h| h.get("id").and_then(Value::as_str) == Some(host_id)) {
+            if let Some(host) = list
+                .iter()
+                .find(|h| h.get("id").and_then(Value::as_str) == Some(host_id))
+            {
                 if let Some(token) = secret_string(host.get("accessToken")) {
                     return Ok((token, "settings".into()));
                 }
@@ -1277,7 +1389,9 @@ fn secret_string(value: Option<&Value>) -> Option<String> {
 }
 
 fn eas_login_token() -> Option<String> {
-    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
     let path = PathBuf::from(home).join(".expo").join("state.json");
     let text = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -1310,7 +1424,9 @@ fn expo_viewer(token: &str, source: &str) -> Result<Value, String> {
     if !response.status().is_success() {
         return Err("Could not complete the Expo account check.".into());
     }
-    let payload: Value = response.json().map_err(|_| "Expo refused the account check.".to_string())?;
+    let payload: Value = response
+        .json()
+        .map_err(|_| "Expo refused the account check.".to_string())?;
     let username = payload
         .pointer("/data/me/username")
         .and_then(Value::as_str)
@@ -1347,7 +1463,9 @@ fn simlock_identity(state: &AppState, input: &Value) -> Result<Value, String> {
         .map(|s| s.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("AGENT_DEVICE_GATEWAY_URL").ok())
-        .ok_or_else(|| "This machine's agent-device does not point at a Simlock gateway.".to_string())?;
+        .ok_or_else(|| {
+            "This machine's agent-device does not point at a Simlock gateway.".to_string()
+        })?;
     let (token, source) = if let Some(token) = secret_string(input.get("agentToken")) {
         (token, "entered")
     } else if let Some(host_id) = input.get("hostId").and_then(Value::as_str) {
@@ -1390,9 +1508,14 @@ fn simlock_identity(state: &AppState, input: &Value) -> Result<Value, String> {
         return Err("The Simlock gateway rejected this token.".into());
     }
     let payload: Value = response.json().unwrap_or(json!({}));
-    let role = payload.get("role").and_then(Value::as_str).unwrap_or("agent");
+    let role = payload
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
     if role != "agent" {
-        return Err(format!("That is a {role} token. Create one with --role agent."));
+        return Err(format!(
+            "That is a {role} token. Create one with --role agent."
+        ));
     }
     Ok(json!({
         "gatewayUrl": gateway,
@@ -1417,7 +1540,9 @@ fn read_hub_token(child: &mut std::process::Child) -> Option<String> {
     for line in reader.lines().flatten().take(80) {
         if let Some(idx) = line.find("token=") {
             let token = line[idx + 6..]
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '~' && c != '-' && c != '_')
+                .split(|c: char| {
+                    !c.is_ascii_alphanumeric() && c != '.' && c != '~' && c != '-' && c != '_'
+                })
                 .next()
                 .unwrap_or("");
             if !token.is_empty() {
@@ -1436,7 +1561,12 @@ fn wait_http_ready(origin: &str, path: &str, timeout_ms: u64) -> Result<(), Stri
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let url = format!("{origin}{path}");
     while std::time::Instant::now() < deadline {
-        if client.get(&url).send().map(|r| r.status().is_success()).unwrap_or(false) {
+        if client
+            .get(&url)
+            .send()
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1459,7 +1589,10 @@ pub fn handle_rpc(
         }
         "device.list" => {
             if payload.get("retryHostId").and_then(Value::as_str).is_some() {
-                let host = payload.get("retryHostId").and_then(Value::as_str).unwrap_or("local");
+                let host = payload
+                    .get("retryHostId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local");
                 send(tx, &id, state.devices.retry_host(state, host));
             } else {
                 send(tx, &id, state.devices.list(state, &payload));
@@ -1568,7 +1701,11 @@ fn hub_path_allowed(path: &str, upgrade: bool, method: &Method) -> Result<(), St
         || path == "/vendor/serve-sim/helper/ws"
         || path == "/vendor/serve-emu/ws";
     if upgrade {
-        return if allowed_ws { Ok(()) } else { Err(StatusCode::NOT_FOUND) };
+        return if allowed_ws {
+            Ok(())
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        };
     }
     if method == Method::GET || method == Method::HEAD {
         if allowed_get {
@@ -1632,7 +1769,9 @@ fn helper_get_path(path: &str) -> bool {
             *leaf,
             "stream.mjpeg" | "stream.avcc" | "config" | "health" | "ax" | "foreground"
         ),
-        [id, "panel", panel, "stream.avcc"] if !id.is_empty() && (*panel == "1" || *panel == "3") => {
+        [id, "panel", panel, "stream.avcc"]
+            if !id.is_empty() && (*panel == "1" || *panel == "3") =>
+        {
             true
         }
         [id, "webrtc", action] if !id.is_empty() => *action == "offer" || *action == "close",
@@ -1678,13 +1817,17 @@ pub async fn hub(
         return (StatusCode::SERVICE_UNAVAILABLE, "Device hub is not running").into_response();
     };
     if !upgrade
-        && (hub_path == "/vendor/serve-sim/api/screenshot" || hub_path == "/vendor/serve-emu/api/screenshot")
+        && (hub_path == "/vendor/serve-sim/api/screenshot"
+            || hub_path == "/vendor/serve-emu/api/screenshot")
     {
         if let Some(device) = query.get("device") {
             if let Ok(png) = screenshot_png(device) {
                 return (
                     StatusCode::OK,
-                    [("content-type", "image/png"), ("cache-control", "no-store, no-transform")],
+                    [
+                        ("content-type", "image/png"),
+                        ("cache-control", "no-store, no-transform"),
+                    ],
                     png,
                 )
                     .into_response();
@@ -1717,7 +1860,8 @@ pub async fn hub(
             Err(rej) => return rej.into_response(),
         };
         let _ = body;
-        return ws.on_upgrade(move |socket| proxy_ws(socket, upstream.replace("http", "ws"), token));
+        return ws
+            .on_upgrade(move |socket| proxy_ws(socket, upstream.replace("http", "ws"), token));
     }
     proxy_http(method, upstream, token, req).await
 }
@@ -1735,7 +1879,12 @@ fn screenshot_png(device: &str) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-async fn proxy_http(method: Method, url: String, token: String, req: axum::extract::Request) -> Response {
+async fn proxy_http(
+    method: Method,
+    url: String,
+    token: String,
+    req: axum::extract::Request,
+) -> Response {
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -1755,7 +1904,8 @@ async fn proxy_http(method: Method, url: String, token: String, req: axum::extra
     }
     match builder.send().await {
         Ok(response) => {
-            let status = StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let content_type = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -1766,7 +1916,8 @@ async fn proxy_http(method: Method, url: String, token: String, req: axum::extra
             let mut res = Response::new(Body::from(bytes));
             *res.status_mut() = status;
             if let Ok(v) = axum::http::HeaderValue::from_str(&content_type) {
-                res.headers_mut().insert(axum::http::header::CONTENT_TYPE, v);
+                res.headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, v);
             }
             res.headers_mut().insert(
                 axum::http::header::CACHE_CONTROL,
@@ -1788,7 +1939,9 @@ async fn proxy_ws(socket: WebSocket, url: String, token: String) {
     let client_to_up = async {
         while let Some(Ok(msg)) = client_stream.next().await {
             let mapped = match msg {
-                Message::Text(t) => tokio_tungstenite::tungstenite::Message::Text(t.to_string().into()),
+                Message::Text(t) => {
+                    tokio_tungstenite::tungstenite::Message::Text(t.to_string().into())
+                }
                 Message::Binary(b) => tokio_tungstenite::tungstenite::Message::Binary(b),
                 Message::Close(_) => break,
                 _ => continue,
@@ -1801,7 +1954,9 @@ async fn proxy_ws(socket: WebSocket, url: String, token: String) {
     let up_to_client = async {
         while let Some(Ok(msg)) = up_stream.next().await {
             let mapped = match msg {
-                tokio_tungstenite::tungstenite::Message::Text(t) => Message::Text(t.to_string().into()),
+                tokio_tungstenite::tungstenite::Message::Text(t) => {
+                    Message::Text(t.to_string().into())
+                }
                 tokio_tungstenite::tungstenite::Message::Binary(b) => Message::Binary(b),
                 tokio_tungstenite::tungstenite::Message::Close(_) => break,
                 _ => continue,
@@ -1827,10 +1982,8 @@ async fn tokio_tungstenite_connect(
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut req = url.into_client_request().map_err(|e| e.to_string())?;
     if !token.is_empty() {
-        req.headers_mut().insert(
-            "authorization",
-            format!("Bearer {token}").parse().unwrap(),
-        );
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
     }
     tokio_tungstenite::connect_async(req)
         .await
@@ -1858,7 +2011,12 @@ mod tests {
         assert!(hub_path_allowed("/api/devices", false, &Method::GET).is_ok());
         assert!(hub_path_allowed("/secret", false, &Method::GET).is_err());
         assert!(hub_path_allowed("/api/devices/ws", true, &Method::GET).is_ok());
-        assert!(hub_path_allowed("/vendor/serve-sim/helper/udid-1/stream.mjpeg", false, &Method::GET).is_ok());
+        assert!(hub_path_allowed(
+            "/vendor/serve-sim/helper/udid-1/stream.mjpeg",
+            false,
+            &Method::GET
+        )
+        .is_ok());
         assert!(hub_path_allowed("/vendor/serve-emu/api/fold", false, &Method::POST).is_ok());
         assert_eq!(
             hub_path_allowed("/api/devices", false, &Method::POST).unwrap_err(),

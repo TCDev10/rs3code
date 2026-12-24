@@ -15,7 +15,11 @@ fn git(cwd: &str, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
 }
 
 fn empty_status(is_repo: bool) -> (Value, Value) {
@@ -46,11 +50,21 @@ pub fn status(cwd: &str, omit_files: bool) -> (Value, Value) {
     }
     let root = git(cwd, &["rev-parse", "--show-toplevel"]);
     let branch = git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let ref_name = branch.clone().or_else(|| git(cwd, &["rev-parse", "--short", "HEAD"]));
+    let ref_name = branch
+        .clone()
+        .or_else(|| git(cwd, &["rev-parse", "--short", "HEAD"]));
     let remotes = git(cwd, &["remote"]).unwrap_or_default();
     let has_primary_remote = remotes.lines().any(|l| !l.trim().is_empty());
-    let default_branch = git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-        .map(|s| s.trim_start_matches("origin/").to_string());
+    let default_branch = git(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .map(|s| s.trim_start_matches("origin/").to_string());
     let is_default = match (&branch, &default_branch) {
         (Some(b), Some(d)) => b == d,
         (Some(b), None) => b == "main" || b == "master",
@@ -60,7 +74,8 @@ pub fn status(cwd: &str, omit_files: bool) -> (Value, Value) {
     let mut files: Vec<Value> = Vec::new();
     let mut insertions = 0i64;
     let mut deletions = 0i64;
-    let mut numstat: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut numstat: std::collections::HashMap<String, (i64, i64)> =
+        std::collections::HashMap::new();
     for args in [
         ["diff", "--numstat", "HEAD"].as_slice(),
         ["diff", "--numstat", "--cached"].as_slice(),
@@ -115,10 +130,21 @@ pub fn status(cwd: &str, omit_files: bool) -> (Value, Value) {
         "workingTree": working_tree,
     });
 
-    let upstream = git(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+    let upstream = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    );
     let (mut ahead, mut behind) = (0i64, 0i64);
     if upstream.is_some() {
-        if let Some(counts) = git(cwd, &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]) {
+        if let Some(counts) = git(
+            cwd,
+            &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+        ) {
             let parts: Vec<&str> = counts.split_whitespace().collect();
             if parts.len() == 2 {
                 behind = parts[0].parse().unwrap_or(0);
@@ -147,7 +173,9 @@ pub fn full_status(cwd: &str) -> Value {
 }
 
 pub fn branch(cwd: &str) -> Value {
-    if !std::path::Path::new(cwd).is_dir() || git(cwd, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+    if !std::path::Path::new(cwd).is_dir()
+        || git(cwd, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true")
+    {
         return json!({ "refName": null, "isRepo": false });
     }
     let name = git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -180,8 +208,12 @@ pub fn run_git_env(cwd: &str, args: &[&str], env: &[(&str, &str)]) -> GitOutput 
         Ok(out) => GitOutput {
             ok: out.status.success(),
             code: out.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim_end_matches(['\r', '\n']).to_string(),
+            stdout: String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
         },
         Err(e) => GitOutput {
             ok: false,
@@ -265,7 +297,9 @@ fn classify_git_failure(stderr: &str) -> Option<&'static str> {
         Some("push_rejected_by_remote")
     } else if s.contains("cannot lock ref") || s.contains("refusing to") {
         Some("ref_name_conflict")
-    } else if s.contains("unknown revision") || s.contains("pathspec") && s.contains("did not match") {
+    } else if s.contains("unknown revision")
+        || s.contains("pathspec") && s.contains("did not match")
+    {
         Some("ref_not_found")
     } else if s.contains("could not resolve host") || s.contains("unable to access") {
         Some("remote_unreachable")
@@ -288,11 +322,28 @@ pub fn files_digest(files: &[Value]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     for file in files {
-        hasher.update(file.get("path").and_then(Value::as_str).unwrap_or("").as_bytes());
+        hasher.update(
+            file.get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .as_bytes(),
+        );
         hasher.update(b"\0");
-        hasher.update(file.get("insertions").and_then(Value::as_i64).unwrap_or(0).to_string().as_bytes());
+        hasher.update(
+            file.get("insertions")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .to_string()
+                .as_bytes(),
+        );
         hasher.update(b"\0");
-        hasher.update(file.get("deletions").and_then(Value::as_i64).unwrap_or(0).to_string().as_bytes());
+        hasher.update(
+            file.get("deletions")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .to_string()
+                .as_bytes(),
+        );
         hasher.update(b"\n");
     }
     format!("{:x}", hasher.finalize())
@@ -316,7 +367,10 @@ pub fn enrich_status(cwd: &str, omit_files: bool) -> (Value, Value) {
     }
     if omit_files {
         let (full_local, _) = status(cwd, false);
-        if let Some(files) = full_local.pointer("/workingTree/files").and_then(Value::as_array) {
+        if let Some(files) = full_local
+            .pointer("/workingTree/files")
+            .and_then(Value::as_array)
+        {
             local["workingTree"]["filesDigest"] = json!(files_digest(files));
         }
     }
@@ -327,24 +381,42 @@ pub fn enrich_status(cwd: &str, omit_files: bool) -> (Value, Value) {
         remote["aheadOfDefaultCount"] = json!(ahead);
     }
     if let Some(digest) = refs_digest(cwd) {
-        remote["refsRevision"] = json!(digest.bytes().fold(0u64, |acc, b| acc.wrapping_mul(16777619) ^ b as u64) % 1_000_000_007);
+        remote["refsRevision"] = json!(
+            digest
+                .bytes()
+                .fold(0u64, |acc, b| acc.wrapping_mul(16777619) ^ b as u64)
+                % 1_000_000_007
+        );
     }
     (local, remote)
 }
 
 fn branch_changes(cwd: &str) -> Option<Value> {
     let branch = current_branch(cwd)?;
-    let default = git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-        .map(|s| s.trim_start_matches("origin/").to_string())
-        .or_else(|| {
-            if git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/main"]).is_some() {
-                Some("main".into())
-            } else if git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/master"]).is_some() {
-                Some("master".into())
-            } else {
-                None
-            }
-        });
+    let default = git(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .map(|s| s.trim_start_matches("origin/").to_string())
+    .or_else(|| {
+        if git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/main"]).is_some() {
+            Some("main".into())
+        } else if git(
+            cwd,
+            &["show-ref", "--verify", "--quiet", "refs/heads/master"],
+        )
+        .is_some()
+        {
+            Some("master".into())
+        } else {
+            None
+        }
+    });
     let base = default.filter(|d| d != &branch)?;
     let merge_base = git(cwd, &["merge-base", "HEAD", &base])?;
     let mut insertions = 0i64;
@@ -363,9 +435,17 @@ fn branch_changes(cwd: &str) -> Option<Value> {
 
 fn ahead_of_default(cwd: &str) -> Option<i64> {
     let branch = current_branch(cwd)?;
-    let default = git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-        .map(|s| s.trim_start_matches("origin/").to_string())
-        .unwrap_or_else(|| "main".into());
+    let default = git(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .map(|s| s.trim_start_matches("origin/").to_string())
+    .unwrap_or_else(|| "main".into());
     if branch == default {
         return Some(0);
     }
@@ -397,12 +477,25 @@ pub fn refresh_status_result(cwd: &str, omit_result: bool) -> Value {
 
 pub fn pull(cwd: &str) -> Result<Value, String> {
     if !is_repo(cwd) {
-        return Err(git_command_error("vcs.pull", "git pull", cwd, "not a git repository"));
+        return Err(git_command_error(
+            "vcs.pull",
+            "git pull",
+            cwd,
+            "not a git repository",
+        ));
     }
     let ref_name = current_branch(cwd).ok_or_else(|| {
         git_command_error("vcs.pull", "git pull", cwd, "Cannot pull a detached HEAD.")
     })?;
-    let upstream = git(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+    let upstream = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    );
     if upstream.is_none() {
         return Err(git_command_error(
             "vcs.pull",
@@ -413,16 +506,29 @@ pub fn pull(cwd: &str) -> Result<Value, String> {
     }
     let before = git(cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
     let mut out = run_git(cwd, &["pull", "--ff-only"]);
-    if !out.ok && (out.stderr.contains("cannot lock ref") || out.stderr.contains("Unable to create")) {
+    if !out.ok
+        && (out.stderr.contains("cannot lock ref") || out.stderr.contains("Unable to create"))
+    {
         if let (Some(remote), Some(merge)) = (
-            git(cwd, &["config", "--get", &format!("branch.{ref_name}.remote")]),
-            git(cwd, &["config", "--get", &format!("branch.{ref_name}.merge")]),
+            git(
+                cwd,
+                &["config", "--get", &format!("branch.{ref_name}.remote")],
+            ),
+            git(
+                cwd,
+                &["config", "--get", &format!("branch.{ref_name}.merge")],
+            ),
         ) {
             out = run_git(cwd, &["pull", "--ff-only", "--", &remote, &merge]);
         }
     }
     if !out.ok {
-        return Err(git_command_error("vcs.pull", "git pull --ff-only", cwd, &out.stderr));
+        return Err(git_command_error(
+            "vcs.pull",
+            "git pull --ff-only",
+            cwd,
+            &out.stderr,
+        ));
     }
     let after = git(cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
     Ok(json!({
@@ -452,12 +558,30 @@ pub fn list_refs(payload: &Value) -> Result<Value, String> {
     }
     let query = payload.get("query").and_then(Value::as_str);
     let cursor = payload.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100).min(200) as usize;
-    let include_matching_remote = payload.get("includeMatchingRemoteRefs").and_then(Value::as_bool) == Some(true);
-    let ref_kind = payload.get("refKind").and_then(Value::as_str).unwrap_or("all");
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .min(200) as usize;
+    let include_matching_remote = payload
+        .get("includeMatchingRemoteRefs")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let ref_kind = payload
+        .get("refKind")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
     let current = current_branch(cwd);
-    let default_branch = git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-        .map(|s| s.trim_start_matches("origin/").to_string());
+    let default_branch = git(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .map(|s| s.trim_start_matches("origin/").to_string());
     let remotes = git(cwd, &["remote"]).unwrap_or_default();
     let has_primary_remote = remotes.lines().any(|l| !l.trim().is_empty());
     let worktrees = worktree_paths(cwd);
@@ -465,7 +589,14 @@ pub fn list_refs(payload: &Value) -> Result<Value, String> {
     let prefix = git(cwd, &["rev-parse", "--show-prefix"]).unwrap_or_default();
 
     let mut local = Vec::new();
-    if let Some(out) = git(cwd, &["for-each-ref", "--format=%(refname)%09%(upstream)", "refs/heads"]) {
+    if let Some(out) = git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(upstream)",
+            "refs/heads",
+        ],
+    ) {
         for line in out.lines() {
             let mut parts = line.split('\t');
             let full = parts.next().unwrap_or("");
@@ -485,15 +616,29 @@ pub fn list_refs(payload: &Value) -> Result<Value, String> {
         }
     }
     if let Some(branch) = &current {
-        if !local.iter().any(|r| r.get("name").and_then(Value::as_str) == Some(branch.as_str()))
-            && git(cwd, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some()
+        if !local
+            .iter()
+            .any(|r| r.get("name").and_then(Value::as_str) == Some(branch.as_str()))
+            && git(
+                cwd,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_some()
         {
-            local.insert(0, json!({
-                "name": branch,
-                "current": true,
-                "isDefault": default_branch.as_deref() == Some(branch.as_str()),
-                "worktreePath": toplevel,
-            }));
+            local.insert(
+                0,
+                json!({
+                    "name": branch,
+                    "current": true,
+                    "isDefault": default_branch.as_deref() == Some(branch.as_str()),
+                    "worktreePath": toplevel,
+                }),
+            );
         }
     }
 
@@ -502,7 +647,14 @@ pub fn list_refs(payload: &Value) -> Result<Value, String> {
         .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect();
     let mut remote_refs = Vec::new();
-    if let Some(out) = git(cwd, &["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes"]) {
+    if let Some(out) = git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(symref)",
+            "refs/remotes",
+        ],
+    ) {
         for line in out.lines() {
             let mut parts = line.split('\t');
             let full = parts.next().unwrap_or("");
@@ -549,15 +701,23 @@ pub fn list_refs(payload: &Value) -> Result<Value, String> {
             }
         };
         pri(a).cmp(&pri(b)).then_with(|| {
-            a.get("name").and_then(Value::as_str).unwrap_or("").cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+            a.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
         })
     });
     if let Some(q) = query.filter(|q| !q.is_empty()) {
-        combined.retain(|r| ref_search_matches(r.get("name").and_then(Value::as_str).unwrap_or(""), q));
+        combined
+            .retain(|r| ref_search_matches(r.get("name").and_then(Value::as_str).unwrap_or(""), q));
     }
     let total = combined.len();
     let page: Vec<Value> = combined.into_iter().skip(cursor).take(limit).collect();
-    let next = if cursor + page.len() < total { Some(cursor + page.len()) } else { None };
+    let next = if cursor + page.len() < total {
+        Some(cursor + page.len())
+    } else {
+        None
+    };
     let mut result = json!({
         "refs": page,
         "isRepo": true,
@@ -595,16 +755,30 @@ pub fn worktree_paths(cwd: &str) -> std::collections::HashMap<String, String> {
 
 pub fn create_ref(payload: &Value) -> Result<Value, String> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let ref_name = payload.get("refName").and_then(Value::as_str).unwrap_or("").trim();
+    let ref_name = payload
+        .get("refName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if cwd.is_empty() || ref_name.is_empty() {
         return Err("cwd and refName are required".into());
     }
     if !is_repo(cwd) {
-        return Err(git_command_error("vcs.createRef", "git branch", cwd, "not a git repository"));
+        return Err(git_command_error(
+            "vcs.createRef",
+            "git branch",
+            cwd,
+            "not a git repository",
+        ));
     }
     let out = run_git(cwd, &["branch", "--", ref_name]);
     if !out.ok {
-        return Err(git_command_error("vcs.createRef", "git branch", cwd, &out.stderr));
+        return Err(git_command_error(
+            "vcs.createRef",
+            "git branch",
+            cwd,
+            &out.stderr,
+        ));
     }
     if payload.get("switchRef").and_then(Value::as_bool) == Some(true) {
         switch_ref(&json!({ "cwd": cwd, "refName": ref_name }))?;
@@ -614,14 +788,32 @@ pub fn create_ref(payload: &Value) -> Result<Value, String> {
 
 pub fn switch_ref(payload: &Value) -> Result<Value, String> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let ref_name = payload.get("refName").and_then(Value::as_str).unwrap_or("").trim();
+    let ref_name = payload
+        .get("refName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if cwd.is_empty() || ref_name.is_empty() {
         return Err("cwd and refName are required".into());
     }
     if !is_repo(cwd) {
-        return Err(git_command_error("vcs.switchRef", "git checkout", cwd, "not a git repository"));
+        return Err(git_command_error(
+            "vcs.switchRef",
+            "git checkout",
+            cwd,
+            "not a git repository",
+        ));
     }
-    let local = run_git(cwd, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{ref_name}")]).ok;
+    let local = run_git(
+        cwd,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{ref_name}"),
+        ],
+    )
+    .ok;
     let remote_full = if ref_name.contains('/') {
         format!("refs/remotes/{ref_name}")
     } else {
@@ -632,16 +824,34 @@ pub fn switch_ref(payload: &Value) -> Result<Value, String> {
         run_git(cwd, &["checkout", ref_name, "--"])
     } else if remote {
         let local_name = ref_name.rsplit('/').next().unwrap_or(ref_name);
-        if run_git(cwd, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{local_name}")]).ok {
+        if run_git(
+            cwd,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{local_name}"),
+            ],
+        )
+        .ok
+        {
             run_git(cwd, &["checkout", local_name, "--"])
         } else {
-            run_git(cwd, &["checkout", "--track", "-b", local_name, &remote_full])
+            run_git(
+                cwd,
+                &["checkout", "--track", "-b", local_name, &remote_full],
+            )
         }
     } else {
         run_git(cwd, &["checkout", ref_name, "--"])
     };
     if !out.ok {
-        return Err(git_command_error("vcs.switchRef", "git checkout", cwd, &out.stderr));
+        return Err(git_command_error(
+            "vcs.switchRef",
+            "git checkout",
+            cwd,
+            &out.stderr,
+        ));
     }
     Ok(json!({ "refName": current_branch(cwd) }))
 }
@@ -684,7 +894,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rs3-vcs-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         assert!(run_git(dir.to_str().unwrap(), &["init"]).ok);
-        assert!(run_git(dir.to_str().unwrap(), &["config", "user.email", "test@example.com"]).ok);
+        assert!(
+            run_git(
+                dir.to_str().unwrap(),
+                &["config", "user.email", "test@example.com"]
+            )
+            .ok
+        );
         assert!(run_git(dir.to_str().unwrap(), &["config", "user.name", "Test"]).ok);
         fs::write(dir.join("README.md"), "hello\n").unwrap();
         assert!(run_git(dir.to_str().unwrap(), &["add", "README.md"]).ok);
@@ -698,7 +914,11 @@ mod tests {
         let cwd = dir.to_str().unwrap();
         let listed = list_refs(&json!({ "cwd": cwd })).unwrap();
         assert_eq!(listed["isRepo"], true);
-        assert!(listed["refs"].as_array().unwrap().iter().any(|r| r["current"] == true));
+        assert!(listed["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["current"] == true));
 
         create_ref(&json!({ "cwd": cwd, "refName": "feature" })).unwrap();
         switch_ref(&json!({ "cwd": cwd, "refName": "feature" })).unwrap();

@@ -79,10 +79,12 @@ pub(super) fn merge_config(claude: &super::Claude, config: &mut Value) {
                 for model in custom {
                     if let Some(slug) = string(model, "slug") {
                         if !models.iter().any(|m| m["slug"] == slug) {
-                            models.push(json!({"slug":slug,"name":string(model,"name").unwrap_or(slug),
+                            models.push(
+                                json!({"slug":slug,"name":string(model,"name").unwrap_or(slug),
                                 "isCustom":true,"capabilities":{"optionDescriptors":[
                                     {"id":"ultracode","label":"Ultracode","type":"boolean"}
-                                ]}}));
+                                ]}}),
+                            );
                         }
                     }
                 }
@@ -585,7 +587,10 @@ pub(super) async fn refresh(state: &Arc<AppState>, payload: &Value) -> Option<Sn
     None
 }
 
-pub(crate) async fn refresh_live(state: &Arc<AppState>, payload: &Value) -> Option<(String, Value)> {
+pub(crate) async fn refresh_live(
+    state: &Arc<AppState>,
+    payload: &Value,
+) -> Option<(String, Value)> {
     let workspace = if payload["limitsOnly"] == true {
         let limits = json!({"instanceId": payload["instanceId"]});
         refresh(state, &limits).await
@@ -711,7 +716,9 @@ mod tests {
         let (ultracode, _) = catalog(&json!([
             {"value":"opus","resolvedModel":"claude-opus","supportedEffortLevels":["high","ultracode"]}
         ]));
-        let descriptors = ultracode[0]["capabilities"]["optionDescriptors"].as_array().unwrap();
+        let descriptors = ultracode[0]["capabilities"]["optionDescriptors"]
+            .as_array()
+            .unwrap();
         assert_eq!(descriptors[0]["options"].as_array().unwrap().len(), 2);
         assert_eq!(descriptors[1]["id"], "ultracode");
         assert_eq!(slash_commands(None)[0]["name"], "compact");

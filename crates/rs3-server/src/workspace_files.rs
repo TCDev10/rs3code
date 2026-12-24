@@ -92,27 +92,39 @@ fn normalize_root(cwd: &str) -> Result<PathBuf, String> {
     let resolved = if root.is_absolute() {
         root
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(root)
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(root)
     };
     let meta = std::fs::metadata(&resolved)
         .map_err(|_| format!("workspace root not found: {}", resolved.display()))?;
     if !meta.is_dir() {
-        return Err(format!("workspace root is not a directory: {}", resolved.display()));
+        return Err(format!(
+            "workspace root is not a directory: {}",
+            resolved.display()
+        ));
     }
     Ok(resolved)
 }
 
 fn is_git_name(segment: &str) -> bool {
-    let name = segment.split(':').next().unwrap_or(segment).trim_end_matches(['.', ' ']);
+    let name = segment
+        .split(':')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(['.', ' ']);
     name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
 }
 
 fn has_git_segment(path: &Path) -> bool {
-    path.components().any(|c| is_git_name(&c.as_os_str().to_string_lossy()))
+    path.components()
+        .any(|c| is_git_name(&c.as_os_str().to_string_lossy()))
 }
 
 fn is_within(root: &Path, candidate: &Path) -> bool {
-    let Ok(root) = dunce_canonicalize(root) else { return false };
+    let Ok(root) = dunce_canonicalize(root) else {
+        return false;
+    };
     let Ok(candidate) = dunce_canonicalize(candidate) else {
         return candidate.starts_with(&root);
     };
@@ -189,19 +201,31 @@ fn git_output(cwd: &Path, args: &[&str]) -> Option<(i32, Vec<u8>, String)> {
 }
 
 fn git_ok(cwd: &Path, args: &[&str]) -> bool {
-    git_output(cwd, args).map(|(code, _, _)| code == 0).unwrap_or(false)
+    git_output(cwd, args)
+        .map(|(code, _, _)| code == 0)
+        .unwrap_or(false)
 }
 
 fn ignored_set(cwd: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
-    if let Some((0, stdout, _)) =
-        git_output(cwd, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])
-    {
+    if let Some((0, stdout, _)) = git_output(
+        cwd,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    ) {
         for entry in stdout.split(|b| *b == 0) {
             if entry.is_empty() {
                 continue;
             }
-            let path = String::from_utf8_lossy(entry).trim_end_matches('/').replace('\\', "/");
+            let path = String::from_utf8_lossy(entry)
+                .trim_end_matches('/')
+                .replace('\\', "/");
             if !path.is_empty() {
                 set.insert(path);
             }
@@ -236,7 +260,9 @@ fn walk_workspace(root: &Path) -> (Vec<(String, &'static str)>, bool) {
     let mut truncated = false;
     let mut queue = VecDeque::from([root.to_path_buf()]);
     while let Some(dir) = queue.pop_front() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         let mut children: Vec<_> = rd.flatten().collect();
         children.sort_by_key(|e| e.file_name());
         for child in children {
@@ -279,13 +305,15 @@ fn list_entries(payload: &Value) -> Result<Value, String> {
             return Err("Directory must not be a network share or inside .git.".into());
         }
         let real_root = dunce_canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let real_target = dunce_canonicalize(&target).map_err(|e| format!("cannot list directory: {e}"))?;
+        let real_target =
+            dunce_canonicalize(&target).map_err(|e| format!("cannot list directory: {e}"))?;
         if !is_within(&real_root, &real_target) && has_git_segment(&real_target) {
             return Err("Directory must not be a network share or inside .git.".into());
         }
         let ignored = ignored_set(&root);
         let mut entries = Vec::new();
-        let rd = std::fs::read_dir(&real_target).map_err(|e| format!("cannot list directory: {e}"))?;
+        let rd =
+            std::fs::read_dir(&real_target).map_err(|e| format!("cannot list directory: {e}"))?;
         for child in rd.flatten() {
             let name = child.file_name().to_string_lossy().into_owned();
             if is_git_name(&name) {
@@ -295,7 +323,11 @@ fn list_entries(payload: &Value) -> Result<Value, String> {
             let ft = child.file_type().ok();
             let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false)
                 || (ft.map(|t| t.is_symlink()).unwrap_or(false) && full.is_dir());
-            let path = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
+            let path = if rel_dir.is_empty() {
+                name
+            } else {
+                format!("{rel_dir}/{name}")
+            };
             let mut entry = json!({
                 "path": path,
                 "kind": if is_dir { "directory" } else { "file" },
@@ -306,7 +338,11 @@ fn list_entries(payload: &Value) -> Result<Value, String> {
             entries.push(entry);
         }
         entries.sort_by(|a, b| {
-            a["path"].as_str().unwrap_or("").to_lowercase().cmp(&b["path"].as_str().unwrap_or("").to_lowercase())
+            a["path"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["path"].as_str().unwrap_or("").to_lowercase())
         });
         return Ok(json!({ "entries": entries, "truncated": false }));
     }
@@ -370,7 +406,10 @@ fn search_entries(payload: &Value) -> Result<Value, String> {
             scored.push((score, path, entry_kind));
         }
     }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
     if kind != Some("directory") && !image_only {
         if let Some(extra) = nested_worktree_file(&root, query, &scored) {
             scored.insert(0, (0, extra, "file"));
@@ -399,8 +438,16 @@ fn subsequence(hay: &str, needle: &str) -> bool {
     needle.is_empty()
 }
 
-fn nested_worktree_file(root: &Path, query: &str, indexed: &[(i32, String, &'static str)]) -> Option<String> {
-    let relative = query.trim().replace('\\', "/").trim_start_matches("./").to_string();
+fn nested_worktree_file(
+    root: &Path,
+    query: &str,
+    indexed: &[(i32, String, &'static str)],
+) -> Option<String> {
+    let relative = query
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
     if !relative.contains('/')
         || relative.ends_with('/')
         || Path::new(&relative).is_absolute()
@@ -421,9 +468,13 @@ fn nested_worktree_file(root: &Path, query: &str, indexed: &[(i32, String, &'sta
         if fields.iter().any(|f| f.starts_with("prunable")) {
             continue;
         }
-        let Some(worktree) = fields.iter().find_map(|f| f.strip_prefix("worktree ")) else { continue };
+        let Some(worktree) = fields.iter().find_map(|f| f.strip_prefix("worktree ")) else {
+            continue;
+        };
         let wt = PathBuf::from(worktree);
-        let Ok(rel_root) = wt.strip_prefix(&real_cwd) else { continue };
+        let Ok(rel_root) = wt.strip_prefix(&real_cwd) else {
+            continue;
+        };
         if rel_root.as_os_str().is_empty() {
             continue;
         }
@@ -454,7 +505,9 @@ fn search_contents(payload: &Value) -> Result<Value, String> {
     let use_regex = payload.get("useRegex").and_then(Value::as_bool) == Some(true);
     let root = normalize_root(cwd)?;
 
-    if let Some(result) = search_contents_git(&root, query, limit, case_sensitive, whole_word, use_regex) {
+    if let Some(result) =
+        search_contents_git(&root, query, limit, case_sensitive, whole_word, use_regex)
+    {
         return Ok(result);
     }
     search_contents_walk(&root, query, limit, case_sensitive, whole_word, use_regex)
@@ -488,7 +541,13 @@ fn search_contents_git(
     let (code, stdout, stderr) = git_output(root, &args)?;
     let mut regex_fallback = None;
     let stdout = if use_regex && code == 128 {
-        regex_fallback = Some(stderr.lines().next().unwrap_or("invalid regular expression").to_string());
+        regex_fallback = Some(
+            stderr
+                .lines()
+                .next()
+                .unwrap_or("invalid regular expression")
+                .to_string(),
+        );
         let mut fallback = vec!["grep", "-n", "-I", "--untracked", "--no-color", "-F"];
         if !case_sensitive {
             fallback.push("-i");
@@ -509,9 +568,15 @@ fn search_contents_git(
     let mut per_file: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut truncated = false;
     for line in text.lines() {
-        let Some((path, rest)) = line.split_once(':') else { continue };
-        let Some((num, content)) = rest.split_once(':') else { continue };
-        let Ok(line_number) = num.parse::<u64>() else { continue };
+        let Some((path, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((num, content)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line_number) = num.parse::<u64>() else {
+            continue;
+        };
         let count = per_file.entry(path.to_string()).or_insert(0);
         if *count >= CONTENT_MATCHES_PER_FILE {
             truncated = true;
@@ -522,7 +587,13 @@ fn search_contents_git(
             truncated = true;
             break;
         }
-        let ranges = match_ranges(content, query, case_sensitive, whole_word, use_regex && regex_fallback.is_none());
+        let ranges = match_ranges(
+            content,
+            query,
+            case_sensitive,
+            whole_word,
+            use_regex && regex_fallback.is_none(),
+        );
         matches.push(json!({
             "path": path.replace('\\', "/"),
             "lineNumber": line_number,
@@ -549,21 +620,33 @@ fn search_contents_walk(
     let mut matches = Vec::new();
     let mut truncated = false;
     let mut regex_fallback = None;
-    let matcher = build_matcher(query, case_sensitive, whole_word, use_regex, &mut regex_fallback)?;
+    let matcher = build_matcher(
+        query,
+        case_sensitive,
+        whole_word,
+        use_regex,
+        &mut regex_fallback,
+    )?;
     for (path, kind) in walked {
         if kind != "file" {
             continue;
         }
         let full = root.join(&path);
-        let Ok(meta) = std::fs::metadata(&full) else { continue };
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
         if meta.len() > SEARCH_CONTENTS_MAX_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&full) else { continue };
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
         if bytes.contains(&0) {
             continue;
         }
-        let Ok(text) = String::from_utf8(bytes) else { continue };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
         let mut file_hits = 0;
         for (idx, line) in text.lines().enumerate() {
             let ranges = matcher.ranges(line);
@@ -613,8 +696,16 @@ impl LineMatcher {
                 .map(|m| json!({ "start": m.start(), "end": m.end() }))
                 .collect();
         }
-        let hay = if self.case_sensitive { line.to_string() } else { line.to_lowercase() };
-        let needle = if self.case_sensitive { self.needle.clone() } else { self.needle.to_lowercase() };
+        let hay = if self.case_sensitive {
+            line.to_string()
+        } else {
+            line.to_lowercase()
+        };
+        let needle = if self.case_sensitive {
+            self.needle.clone()
+        } else {
+            self.needle.to_lowercase()
+        };
         let mut out = Vec::new();
         let mut start = 0;
         while let Some(pos) = hay[start..].find(&needle) {
@@ -644,20 +735,43 @@ fn build_matcher(
     fallback: &mut Option<String>,
 ) -> Result<LineMatcher, String> {
     if use_regex {
-        let pattern = if whole_word { format!(r"\b(?:{query})\b") } else { query.to_string() };
-        match RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build() {
+        let pattern = if whole_word {
+            format!(r"\b(?:{query})\b")
+        } else {
+            query.to_string()
+        };
+        match RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .build()
+        {
             Ok(regex) => {
-                return Ok(LineMatcher { regex: Some(regex), needle: query.to_string(), case_sensitive, whole_word });
+                return Ok(LineMatcher {
+                    regex: Some(regex),
+                    needle: query.to_string(),
+                    case_sensitive,
+                    whole_word,
+                });
             }
             Err(err) => {
                 *fallback = Some(err.to_string());
             }
         }
     }
-    Ok(LineMatcher { regex: None, needle: query.to_string(), case_sensitive, whole_word })
+    Ok(LineMatcher {
+        regex: None,
+        needle: query.to_string(),
+        case_sensitive,
+        whole_word,
+    })
 }
 
-fn match_ranges(line: &str, query: &str, case_sensitive: bool, whole_word: bool, use_regex: bool) -> Vec<Value> {
+fn match_ranges(
+    line: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> Vec<Value> {
     let mut fallback = None;
     build_matcher(query, case_sensitive, whole_word, use_regex, &mut fallback)
         .map(|m| m.ranges(line))
@@ -666,11 +780,23 @@ fn match_ranges(line: &str, query: &str, case_sensitive: bool, whole_word: bool,
 
 fn list_ignored_files(payload: &Value) -> Result<Value, String> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let query = payload.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
     let root = normalize_root(cwd)?;
     let Some((0, stdout, _)) = git_output(
         &root,
-        &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"],
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ],
     ) else {
         return Ok(json!({ "files": [], "truncated": false }));
     };
@@ -729,27 +855,39 @@ fn known_workspace(state: &AppState, cwd: &Path) -> bool {
 
 fn write_file(state: &AppState, payload: &Value) -> Result<Value, String> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let relative = payload.get("relativePath").and_then(Value::as_str).unwrap_or("");
-    let contents = payload.get("contents").and_then(Value::as_str).unwrap_or("");
+    let relative = payload
+        .get("relativePath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let contents = payload
+        .get("contents")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let root = normalize_root(cwd)?;
     if !known_workspace(state, &root) {
         return Err(format!("workspace '{cwd}' is not a known project"));
     }
     let (target, rel) = resolve_relative(&root, relative)?;
     if has_git_segment(&target) {
-        return Err(format!("Workspace file '{relative}' resolves outside workspace root '{cwd}'"));
+        return Err(format!(
+            "Workspace file '{relative}' resolves outside workspace root '{cwd}'"
+        ));
     }
     let real_root = dunce_canonicalize(&root).unwrap_or_else(|_| root.clone());
     if target.exists() {
         let real_target = dunce_canonicalize(&target).map_err(|e| e.to_string())?;
         if !is_within(&real_root, &real_target) || has_git_segment(&real_target) {
-            return Err(format!("Workspace file '{relative}' resolves outside workspace root '{cwd}'"));
+            return Err(format!(
+                "Workspace file '{relative}' resolves outside workspace root '{cwd}'"
+            ));
         }
     } else if let Some(parent) = target.parent() {
         if parent.exists() {
             let real_parent = dunce_canonicalize(parent).map_err(|e| e.to_string())?;
             if !is_within(&real_root, &real_parent) {
-                return Err(format!("Workspace file '{relative}' resolves outside workspace root '{cwd}'"));
+                return Err(format!(
+                    "Workspace file '{relative}' resolves outside workspace root '{cwd}'"
+                ));
             }
         }
     }
@@ -766,18 +904,26 @@ fn write_file(state: &AppState, payload: &Value) -> Result<Value, String> {
             }
         }
     }
-    std::fs::write(&target, bytes).map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    std::fs::write(&target, bytes)
+        .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
     Ok(json!({ "relativePath": if rel.is_empty() { relative.replace('\\', "/") } else { rel } }))
 }
 
 fn mutate_project(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let (sequence, removed) = state.db.mutate_project(payload, &iso(now_ms()))?;
     if removed {
         let _ = state.shell_changes.send(json!({
             "kind": "project.removed", "sequence": sequence, "projectId": project_id,
         }));
-        let mut project = state.db.project_http(&project_id).unwrap_or_else(|| json!({ "id": project_id }));
+        let mut project = state
+            .db
+            .project_http(&project_id)
+            .unwrap_or_else(|| json!({ "id": project_id }));
         project["deletedAt"] = json!(iso(now_ms()));
         Ok(project)
     } else {
@@ -822,7 +968,10 @@ fn named_project_icon(name: &str) -> String {
         "#d97706", "#16a34a", "#059669", "#0d9488", "#0891b2", "#0284c7", "#2563eb", "#4f46e5",
         "#7c3aed", "#9333ea", "#c026d3", "#db2777", "#e11d48", "#b45309", "#0f766e",
     ];
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     let initials: String = words
         .iter()
         .take(2)
@@ -830,7 +979,11 @@ fn named_project_icon(name: &str) -> String {
         .collect::<String>()
         .to_uppercase();
     let initials = if initials.is_empty() {
-        name.trim().chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+        name.trim()
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into())
     } else {
         initials
     };
@@ -851,7 +1004,11 @@ fn named_project_icon(name: &str) -> String {
 }
 
 fn create_new(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let name = payload.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if name.is_empty() {
         return Err("name is required".into());
     }
@@ -860,7 +1017,11 @@ fn create_new(state: &AppState, payload: &Value) -> Result<Value, String> {
     let slug = slug_name(name);
     let mut workspace = None;
     for attempt in 1..=100 {
-        let folder = if attempt == 1 { slug.clone() } else { format!("{slug}-{attempt}") };
+        let folder = if attempt == 1 {
+            slug.clone()
+        } else {
+            format!("{slug}-{attempt}")
+        };
         let path = projects_root.join(folder);
         match std::fs::create_dir(&path) {
             Ok(()) => {
@@ -877,7 +1038,11 @@ fn create_new(state: &AppState, payload: &Value) -> Result<Value, String> {
         .and_then(|(code, out, _)| {
             if code == 0 {
                 let b = String::from_utf8_lossy(&out).trim().to_string();
-                if b.is_empty() { None } else { Some(b) }
+                if b.is_empty() {
+                    None
+                } else {
+                    Some(b)
+                }
             } else {
                 None
             }
@@ -892,8 +1057,20 @@ fn create_new(state: &AppState, payload: &Value) -> Result<Value, String> {
     );
     std::fs::create_dir_all(workspace.join("assets")).map_err(|e| e.to_string())?;
     std::fs::write(workspace.join("README.md"), readme).map_err(|e| e.to_string())?;
-    std::fs::write(workspace.join("assets/icon.svg"), named_project_icon(name)).map_err(|e| e.to_string())?;
-    let _ = git_ok(&workspace, &["-c", "core.safecrlf=false", "add", "--force", "--", "README.md", "assets/icon.svg"]);
+    std::fs::write(workspace.join("assets/icon.svg"), named_project_icon(name))
+        .map_err(|e| e.to_string())?;
+    let _ = git_ok(
+        &workspace,
+        &[
+            "-c",
+            "core.safecrlf=false",
+            "add",
+            "--force",
+            "--",
+            "README.md",
+            "assets/icon.svg",
+        ],
+    );
     let commit = git_output(&workspace, &["commit", "-m", "Initial commit"]);
     let commit_error = match commit {
         Some((0, _, _)) => None,
@@ -966,7 +1143,9 @@ fn is_scratch_project(state: &AppState, project_id: &str) -> bool {
     state
         .db
         .project_root(project_id)
-        .map(|root| Path::new(&root) == scratch_root(state) || root == scratch_root(state).to_string_lossy())
+        .map(|root| {
+            Path::new(&root) == scratch_root(state) || root == scratch_root(state).to_string_lossy()
+        })
         .unwrap_or(false)
 }
 
@@ -997,7 +1176,12 @@ fn folder_words(text: &str) -> String {
         .map(|w| w.to_ascii_lowercase())
         .collect();
     let joined = words.join("-");
-    joined.chars().take(48).collect::<String>().trim_end_matches('-').to_string()
+    joined
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string()
 }
 
 fn claim_scratch_folder(state: &AppState, thread_id: &str, title: &str) -> Result<String, String> {
@@ -1005,7 +1189,11 @@ fn claim_scratch_folder(state: &AppState, thread_id: &str, title: &str) -> Resul
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let date = iso(now_ms()).chars().take(10).collect::<String>();
     let words = folder_words(title);
-    let id: String = thread_id.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let id: String = thread_id
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     let folder_for = |id_part: &str| {
         let mut parts = vec![date.clone()];
         if !words.is_empty() {
@@ -1017,7 +1205,15 @@ fn claim_scratch_folder(state: &AppState, thread_id: &str, title: &str) -> Resul
         root.join(parts.join("-"))
     };
     let candidates = [
-        folder_for(&id.chars().rev().take(8).collect::<String>().chars().rev().collect::<String>()),
+        folder_for(
+            &id.chars()
+                .rev()
+                .take(8)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>(),
+        ),
         folder_for(&id),
     ];
     for path in candidates {
@@ -1035,20 +1231,37 @@ fn claim_scratch_folder(state: &AppState, thread_id: &str, title: &str) -> Resul
 }
 
 fn create_from_thread(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).ok_or("threadId is required")?;
-    let thread = state.db.thread_payload(thread_id).ok_or("Thread not found.")?;
-    let project_id = thread.get("projectId").and_then(Value::as_str).unwrap_or("");
-    let folder = thread_cwd(state, &thread).ok_or("Only a No project thread with its own folder can become a project.")?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or("threadId is required")?;
+    let thread = state
+        .db
+        .thread_payload(thread_id)
+        .ok_or("Thread not found.")?;
+    let project_id = thread
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let folder = thread_cwd(state, &thread)
+        .ok_or("Only a No project thread with its own folder can become a project.")?;
     let scratch = scratch_root(state);
-    let parent = Path::new(&folder).parent().map(Path::to_path_buf).unwrap_or_default();
-    let same_parent = dunce_canonicalize(&parent).ok() == dunce_canonicalize(&scratch).ok()
-        || parent == scratch;
+    let parent = Path::new(&folder)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let same_parent =
+        dunce_canonicalize(&parent).ok() == dunce_canonicalize(&scratch).ok() || parent == scratch;
     let scratch_project = is_scratch_project(state, project_id);
-    let already = state.db.project_root(project_id).as_deref() == Some(folder.as_str()) && !scratch_project;
+    let already =
+        state.db.project_root(project_id).as_deref() == Some(folder.as_str()) && !scratch_project;
     if !same_parent || !(scratch_project || already) {
         return Err("Only a No project thread with its own folder can become a project.".into());
     }
-    let title = thread.get("title").and_then(Value::as_str).unwrap_or("Project");
+    let title = thread
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Project");
     let new_id = if already {
         project_id.to_string()
     } else if let Some(existing) = state.db.project_id_by_root(&folder) {
@@ -1075,18 +1288,27 @@ fn create_from_thread(state: &AppState, payload: &Value) -> Result<Value, String
         let other_id = other.get("id").and_then(Value::as_str).unwrap_or("");
         let other_project = other.get("projectId").and_then(Value::as_str).unwrap_or("");
         let other_cwd = thread_cwd(state, &other);
-        if other_cwd.as_deref() == Some(folder.as_str()) && (is_scratch_project(state, other_project) || other_id == thread_id)
+        if other_cwd.as_deref() == Some(folder.as_str())
+            && (is_scratch_project(state, other_project) || other_id == thread_id)
         {
-            state.db.move_thread_workspace(other_id, &new_id, None, &now)?;
+            state
+                .db
+                .move_thread_workspace(other_id, &new_id, None, &now)?;
         }
     }
     Ok(json!({ "projectId": new_id }))
 }
 
 fn move_workspace(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).ok_or("threadId is required")?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or("threadId is required")?;
     let target = payload.get("target").ok_or("target is required")?;
-    let thread = state.db.thread_payload(thread_id).ok_or("Thread is unavailable.")?;
+    let thread = state
+        .db
+        .thread_payload(thread_id)
+        .ok_or("Thread is unavailable.")?;
     if thread.get("deletedAt").and_then(Value::as_str).is_some()
         || thread.get("archivedAt").and_then(Value::as_str).is_some()
     {
@@ -1096,12 +1318,20 @@ fn move_workspace(state: &AppState, payload: &Value) -> Result<Value, String> {
     let now = iso(now_ms());
     match kind {
         "project" => {
-            let project_id = target.get("projectId").and_then(Value::as_str).ok_or("projectId is required")?;
-            let project = state.db.project(project_id).ok_or("The destination project is unavailable.")?;
+            let project_id = target
+                .get("projectId")
+                .and_then(Value::as_str)
+                .ok_or("projectId is required")?;
+            let project = state
+                .db
+                .project(project_id)
+                .ok_or("The destination project is unavailable.")?;
             if project.get("archivedAt").and_then(Value::as_str).is_some() {
                 return Err("The destination project is unavailable.".into());
             }
-            state.db.move_thread_workspace(thread_id, project_id, None, &now)?;
+            state
+                .db
+                .move_thread_workspace(thread_id, project_id, None, &now)?;
             Ok(json!({
                 "projectId": project_id,
                 "cwd": project.get("workspaceRoot").cloned().unwrap_or(Value::Null),
@@ -1109,10 +1339,15 @@ fn move_workspace(state: &AppState, payload: &Value) -> Result<Value, String> {
         }
         "scratch" => {
             let project_id = ensure_scratch(state)?;
-            let current_project = thread.get("projectId").and_then(Value::as_str).unwrap_or("");
+            let current_project = thread
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let existing = thread.get("worktreePath").and_then(Value::as_str);
             let worktree = if current_project == project_id {
-                existing.filter(|p| Path::new(p).is_dir()).map(str::to_string)
+                existing
+                    .filter(|p| Path::new(p).is_dir())
+                    .map(str::to_string)
             } else {
                 None
             };
@@ -1121,14 +1356,22 @@ fn move_workspace(state: &AppState, payload: &Value) -> Result<Value, String> {
                 None => claim_scratch_folder(
                     state,
                     thread_id,
-                    thread.get("title").and_then(Value::as_str).unwrap_or("thread"),
+                    thread
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("thread"),
                 )?,
             };
-            state.db.move_thread_workspace(thread_id, &project_id, Some(&worktree), &now)?;
+            state
+                .db
+                .move_thread_workspace(thread_id, &project_id, Some(&worktree), &now)?;
             Ok(json!({ "projectId": project_id, "cwd": worktree }))
         }
         "directory" => {
-            let path = target.get("path").and_then(Value::as_str).ok_or("path is required")?;
+            let path = target
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("path is required")?;
             let expanded = expand_home(path);
             if !expanded.is_absolute() {
                 return Err("Enter an absolute path on the thread's machine.".into());
@@ -1138,19 +1381,32 @@ fn move_workspace(state: &AppState, payload: &Value) -> Result<Value, String> {
             if !real.is_dir() {
                 return Err(format!("The destination directory is unavailable: {path}"));
             }
-            let project_id = thread.get("projectId").and_then(Value::as_str).unwrap_or("");
+            let project_id = thread
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let cwd = real.to_string_lossy().into_owned();
-            state.db.move_thread_workspace(thread_id, project_id, Some(&cwd), &now)?;
+            state
+                .db
+                .move_thread_workspace(thread_id, project_id, Some(&cwd), &now)?;
             Ok(json!({ "projectId": project_id, "cwd": cwd }))
         }
         "project-directory" => {
-            let path = target.get("path").and_then(Value::as_str).ok_or("path is required")?;
+            let path = target
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("path is required")?;
             let expanded = expand_home(path);
             if !expanded.is_absolute() {
                 return Err("Enter an absolute path on the thread's machine.".into());
             }
-            let project_id = thread.get("projectId").and_then(Value::as_str).unwrap_or("");
-            if is_scratch_project(state, project_id) || thread.get("worktreePath").and_then(Value::as_str).is_some() {
+            let project_id = thread
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if is_scratch_project(state, project_id)
+                || thread.get("worktreePath").and_then(Value::as_str).is_some()
+            {
                 return Err("This thread does not use the project directory.".into());
             }
             let current_root = state.db.project_root(project_id).unwrap_or_default();
@@ -1214,19 +1470,29 @@ fn which(cmd: &str) -> Option<PathBuf> {
 }
 
 fn open_in_editor(payload: &Value) -> Result<Value, String> {
-    let cwd = payload.get("cwd").and_then(Value::as_str).ok_or("cwd is required")?;
-    let editor = payload.get("editor").and_then(Value::as_str).ok_or("editor is required")?;
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .ok_or("cwd is required")?;
+    let editor = payload
+        .get("editor")
+        .and_then(Value::as_str)
+        .ok_or("editor is required")?;
     let expanded = expand_home(cwd);
     let (bin, base) = editor_command(editor).ok_or_else(|| format!("unknown editor '{editor}'"))?;
     let command = if editor == "zed" {
-        which("zeditor").or_else(|| which("zed")).ok_or("Zed is not installed.")?
+        which("zeditor")
+            .or_else(|| which("zed"))
+            .ok_or("Zed is not installed.")?
     } else {
         which(bin).ok_or_else(|| format!("{bin} is not installed."))?
     };
     let mut args: Vec<String> = base.iter().map(|s| s.to_string()).collect();
     let position = payload.get("position");
     let line = position.and_then(|p| p.get("line")).and_then(Value::as_u64);
-    let column = position.and_then(|p| p.get("column")).and_then(Value::as_u64);
+    let column = position
+        .and_then(|p| p.get("column"))
+        .and_then(Value::as_u64);
     match editor {
         "file-manager" => {
             args.push(expanded.to_string_lossy().into_owned());
@@ -1241,7 +1507,19 @@ fn open_in_editor(payload: &Value) -> Result<Value, String> {
             }
             args.push(target);
         }
-        e if matches!(e, "idea" | "webstorm" | "pycharm" | "goland" | "phpstorm" | "rubymine" | "rider" | "clion" | "rustrover") => {
+        e if matches!(
+            e,
+            "idea"
+                | "webstorm"
+                | "pycharm"
+                | "goland"
+                | "phpstorm"
+                | "rubymine"
+                | "rider"
+                | "clion"
+                | "rustrover"
+        ) =>
+        {
             if let Some(root) = payload.get("projectRoot").and_then(Value::as_str) {
                 args.push(expand_home(root).to_string_lossy().into_owned());
             }
@@ -1299,7 +1577,8 @@ fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         return Some("image/webp");
     }
-    if bytes.starts_with(&[0x50, 0x4b, 0x03, 0x04]) || bytes.starts_with(&[0x50, 0x4b, 0x05, 0x06]) {
+    if bytes.starts_with(&[0x50, 0x4b, 0x03, 0x04]) || bytes.starts_with(&[0x50, 0x4b, 0x05, 0x06])
+    {
         return Some("application/zip");
     }
     if bytes.starts_with(b"%PDF-") {
@@ -1319,7 +1598,9 @@ fn metadata_for_path(state: &AppState, raw: &str) -> Value {
     if server_internal(state, &path) {
         return Value::Null;
     }
-    let Ok(meta) = std::fs::metadata(&path) else { return Value::Null };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Value::Null;
+    };
     if meta.is_dir() {
         return json!({ "kind": "directory" });
     }
@@ -1355,7 +1636,12 @@ fn bounded_name(name: &str) -> String {
     if trimmed.chars().count() <= FOLDER_NAME_MAX {
         trimmed.to_string()
     } else {
-        trimmed.chars().take(FOLDER_NAME_MAX).collect::<String>().trim_end().to_string()
+        trimmed
+            .chars()
+            .take(FOLDER_NAME_MAX)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
     }
 }
 
@@ -1400,7 +1686,11 @@ fn read_code_workspace(root: &Path, name: &str) -> Option<Vec<(PathBuf, String)>
     let folders = value.get("folders")?.as_array()?;
     let mut out = Vec::new();
     for folder in folders {
-        let path = folder.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        let path = folder
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if path.is_empty() {
             continue;
         }
@@ -1413,7 +1703,14 @@ fn read_code_workspace(root: &Path, name: &str) -> Option<Vec<(PathBuf, String)>
             .get("name")
             .and_then(Value::as_str)
             .map(bounded_name)
-            .unwrap_or_else(|| bounded_name(&resolved.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            .unwrap_or_else(|| {
+                bounded_name(
+                    &resolved
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            });
         out.push((resolved, name));
     }
     Some(out)
@@ -1425,7 +1722,9 @@ fn scan_folders_inner(workspace_root: &str, limit: usize) -> Result<Value, Strin
         if expanded.is_absolute() {
             expanded
         } else {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(expanded)
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(expanded)
         }
     };
     let mut names: Vec<String> = std::fs::read_dir(&root)
@@ -1470,7 +1769,8 @@ fn scan_folders_inner(workspace_root: &str, limit: usize) -> Result<Value, Strin
             }
         }
     }
-    let submodules = parse_gitmodules(&std::fs::read_to_string(root.join(".gitmodules")).unwrap_or_default());
+    let submodules =
+        parse_gitmodules(&std::fs::read_to_string(root.join(".gitmodules")).unwrap_or_default());
     let real_root = dunce_canonicalize(&root).unwrap_or_else(|_| root.clone());
     let mut seen = HashSet::new();
     let mut folders = Vec::new();
@@ -1514,7 +1814,10 @@ fn scan_folders_inner(workspace_root: &str, limit: usize) -> Result<Value, Strin
 }
 
 fn scan_folders(payload: &Value) -> Result<Value, String> {
-    let root = payload.get("workspaceRoot").and_then(Value::as_str).unwrap_or("");
+    let root = payload
+        .get("workspaceRoot")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     scan_folders_inner(root, TRACKED_FOLDERS_MAX)
 }
 
@@ -1583,7 +1886,8 @@ fn parse_lenient_json(raw: &str) -> Option<Value> {
 }
 
 fn discovered_folders(root: &Path) -> Vec<Value> {
-    let scan = scan_folders_inner(&root.to_string_lossy(), usize::MAX).unwrap_or(json!({ "folders": [] }));
+    let scan =
+        scan_folders_inner(&root.to_string_lossy(), usize::MAX).unwrap_or(json!({ "folders": [] }));
     let ignored = ignore_repositories(root);
     let real_root = dunce_canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut out = Vec::new();
@@ -1638,12 +1942,18 @@ fn merge_folders(discovered: Vec<Value>, tracked: &[Value]) -> Vec<Value> {
 }
 
 fn list_folders(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let project_id = payload.get("projectId").and_then(Value::as_str).ok_or("projectId is required")?;
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .ok_or("projectId is required")?;
     let project = state
         .db
         .project(project_id)
         .ok_or_else(|| format!("Project {project_id} was not found."))?;
-    let root = project.get("workspaceRoot").and_then(Value::as_str).unwrap_or("");
+    let root = project
+        .get("workspaceRoot")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let tracked = project
         .get("trackedFolders")
         .and_then(Value::as_array)
@@ -1663,7 +1973,10 @@ fn list_folders(state: &AppState, payload: &Value) -> Result<Value, String> {
             item["discovered"] = json!(true);
         }
         if state_name == "git" {
-            if let Some((1, _, _)) = git_output(Path::new(path), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+            if let Some((1, _, _)) = git_output(
+                Path::new(path),
+                &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            ) {
                 item["hasCommits"] = json!(false);
             }
         }
@@ -1691,7 +2004,10 @@ fn ancestor_candidates(path: &Path) -> Vec<String> {
 }
 
 fn task_folder(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let worktree = payload.get("worktreePath").and_then(Value::as_str).unwrap_or("");
+    let worktree = payload
+        .get("worktreePath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let path = PathBuf::from(worktree);
     if !path.is_absolute() {
         return Ok(json!({ "taskFolder": null }));
@@ -1701,7 +2017,10 @@ fn task_folder(state: &AppState, payload: &Value) -> Result<Value, String> {
 }
 
 fn add_task_folder_repository(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).ok_or("threadId is required")?;
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or("threadId is required")?;
     let repository_path = payload
         .get("repositoryPath")
         .and_then(Value::as_str)
@@ -1722,7 +2041,11 @@ fn add_task_folder_repository(state: &AppState, payload: &Value) -> Result<Value
         .db
         .find_task_folder(&ancestor_candidates(Path::new(worktree)))?
         .ok_or("This thread does not work in a worktree.")?;
-    let project_id = folder.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
+    let project_id = folder
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let listed = list_folders(state, &json!({ "projectId": project_id }))?;
     let resolved_repo = dunce_canonicalize(Path::new(repository_path))
         .unwrap_or_else(|_| PathBuf::from(repository_path));
@@ -1734,7 +2057,8 @@ fn add_task_folder_repository(state: &AppState, payload: &Value) -> Result<Value
                 f.get("path")
                     .and_then(Value::as_str)
                     .map(|p| {
-                        dunce_canonicalize(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p)) == resolved_repo
+                        dunce_canonicalize(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p))
+                            == resolved_repo
                             || p == repository_path
                     })
                     .unwrap_or(false)
@@ -1745,13 +2069,20 @@ fn add_task_folder_repository(state: &AppState, payload: &Value) -> Result<Value
     if tracked.get("state").and_then(Value::as_str) != Some("git") {
         return Err(format!("\"{repository_path}\" is not a Git repository."));
     }
-    let name = tracked.get("name").and_then(Value::as_str).unwrap_or("repository").to_string();
+    let name = tracked
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("repository")
+        .to_string();
     let already = folder
         .get("repositories")
         .and_then(Value::as_array)
         .map(|repos| {
-            repos.iter().any(|r| r.get("repositoryPath").and_then(Value::as_str) == Some(repository_path)
-                || r.get("repositoryPath").and_then(Value::as_str) == Some(resolved_repo.to_string_lossy().as_ref()))
+            repos.iter().any(|r| {
+                r.get("repositoryPath").and_then(Value::as_str) == Some(repository_path)
+                    || r.get("repositoryPath").and_then(Value::as_str)
+                        == Some(resolved_repo.to_string_lossy().as_ref())
+            })
         })
         .unwrap_or(false);
     if already {
@@ -1765,7 +2096,9 @@ fn add_task_folder_repository(state: &AppState, payload: &Value) -> Result<Value
         ));
     }
     let root = PathBuf::from(folder.get("root").and_then(Value::as_str).unwrap_or(""));
-    let rel = resolved_repo.strip_prefix(&anchor).unwrap_or(resolved_repo.as_path());
+    let rel = resolved_repo
+        .strip_prefix(&anchor)
+        .unwrap_or(resolved_repo.as_path());
     let worktree_path = root.join(rel);
     if worktree_path.exists()
         && std::fs::read_dir(&worktree_path)
@@ -1863,11 +2196,18 @@ fn worktree_layout(root: &Path) -> (Option<String>, Option<String>) {
 fn command_hash(command: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(command.as_bytes());
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn layout_commands(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let project_id = payload.get("projectId").and_then(Value::as_str).ok_or("projectId is required")?;
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .ok_or("projectId is required")?;
     let root = state
         .db
         .project_root(project_id)
@@ -1888,7 +2228,10 @@ fn layout_commands(state: &AppState, payload: &Value) -> Result<Value, String> {
 }
 
 fn approve_layout_commands(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let project_id = payload.get("projectId").and_then(Value::as_str).ok_or("projectId is required")?;
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .ok_or("projectId is required")?;
     let approvals = payload
         .get("approvals")
         .and_then(Value::as_array)
@@ -1901,12 +2244,17 @@ fn approve_layout_commands(state: &AppState, payload: &Value) -> Result<Value, S
         }
         match approval.get("command") {
             Some(Value::Null) | None => {
-                state.db.set_layout_command_approval(project_id, kind, None, &now)?;
-            }
-            Some(Value::String(command)) => {
                 state
                     .db
-                    .set_layout_command_approval(project_id, kind, Some(&command_hash(command)), &now)?;
+                    .set_layout_command_approval(project_id, kind, None, &now)?;
+            }
+            Some(Value::String(command)) => {
+                state.db.set_layout_command_approval(
+                    project_id,
+                    kind,
+                    Some(&command_hash(command)),
+                    &now,
+                )?;
             }
             _ => {}
         }
@@ -2047,7 +2395,9 @@ mod tests {
         let state = test_state(&home);
         let created = create_new(&state, &json!({ "name": "Pinball Stats" })).unwrap();
         let project_id = created["projectId"].as_str().unwrap();
-        assert!(Path::new(created["workspaceRoot"].as_str().unwrap()).join("README.md").is_file());
+        assert!(Path::new(created["workspaceRoot"].as_str().unwrap())
+            .join("README.md")
+            .is_file());
 
         let scratch = ensure_scratch(&state).unwrap();
         let folder = home.join("scratch").join("thread-folder");

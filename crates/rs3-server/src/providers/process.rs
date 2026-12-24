@@ -120,7 +120,11 @@ pub async fn run_cmd(
     }
 }
 
-pub async fn http_get(url: &str, bearer: Option<&str>, timeout_ms: u64) -> Result<(u16, String), String> {
+pub async fn http_get(
+    url: &str,
+    bearer: Option<&str>,
+    timeout_ms: u64,
+) -> Result<(u16, String), String> {
     http_request("GET", url, bearer, None, timeout_ms).await
 }
 

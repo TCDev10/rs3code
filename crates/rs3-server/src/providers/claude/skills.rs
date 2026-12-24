@@ -67,12 +67,12 @@ fn collect(
         if parsed.malformed {
             continue;
         }
-        if parsed
-            .name
-            .as_deref()
-            .is_some_and(|declared| declared.eq_ignore_ascii_case("anthropic-skills")
-                || declared.to_ascii_lowercase().starts_with("anthropic-skills:"))
-        {
+        if parsed.name.as_deref().is_some_and(|declared| {
+            declared.eq_ignore_ascii_case("anthropic-skills")
+                || declared
+                    .to_ascii_lowercase()
+                    .starts_with("anthropic-skills:")
+        }) {
             continue;
         }
         let override_ = overrides.get(&name);
@@ -144,7 +144,10 @@ fn frontmatter(contents: &str) -> Frontmatter {
     }
     Frontmatter {
         malformed: false,
-        name: fields.get("name").cloned().filter(|value| !value.is_empty()),
+        name: fields
+            .get("name")
+            .cloned()
+            .filter(|value| !value.is_empty()),
         description: fields
             .get("description")
             .cloned()
@@ -152,7 +155,9 @@ fn frontmatter(contents: &str) -> Frontmatter {
         user_invocation_only: fields
             .get("disable-model-invocation")
             .is_some_and(|value| boolean(value) == Some(true)),
-        user_invocable: fields.get("user-invocable").and_then(|value| boolean(value)),
+        user_invocable: fields
+            .get("user-invocable")
+            .and_then(|value| boolean(value)),
     }
 }
 
@@ -260,8 +265,11 @@ fn managed_dir() -> Option<PathBuf> {
 
 fn managed_settings() -> Option<PathBuf> {
     if cfg!(windows) {
-        std::env::var_os("ProgramData")
-            .map(|root| PathBuf::from(root).join("ClaudeCode").join("managed-settings.json"))
+        std::env::var_os("ProgramData").map(|root| {
+            PathBuf::from(root)
+                .join("ClaudeCode")
+                .join("managed-settings.json")
+        })
     } else {
         managed_dir().map(|dir| dir.join("managed-settings.json"))
     }
@@ -293,7 +301,10 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(cwd.join(".claude").join("skills").join("lint")).unwrap();
         std::fs::write(
-            cwd.join(".claude").join("skills").join("lint").join("SKILL.md"),
+            cwd.join(".claude")
+                .join("skills")
+                .join("lint")
+                .join("SKILL.md"),
             "---\ndescription: Lint the tree\nuser-invocable: false\n---\n",
         )
         .unwrap();

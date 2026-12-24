@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 pub fn check_source(settings: &Value, source: &Value) -> Value {
     let provider = source.get("provider").and_then(Value::as_str).unwrap_or("");
-    let reference = source.get("reference").and_then(Value::as_str).unwrap_or("");
+    let reference = source
+        .get("reference")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let label = provider_label(settings, provider);
     match read_secret(settings, provider, reference) {
         Some(value) if !value.trim().is_empty() => json!({ "_tag": "Resolved" }),
@@ -53,7 +56,14 @@ fn read_one_password(config: &Value, reference: &str) -> Option<String> {
         return None;
     }
     let mut cmd = std::process::Command::new("op");
-    cmd.args(["--cache=false", "read", "--account", account, "--no-newline", reference]);
+    cmd.args([
+        "--cache=false",
+        "read",
+        "--account",
+        account,
+        "--no-newline",
+        reference,
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -63,20 +73,35 @@ fn read_one_password(config: &Value, reference: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8(out.stdout).ok().map(|s| s.trim().to_string())
+    String::from_utf8(out.stdout)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
-pub fn answer_secret(db: &Database, t3_home: &Path, settings: &Value, input: &Value) -> Result<(), Value> {
+pub fn answer_secret(
+    db: &Database,
+    t3_home: &Path,
+    settings: &Value,
+    input: &Value,
+) -> Result<(), Value> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
-    let turn_item_id = input.get("turnItemId").and_then(Value::as_str).unwrap_or("");
+    let turn_item_id = input
+        .get("turnItemId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let answer = input.get("answer").cloned().unwrap_or(Value::Null);
-    let Some((item, status, run_id, node_id, payload)) = db.turn_item_record(thread_id, turn_item_id) else {
+    let Some((item, status, run_id, node_id, payload)) =
+        db.turn_item_record(thread_id, turn_item_id)
+    else {
         return Err(secret_error("not_found"));
     };
     if item != "secret_request" {
         return Err(secret_error("not_found"));
     }
-    let secret_status = payload.get("secretStatus").and_then(Value::as_str).unwrap_or("pending");
+    let secret_status = payload
+        .get("secretStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
     if secret_status != "pending" {
         return Err(secret_error("already_answered"));
     }
@@ -90,13 +115,29 @@ pub fn answer_secret(db: &Database, t3_home: &Path, settings: &Value, input: &Va
     let next_status = if answer_type == "decline" {
         "declined"
     } else {
-        store_secret_answer(t3_home, thread_id, turn_item_id, &payload, &answer, settings)?;
+        store_secret_answer(
+            t3_home,
+            thread_id,
+            turn_item_id,
+            &payload,
+            &answer,
+            settings,
+        )?;
         "saved"
     };
     let mut next = payload;
     next["secretStatus"] = json!(next_status);
     if db
-        .update_turn_item(thread_id, turn_item_id, &next, if next_status == "declined" { "completed" } else { "completed" })
+        .update_turn_item(
+            thread_id,
+            turn_item_id,
+            &next,
+            if next_status == "declined" {
+                "completed"
+            } else {
+                "completed"
+            },
+        )
         .is_err()
     {
         return Err(secret_error("record_failed"));
@@ -129,15 +170,27 @@ fn store_secret_answer(
         }
         for field in fields {
             let name = field.get("name").and_then(Value::as_str).unwrap_or("");
-            if values.get(name).and_then(Value::as_str).unwrap_or("").is_empty() {
+            if values
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            {
                 return Err(secret_error("fields_mismatch"));
             }
         }
         values.clone()
     } else if let Some(reference) = answer.get("reference") {
-        let provider = reference.get("provider").and_then(Value::as_str).unwrap_or("");
-        let path = reference.get("reference").and_then(Value::as_str).unwrap_or("");
-        let Some(secret) = read_secret(settings, provider, path).filter(|s| !s.trim().is_empty()) else {
+        let provider = reference
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let path = reference
+            .get("reference")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(secret) = read_secret(settings, provider, path).filter(|s| !s.trim().is_empty())
+        else {
             return Err(json!({
                 "_tag": "SecretRequestError",
                 "reason": "reference_unreadable",
@@ -175,9 +228,14 @@ fn secret_store_path(dir: &Path, thread_id: &str, turn_item_id: &str) -> PathBuf
 
 pub fn answer_feedback(db: &Database, input: &Value) -> Result<(), Value> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
-    let turn_item_id = input.get("turnItemId").and_then(Value::as_str).unwrap_or("");
+    let turn_item_id = input
+        .get("turnItemId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let answer = input.get("answer").and_then(Value::as_str).unwrap_or("");
-    let Some((item_type, status, run_id, node_id, mut payload)) = db.turn_item_record(thread_id, turn_item_id) else {
+    let Some((item_type, status, run_id, node_id, mut payload)) =
+        db.turn_item_record(thread_id, turn_item_id)
+    else {
         return Err(feedback_error("not_found"));
     };
     if item_type != "feedback_request"
@@ -187,10 +245,18 @@ pub fn answer_feedback(db: &Database, input: &Value) -> Result<(), Value> {
     {
         return Err(feedback_error("not_found"));
     }
-    if payload.get("threadId").and_then(Value::as_str).unwrap_or(thread_id) != thread_id {
+    if payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or(thread_id)
+        != thread_id
+    {
         return Err(feedback_error("not_found"));
     }
-    let feedback_status = payload.get("feedbackStatus").and_then(Value::as_str).unwrap_or("pending");
+    let feedback_status = payload
+        .get("feedbackStatus")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
     if feedback_status != "pending" || status != "waiting" {
         return Err(feedback_error("already_answered"));
     }
@@ -201,7 +267,10 @@ pub fn answer_feedback(db: &Database, input: &Value) -> Result<(), Value> {
         let preview = payload.get("preview").cloned().unwrap_or(json!({}));
         let include = input.get("includeConversation").and_then(Value::as_bool) == Some(true);
         let trace = if include {
-            payload.get("conversationTrace").cloned().or_else(|| preview.get("trace").cloned())
+            payload
+                .get("conversationTrace")
+                .cloned()
+                .or_else(|| preview.get("trace").cloned())
         } else {
             preview.get("trace").cloned()
         };
@@ -210,11 +279,23 @@ pub fn answer_feedback(db: &Database, input: &Value) -> Result<(), Value> {
             thread_id,
             &run_id,
             &iso(now_ms()),
-            preview.get("kind").and_then(Value::as_str).unwrap_or("problem"),
-            preview.get("subject").and_then(Value::as_str).unwrap_or("feedback"),
-            preview.get("expected").and_then(Value::as_str).unwrap_or(""),
+            preview
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("problem"),
+            preview
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("feedback"),
+            preview
+                .get("expected")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
             preview.get("actual").and_then(Value::as_str).unwrap_or(""),
-            preview.get("workaround").and_then(Value::as_str).unwrap_or(""),
+            preview
+                .get("workaround")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
             true,
             trace.as_ref().map(|t| t.to_string()).as_deref(),
             "mcp",

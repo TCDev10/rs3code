@@ -129,8 +129,14 @@ impl Diagnostics {
                 })
             })
             .collect();
-        let total_rss: u64 = processes.iter().map(|p| p["rssBytes"].as_u64().unwrap_or(0)).sum();
-        let total_cpu: f64 = processes.iter().map(|p| p["cpuPercent"].as_f64().unwrap_or(0.0)).sum();
+        let total_rss: u64 = processes
+            .iter()
+            .map(|p| p["rssBytes"].as_u64().unwrap_or(0))
+            .sum();
+        let total_cpu: f64 = processes
+            .iter()
+            .map(|p| p["cpuPercent"].as_f64().unwrap_or(0.0))
+            .sum();
         json!({
             "serverPid": std::process::id(),
             "readAt": iso(now_ms()),
@@ -144,8 +150,14 @@ impl Diagnostics {
 
     pub fn signal_process(&self, input: &Value) -> Value {
         let pid = input.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let start = input.get("startTimeMs").and_then(Value::as_u64).unwrap_or(0);
-        let signal = input.get("signal").and_then(Value::as_str).unwrap_or("SIGTERM");
+        let start = input
+            .get("startTimeMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let signal = input
+            .get("signal")
+            .and_then(Value::as_str)
+            .unwrap_or("SIGTERM");
         let fail = |message: &str| {
             json!({
                 "pid": pid.max(1),
@@ -172,8 +184,15 @@ impl Diagnostics {
                 "Process {pid} no longer matches the selected process identity."
             ));
         };
-        if !can_signal(selected.get("category").and_then(Value::as_str).unwrap_or("")) {
-            return fail(&format!("Process {pid} is not a signalable T3 backend descendant."));
+        if !can_signal(
+            selected
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ) {
+            return fail(&format!(
+                "Process {pid} is not a signalable T3 backend descendant."
+            ));
         }
         match kill_pid(pid, signal) {
             Ok(()) => json!({
@@ -214,7 +233,10 @@ impl Diagnostics {
                 })
             })
             .collect();
-        let cpu_seconds: f64 = top.iter().map(|p| p["cpuSecondsApprox"].as_f64().unwrap_or(0.0)).sum();
+        let cpu_seconds: f64 = top
+            .iter()
+            .map(|p| p["cpuSecondsApprox"].as_f64().unwrap_or(0.0))
+            .sum();
         json!({
             "readAt": history["readAt"],
             "windowMs": history["windowMs"],
@@ -250,18 +272,33 @@ impl Diagnostics {
         let now = now_ms();
         let samples = self.samples.lock().unwrap();
         let window_start = now - window_ms as i64;
-        let in_window: Vec<&HistorySample> = samples.iter().filter(|s| s.at_ms >= window_start).collect();
+        let in_window: Vec<&HistorySample> =
+            samples.iter().filter(|s| s.at_ms >= window_start).collect();
         let mut buckets = Vec::new();
         let mut start = window_start;
         while start < now {
             let end = (start + bucket_ms as i64).min(now);
             if since.map(|s| end >= s).unwrap_or(true) {
-                let slice: Vec<&&HistorySample> = in_window.iter().filter(|s| s.at_ms >= start && s.at_ms < end).collect();
+                let slice: Vec<&&HistorySample> = in_window
+                    .iter()
+                    .filter(|s| s.at_ms >= start && s.at_ms < end)
+                    .collect();
                 let count = slice.len().max(1) as f64;
                 let avg_cpu = slice.iter().map(|s| total_cpu(&s.processes)).sum::<f64>() / count;
-                let max_cpu = slice.iter().map(|s| total_cpu(&s.processes)).fold(0.0, f64::max);
-                let max_rss = slice.iter().map(|s| total_rss(&s.processes)).max().unwrap_or(0);
-                let max_count = slice.iter().map(|s| s.processes.len() as u64).max().unwrap_or(0);
+                let max_cpu = slice
+                    .iter()
+                    .map(|s| total_cpu(&s.processes))
+                    .fold(0.0, f64::max);
+                let max_rss = slice
+                    .iter()
+                    .map(|s| total_rss(&s.processes))
+                    .max()
+                    .unwrap_or(0);
+                let max_count = slice
+                    .iter()
+                    .map(|s| s.processes.len() as u64)
+                    .max()
+                    .unwrap_or(0);
                 buckets.push(json!({
                     "startedAt": iso(start),
                     "endedAt": iso(end),
@@ -354,8 +391,14 @@ impl Diagnostics {
                     for scope in scopes {
                         if let Some(list) = scope.get("spans").and_then(Value::as_array) {
                             for span in list {
-                                let start = span.get("startTimeUnixNano").and_then(Value::as_str).unwrap_or("0");
-                                let end = span.get("endTimeUnixNano").and_then(Value::as_str).unwrap_or(start);
+                                let start = span
+                                    .get("startTimeUnixNano")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0");
+                                let end = span
+                                    .get("endTimeUnixNano")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(start);
                                 let duration = nano_delta_ms(start, end);
                                 let line = json!({
                                     "name": span.get("name").and_then(Value::as_str).unwrap_or("browser.span"),
@@ -385,7 +428,9 @@ pub fn some(value: Value) -> Value {
 }
 
 fn nonempty<'a>(a: Option<&'a str>, b: Option<&'a str>) -> &'a str {
-    a.filter(|s| !s.is_empty()).or(b.filter(|s| !s.is_empty())).unwrap_or("unknown")
+    a.filter(|s| !s.is_empty())
+        .or(b.filter(|s| !s.is_empty()))
+        .unwrap_or("unknown")
 }
 
 fn can_signal(category: &str) -> bool {
@@ -393,7 +438,10 @@ fn can_signal(category: &str) -> bool {
 }
 
 fn is_legacy_backend(category: &str) -> bool {
-    matches!(category, "server" | "server-child" | "provider-root" | "terminal-root")
+    matches!(
+        category,
+        "server" | "server-child" | "provider-root" | "terminal-root"
+    )
 }
 
 fn format_elapsed(run_time_ms: u64) -> String {
@@ -409,12 +457,15 @@ fn format_elapsed(run_time_ms: u64) -> String {
 }
 
 fn collect_processes() -> Vec<SampledProcess> {
-    let Ok(mut sys) = System::new() else { return Vec::new() };
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
     sys.refresh_processes(ProcessesToUpdate::All, true);
     std::thread::sleep(Duration::from_millis(50));
     sys.refresh_processes(ProcessesToUpdate::All, true);
     let self_pid = std::process::id();
-    let mut by_pid: HashMap<u32, (u32, String, String, String, f64, u64, u64, u64, u64, u64)> = HashMap::new();
+    let mut by_pid: HashMap<u32, (u32, String, String, String, f64, u64, u64, u64, u64, u64)> =
+        HashMap::new();
     for (pid, process) in sys.processes() {
         let pid = pid.as_u32();
         let ppid = process.parent().map(|p| p.as_u32()).unwrap_or(0);
@@ -431,7 +482,11 @@ fn collect_processes() -> Vec<SampledProcess> {
             (
                 ppid,
                 name,
-                if command.is_empty() { process.name().to_string_lossy().into_owned() } else { command },
+                if command.is_empty() {
+                    process.name().to_string_lossy().into_owned()
+                } else {
+                    command
+                },
                 status,
                 process.cpu_usage() as f64,
                 (process.accumulated_cpu_time() as u64),
@@ -460,7 +515,9 @@ fn collect_processes() -> Vec<SampledProcess> {
     }
     let mut out = Vec::new();
     for pid in descendants {
-        let Some((ppid, name, command, status, cpu, cpu_time, rss, virt, run, start)) = by_pid.get(&pid) else {
+        let Some((ppid, name, command, status, cpu, cpu_time, rss, virt, run, start)) =
+            by_pid.get(&pid)
+        else {
             continue;
         };
         let category = categorize(pid, self_pid, name, command);
@@ -494,7 +551,9 @@ fn depth_of(
     let mut depth = 0;
     let mut current = pid;
     while current != root && depth < 64 {
-        let Some((ppid, ..)) = by_pid.get(&current) else { break };
+        let Some((ppid, ..)) = by_pid.get(&current) else {
+            break;
+        };
         current = *ppid;
         depth += 1;
     }
@@ -506,9 +565,17 @@ fn categorize(pid: u32, self_pid: u32, name: &str, command: &str) -> &'static st
         return "server";
     }
     let hay = format!("{} {}", name, command).to_lowercase();
-    if hay.contains("claude") || hay.contains("codex") || hay.contains("cursor") || hay.contains("opencode") {
+    if hay.contains("claude")
+        || hay.contains("codex")
+        || hay.contains("cursor")
+        || hay.contains("opencode")
+    {
         "provider-root"
-    } else if hay.contains("pwsh") || hay.contains("powershell") || hay.contains("cmd.exe") || hay.contains("bash") {
+    } else if hay.contains("pwsh")
+        || hay.contains("powershell")
+        || hay.contains("cmd.exe")
+        || hay.contains("bash")
+    {
         "terminal-root"
     } else {
         "server-child"
@@ -638,7 +705,11 @@ fn host_resources(t3_home: &Path, last_cpu: &Mutex<Option<(Instant, u64, u64)>>)
         let value = if let Some((at, prev_idle, prev_total)) = *prev {
             let dt = now.duration_since(at).as_millis();
             if dt > 0 && total > prev_total {
-                Some(((total - prev_total - (idle.saturating_sub(prev_idle))) as f64 / (total - prev_total) as f64).clamp(0.0, 1.0))
+                Some(
+                    ((total - prev_total - (idle.saturating_sub(prev_idle))) as f64
+                        / (total - prev_total) as f64)
+                        .clamp(0.0, 1.0),
+                )
             } else {
                 Some((sys.global_cpu_usage() as f64 / 100.0).clamp(0.0, 1.0))
             }
@@ -656,7 +727,8 @@ fn host_resources(t3_home: &Path, last_cpu: &Mutex<Option<(Instant, u64, u64)>>)
         for disk in &disks {
             let mount = disk.mount_point().to_string_lossy().into_owned();
             let is_t3 = home.starts_with(&mount.to_lowercase())
-                || (cfg!(windows) && home.starts_with(&mount.to_lowercase().trim_end_matches('\\').to_string()));
+                || (cfg!(windows)
+                    && home.starts_with(&mount.to_lowercase().trim_end_matches('\\').to_string()));
             if is_t3 && disk_free.is_none() {
                 disk_free = Some(disk.available_space());
                 disk_total = Some(disk.total_space());
@@ -744,13 +816,19 @@ fn nano_delta_ms(start: &str, end: &str) -> f64 {
 
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     writeln!(file, "{line}")
 }
 
 pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
     let paths = rotated_trace_paths(trace, max_files);
-    let scanned: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let scanned: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let mut found = false;
     let mut parse_errors = 0u64;
     let mut record_count = 0u64;
@@ -767,7 +845,9 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
     let mut log_counts: Map<String, Value> = Map::new();
 
     for path in &paths {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
         found = true;
         for line in text.lines() {
             if line.trim().is_empty() {
@@ -777,15 +857,27 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
                 parse_errors += 1;
                 continue;
             };
-            let Some(name) = parsed.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(name) = parsed
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 parse_errors += 1;
                 continue;
             };
-            let Some(trace_id) = parsed.get("traceId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(trace_id) = parsed
+                .get("traceId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 parse_errors += 1;
                 continue;
             };
-            let Some(span_id) = parsed.get("spanId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            let Some(span_id) = parsed
+                .get("spanId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 parse_errors += 1;
                 continue;
             };
@@ -793,11 +885,18 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
                 parse_errors += 1;
                 continue;
             };
-            let Some(ended) = parsed.get("endTimeUnixNano").and_then(Value::as_str).and_then(nano_to_iso) else {
+            let Some(ended) = parsed
+                .get("endTimeUnixNano")
+                .and_then(Value::as_str)
+                .and_then(nano_to_iso)
+            else {
                 parse_errors += 1;
                 continue;
             };
-            let started = parsed.get("startTimeUnixNano").and_then(Value::as_str).and_then(nano_to_iso);
+            let started = parsed
+                .get("startTimeUnixNano")
+                .and_then(Value::as_str)
+                .and_then(nano_to_iso);
             record_count += 1;
             if let Some(started) = started {
                 first = Some(match first {
@@ -810,16 +909,26 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
                 _ => ended.clone(),
             });
             let exit_tag = parsed.pointer("/exit/_tag").and_then(Value::as_str);
-            let status_code = parsed.pointer("/status/code").and_then(Value::as_str).or_else(|| {
-                parsed.pointer("/status/code").and_then(Value::as_i64).map(|_| "")
-            });
+            let status_code = parsed
+                .pointer("/status/code")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    parsed
+                        .pointer("/status/code")
+                        .and_then(Value::as_i64)
+                        .map(|_| "")
+                });
             let status_code_num = parsed.pointer("/status/code").and_then(Value::as_i64);
-            let is_failure = exit_tag == Some("Failure") || status_code_num == Some(2) || status_code == Some("2");
-            let interrupted_attr = parsed.pointer("/attributes/effect.fiber.interrupted") == Some(&Value::Bool(true));
+            let is_failure = exit_tag == Some("Failure")
+                || status_code_num == Some(2)
+                || status_code == Some("2");
+            let interrupted_attr =
+                parsed.pointer("/attributes/effect.fiber.interrupted") == Some(&Value::Bool(true));
             let is_interrupted = exit_tag == Some("Interrupted")
                 || interrupted_attr
                 || (status_code_num == Some(1)
-                    && parsed.pointer("/status/message").and_then(Value::as_str) == Some("Interrupted"));
+                    && parsed.pointer("/status/message").and_then(Value::as_str)
+                        == Some("Interrupted"));
             if is_failure {
                 failure_count += 1;
             }
@@ -846,7 +955,12 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
                     "spanId": span_id,
                 }),
                 TOP_LIMIT,
-                |a, b| b["durationMs"].as_f64().partial_cmp(&a["durationMs"].as_f64()).unwrap_or(std::cmp::Ordering::Equal),
+                |a, b| {
+                    b["durationMs"]
+                        .as_f64()
+                        .partial_cmp(&a["durationMs"].as_f64())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                },
             );
             if is_failure {
                 let cause = parsed
@@ -868,7 +982,11 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
                     |a, b| b["endedAt"].as_str().cmp(&a["endedAt"].as_str()),
                 );
                 let key = format!("{name}\0{cause}");
-                let count = failures.get(&key).and_then(|v| v["count"].as_u64()).unwrap_or(0) + 1;
+                let count = failures
+                    .get(&key)
+                    .and_then(|v| v["count"].as_u64())
+                    .unwrap_or(0)
+                    + 1;
                 failures.insert(
                     key,
                     json!({
@@ -883,7 +1001,10 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
             }
             if let Some(events) = parsed.get("events").and_then(Value::as_array) {
                 for event in events {
-                    let Some(level) = event.pointer("/attributes/effect.logLevel").and_then(Value::as_str) else {
+                    let Some(level) = event
+                        .pointer("/attributes/effect.logLevel")
+                        .and_then(Value::as_str)
+                    else {
                         continue;
                     };
                     let n = log_counts.get(level).and_then(Value::as_u64).unwrap_or(0) + 1;
@@ -929,10 +1050,12 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
         })
         .collect();
     top.sort_by(|a, b| {
-        b["count"]
-            .as_u64()
-            .cmp(&a["count"].as_u64())
-            .then(b["maxDurationMs"].as_f64().partial_cmp(&a["maxDurationMs"].as_f64()).unwrap_or(std::cmp::Ordering::Equal))
+        b["count"].as_u64().cmp(&a["count"].as_u64()).then(
+            b["maxDurationMs"]
+                .as_f64()
+                .partial_cmp(&a["maxDurationMs"].as_f64())
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
     });
     top.truncate(TOP_LIMIT);
     let mut common: Vec<Value> = failures.into_values().collect();
@@ -965,14 +1088,22 @@ pub fn read_trace_diagnostics(trace: &Path, max_files: usize) -> Value {
     })
 }
 
-fn insert_bounded(list: &mut Vec<Value>, item: Value, limit: usize, cmp: impl Fn(&Value, &Value) -> std::cmp::Ordering) {
+fn insert_bounded(
+    list: &mut Vec<Value>,
+    item: Value,
+    limit: usize,
+    cmp: impl Fn(&Value, &Value) -> std::cmp::Ordering,
+) {
     list.push(item);
     list.sort_by(cmp);
     list.truncate(limit);
 }
 
 fn check_otlp_endpoint(input: &Value, settings: &Value) -> Value {
-    let signal = input.get("signal").and_then(Value::as_str).unwrap_or("traces");
+    let signal = input
+        .get("signal")
+        .and_then(Value::as_str)
+        .unwrap_or("traces");
     let url = input.get("url").and_then(Value::as_str).unwrap_or("");
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return json!({ "_tag": "Unreachable", "timedOut": false });
@@ -1045,7 +1176,9 @@ mod tests {
     #[test]
     fn process_tree_includes_self() {
         let procs = collect_processes();
-        assert!(procs.iter().any(|p| p.pid == std::process::id() && p.category == "server"));
+        assert!(procs
+            .iter()
+            .any(|p| p.pid == std::process::id() && p.category == "server"));
     }
 
     #[test]

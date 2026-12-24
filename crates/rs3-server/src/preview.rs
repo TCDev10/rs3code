@@ -9,12 +9,12 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{broadcast, mpsc};
 
 const FILL_VIEWPORT: fn() -> Value = || json!({ "_tag": "fill" });
@@ -256,14 +256,23 @@ impl Preview {
             .get("navStatus")
             .cloned()
             .ok_or_else(|| "navStatus is required".to_string())?;
-        let can_go_back = input.get("canGoBack").and_then(Value::as_bool).unwrap_or(false);
-        let can_go_forward = input.get("canGoForward").and_then(Value::as_bool).unwrap_or(false);
-        let server_controlled = input.get("serverControlled").and_then(Value::as_bool) == Some(true);
+        let can_go_back = input
+            .get("canGoBack")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let can_go_forward = input
+            .get("canGoForward")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let server_controlled =
+            input.get("serverControlled").and_then(Value::as_bool) == Some(true);
         self.mutate(thread_id, tab_id, |session, epoch| {
             if session.snapshot.get("runtime").and_then(Value::as_str) == Some("server")
                 && !server_controlled
             {
-                return Err("Take control of the server browser and use its viewer controls.".into());
+                return Err(
+                    "Take control of the server browser and use its viewer controls.".into(),
+                );
             }
             let updated_at = Self::now();
             session.snapshot["navStatus"] = nav_status.clone();
@@ -335,8 +344,9 @@ impl Preview {
         }
         let dir = profile_directory(&state.t3_home, profile_id);
         if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| format!("The environment could not delete this browser profile's data: {e}"))?;
+            std::fs::remove_dir_all(&dir).map_err(|e| {
+                format!("The environment could not delete this browser profile's data: {e}")
+            })?;
         }
         Ok(())
     }
@@ -376,9 +386,10 @@ impl Preview {
     ) -> Result<R, String> {
         let mut inner = self.inner.lock().unwrap();
         let key = Self::key(thread_id, tab_id);
-        let session = inner.sessions.get_mut(&key).ok_or_else(|| {
-            format!("Unknown preview session: thread={thread_id}, tab={tab_id}")
-        })?;
+        let session = inner
+            .sessions
+            .get_mut(&key)
+            .ok_or_else(|| format!("Unknown preview session: thread={thread_id}, tab={tab_id}"))?;
         let (result, event) = f(session, &self.server_epoch)?;
         if let Some(mut event) = event {
             inner.revision += 1;
@@ -505,7 +516,10 @@ fn loopback_prefix(raw: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     host == "localhost"
         || host == "127.0.0.1"
         || host == "0.0.0.0"
@@ -609,7 +623,10 @@ pub fn handle_rpc(
             true
         }
         "preview.clearProfile" => {
-            let profile_id = payload.get("profileId").and_then(Value::as_str).unwrap_or("");
+            let profile_id = payload
+                .get("profileId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match state.preview.clear_profile(state, profile_id) {
                 Ok(()) => {
                     let _ = tx.send(rpc::success(&id, Value::Null));
@@ -726,7 +743,10 @@ pub async fn tunnel(
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false);
-    let port = query.get("port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+    let port = query
+        .get("port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(0);
     if !upgrade || port == 0 {
         return json_text(StatusCode::BAD_REQUEST, "Bad Request", &[]);
     }
@@ -886,7 +906,9 @@ mod tests {
         preview
             .adjust(&json!({ "threadId": "thread-1", "tabId": tab, "zoomFactor": 1.25 }))
             .unwrap();
-        preview.close(&json!({ "threadId": "thread-1", "tabId": tab })).unwrap();
+        preview
+            .close(&json!({ "threadId": "thread-1", "tabId": tab }))
+            .unwrap();
         let listed = preview.list(&json!({ "threadId": "thread-1" })).unwrap();
         assert_eq!(listed["sessions"].as_array().unwrap().len(), 0);
         assert!(listed["revision"].as_u64().unwrap() >= 4);

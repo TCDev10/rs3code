@@ -147,7 +147,10 @@ pub(crate) fn command(state: &Arc<AppState>, command: &Value) -> Option<Result<V
             kind == "thread.user-input.dismiss" || command["answers"].is_object()
         }
         RequestKind::Elicitation { .. } => {
-            matches!(decision, Some("accept" | "acceptForSession" | "decline" | "cancel"))
+            matches!(
+                decision,
+                Some("accept" | "acceptForSession" | "decline" | "cancel")
+            )
         }
     };
     if !valid {
@@ -1527,11 +1530,23 @@ fn elicitation_auto(state: &AppState, run: &ClaudeRun, frame: &Value) -> Option<
         return Some(elicitation_response(id, "cancel", None));
     };
     elicitation_key(run, request)
-        .filter(|key| state.claude.elicitation_grants.lock().unwrap().contains(key))
+        .filter(|key| {
+            state
+                .claude
+                .elicitation_grants
+                .lock()
+                .unwrap()
+                .contains(key)
+        })
         .map(|_| elicitation_response(id, "accept", Some(&content)))
 }
 
-fn elicitation(run: &ClaudeRun, native: Option<&str>, native_id: &str, request: &Value) -> Option<Pending> {
+fn elicitation(
+    run: &ClaudeRun,
+    native: Option<&str>,
+    native_id: &str,
+    request: &Value,
+) -> Option<Pending> {
     let content = elicitation_content(request)?;
     let id = format!("claude-request:{}:{native_id}", run.run);
     let prompt = string(request, "message").unwrap_or("An MCP server needs your approval.");
@@ -1539,13 +1554,13 @@ fn elicitation(run: &ClaudeRun, native: Option<&str>, native_id: &str, request: 
         .or_else(|| string(request, "title"))
         .or_else(|| string(request, "mcp_server_name"));
     let mut fields = json!({"type":"approval_request","requestId":id,"requestKind":"mcp-elicitation",
-        "title":string(request,"title").unwrap_or("MCP request"),"prompt":prompt,
-        "options":[
-            {"decision":"cancel","label":"Cancel"},
-            {"decision":"decline","label":"Decline"},
-            {"decision":"acceptForSession","label":"Always allow this session"},
-            {"decision":"accept","label":"Approve"}
-        ]});
+    "title":string(request,"title").unwrap_or("MCP request"),"prompt":prompt,
+    "options":[
+        {"decision":"cancel","label":"Cancel"},
+        {"decision":"decline","label":"Decline"},
+        {"decision":"acceptForSession","label":"Always allow this session"},
+        {"decision":"accept","label":"Approve"}
+    ]});
     if let Some(app) = app {
         fields["appName"] = json!(app);
     }
@@ -1803,7 +1818,10 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        let todo = items.iter().find(|item| item["type"] == "todo_list").unwrap();
+        let todo = items
+            .iter()
+            .find(|item| item["type"] == "todo_list")
+            .unwrap();
         assert_eq!(todo["steps"][0]["status"], "running");
         assert_eq!(todo["steps"][1]["text"], "Ship");
 
@@ -1899,9 +1917,24 @@ mod tests {
 
     #[test]
     fn maps_runtime_modes_onto_claude_permission_modes() {
-        assert_eq!(permission_mode(&json!({"runtimeMode":"full-access"}), false), "bypassPermissions");
-        assert_eq!(permission_mode(&json!({"runtimeMode":"auto"}), true), "default");
-        assert_eq!(permission_mode(&json!({"interactionMode":"plan","runtimeMode":"auto"}), false), "plan");
-        assert_eq!(permission_mode(&json!({"runtimeMode":"read-only"}), false), "dontAsk");
+        assert_eq!(
+            permission_mode(&json!({"runtimeMode":"full-access"}), false),
+            "bypassPermissions"
+        );
+        assert_eq!(
+            permission_mode(&json!({"runtimeMode":"auto"}), true),
+            "default"
+        );
+        assert_eq!(
+            permission_mode(
+                &json!({"interactionMode":"plan","runtimeMode":"auto"}),
+                false
+            ),
+            "plan"
+        );
+        assert_eq!(
+            permission_mode(&json!({"runtimeMode":"read-only"}), false),
+            "dontAsk"
+        );
     }
 }

@@ -193,7 +193,9 @@ impl Auth {
 
     pub fn check_bootstrap(&self, credential: &str) -> bool {
         match &self.bootstrap_token {
-            Some(expected) if !expected.is_empty() => constant_time_eq(expected.as_bytes(), credential.as_bytes()),
+            Some(expected) if !expected.is_empty() => {
+                constant_time_eq(expected.as_bytes(), credential.as_bytes())
+            }
             _ => false,
         }
     }
@@ -397,8 +399,14 @@ impl Auth {
             .to_string();
         Some((
             sid,
-            claims.get("aud").and_then(Value::as_str).map(str::to_string),
-            claims.get("jkt").and_then(Value::as_str).map(str::to_string),
+            claims
+                .get("aud")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            claims
+                .get("jkt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         ))
     }
 
@@ -450,7 +458,8 @@ pub fn generate_pairing_code() -> String {
             if (byte as usize) >= limit {
                 continue;
             }
-            credential.push(PAIRING_CODE_ALPHABET[byte as usize % PAIRING_CODE_ALPHABET.len()] as char);
+            credential
+                .push(PAIRING_CODE_ALPHABET[byte as usize % PAIRING_CODE_ALPHABET.len()] as char);
             if credential.len() == PAIRING_CODE_LENGTH {
                 return credential;
             }
@@ -502,11 +511,17 @@ pub fn parse_mcp_approval_code(code: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    Some((access.into(), mcp_approval_code(access, &rest.to_ascii_uppercase())))
+    Some((
+        access.into(),
+        mcp_approval_code(access, &rest.to_ascii_uppercase()),
+    ))
 }
 
 pub fn normalize_pairing_credential(credential: &str) -> String {
-    let compact: String = credential.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let compact: String = credential
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
     if compact.len() == PAIRING_CODE_LENGTH
         && compact
             .chars()
@@ -526,7 +541,9 @@ pub fn parse_oauth_scope(value: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for scope in value.split(' ') {
         if scope.is_empty()
-            || !scope.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+            || !scope
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
         {
             return None;
         }

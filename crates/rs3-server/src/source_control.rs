@@ -61,13 +61,20 @@ fn run_cli(program: &str, args: &[&str]) -> vcs::GitOutput {
 }
 
 fn first_line(text: &str) -> Option<String> {
-    text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned)
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_owned)
 }
 
 fn vcs_item(kind: &str, label: &str, executable: &str, implemented: bool, hint: &str) -> Value {
     match which(executable) {
         Some(_) => {
-            let version_args: &[&str] = if executable == "gt" { &["version"] } else { &["--version"] };
+            let version_args: &[&str] = if executable == "gt" {
+                &["version"]
+            } else {
+                &["--version"]
+            };
             let out = run_cli(executable, version_args);
             json!({
                 "kind": kind,
@@ -131,7 +138,8 @@ fn github_auth() -> Value {
                     for account in arr {
                         let login = account.get("login").and_then(Value::as_str).unwrap_or("");
                         let active = account.get("active").and_then(Value::as_bool) == Some(true);
-                        let authenticated = account.get("state").and_then(Value::as_str) == Some("success");
+                        let authenticated =
+                            account.get("state").and_then(Value::as_str) == Some("success");
                         if !login.is_empty() {
                             accounts.push(json!({
                                 "host": host,
@@ -153,8 +161,14 @@ fn github_auth() -> Value {
             }
         }
     }
-    if std::env::var("GH_TOKEN").ok().filter(|v| !v.trim().is_empty()).is_some()
-        || std::env::var("GITHUB_TOKEN").ok().filter(|v| !v.trim().is_empty()).is_some()
+    if std::env::var("GH_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_some()
+        || std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some()
     {
         return auth_ok(None, Some("github.com"));
     }
@@ -205,7 +219,9 @@ fn parse_generic_auth(out: &vcs::GitOutput) -> Value {
     if out.ok {
         let account = first_line(&out.stdout);
         auth_ok(account.as_deref(), None)
-    } else if text.to_lowercase().contains("not logged") || text.to_lowercase().contains("logged out") {
+    } else if text.to_lowercase().contains("not logged")
+        || text.to_lowercase().contains("logged out")
+    {
         unauth("Sign in with the host CLI.")
     } else {
         unauth(&first_line(&text).unwrap_or_else(|| "Not signed in.".into()))
@@ -263,21 +279,50 @@ fn repo_error(provider: &str, operation: &str, detail: &str) -> String {
 }
 
 pub fn lookup_repository(payload: &Value) -> Result<Value, String> {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-    let repository = payload.get("repository").and_then(Value::as_str).unwrap_or("").trim();
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if provider.is_empty() || provider == "unknown" {
-        return Err(repo_error(provider, "lookupRepository", "Choose a source control provider before continuing."));
+        return Err(repo_error(
+            provider,
+            "lookupRepository",
+            "Choose a source control provider before continuing.",
+        ));
     }
     if repository.is_empty() {
-        return Err(repo_error(provider, "lookupRepository", "Enter a repository path before looking it up."));
+        return Err(repo_error(
+            provider,
+            "lookupRepository",
+            "Enter a repository path before looking it up.",
+        ));
     }
     match provider {
         "github" => {
-            let out = run_cli("gh", &["repo", "view", repository, "--json", "nameWithOwner,url,sshUrl"]);
+            let out = run_cli(
+                "gh",
+                &[
+                    "repo",
+                    "view",
+                    repository,
+                    "--json",
+                    "nameWithOwner,url,sshUrl",
+                ],
+            );
             if !out.ok {
-                return Err(repo_error(provider, "lookupRepository", &vcs::redact_credentials(&out.stderr)));
+                return Err(repo_error(
+                    provider,
+                    "lookupRepository",
+                    &vcs::redact_credentials(&out.stderr),
+                ));
             }
-            let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| repo_error(provider, "lookupRepository", &e.to_string()))?;
+            let parsed: Value = serde_json::from_str(&out.stdout)
+                .map_err(|e| repo_error(provider, "lookupRepository", &e.to_string()))?;
             Ok(json!({
                 "provider": "github",
                 "nameWithOwner": parsed.get("nameWithOwner"),
@@ -289,9 +334,14 @@ pub fn lookup_repository(payload: &Value) -> Result<Value, String> {
             let encoded = repository.replace('/', "%2F");
             let out = run_cli("glab", &["api", &format!("projects/{encoded}")]);
             if !out.ok {
-                return Err(repo_error(provider, "lookupRepository", &vcs::redact_credentials(&out.stderr)));
+                return Err(repo_error(
+                    provider,
+                    "lookupRepository",
+                    &vcs::redact_credentials(&out.stderr),
+                ));
             }
-            let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| repo_error(provider, "lookupRepository", &e.to_string()))?;
+            let parsed: Value = serde_json::from_str(&out.stdout)
+                .map_err(|e| repo_error(provider, "lookupRepository", &e.to_string()))?;
             Ok(json!({
                 "provider": "gitlab",
                 "nameWithOwner": parsed.get("path_with_namespace").cloned().unwrap_or(json!(repository)),
@@ -299,13 +349,19 @@ pub fn lookup_repository(payload: &Value) -> Result<Value, String> {
                 "sshUrl": parsed.get("ssh_url_to_repo").cloned().unwrap_or(json!("")),
             }))
         }
-        other => Err(repo_error(other, "lookupRepository", "This provider cannot look up repositories yet.")),
+        other => Err(repo_error(
+            other,
+            "lookupRepository",
+            "This provider cannot look up repositories yet.",
+        )),
     }
 }
 
 fn expand_home(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
-        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
         format!("{home}/{rest}")
     } else {
         path.to_string()
@@ -315,24 +371,41 @@ fn expand_home(path: &str) -> String {
 pub fn prepare_destination(destination: &str) -> Result<std::path::PathBuf, String> {
     let trimmed = destination.trim();
     if trimmed.is_empty() {
-        return Err(repo_error("unknown", "cloneRepository", "Choose a destination path before cloning."));
+        return Err(repo_error(
+            "unknown",
+            "cloneRepository",
+            "Choose a destination path before cloning.",
+        ));
     }
     let path = std::path::PathBuf::from(expand_home(trimmed));
     let path = if path.is_absolute() {
         path
     } else {
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")).join(path)
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
     };
     if path.exists() {
         if !path.is_dir() {
-            return Err(repo_error("unknown", "cloneRepository", "Destination path already exists and is not a directory."));
+            return Err(repo_error(
+                "unknown",
+                "cloneRepository",
+                "Destination path already exists and is not a directory.",
+            ));
         }
-        let empty = std::fs::read_dir(&path).map(|mut d| d.next().is_none()).unwrap_or(false);
+        let empty = std::fs::read_dir(&path)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
         if !empty {
-            return Err(repo_error("unknown", "cloneRepository", "Destination path already exists and is not empty."));
+            return Err(repo_error(
+                "unknown",
+                "cloneRepository",
+                "Destination path already exists and is not empty.",
+            ));
         }
     } else if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| repo_error("unknown", "cloneRepository", &e.to_string()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| repo_error("unknown", "cloneRepository", &e.to_string()))?;
     }
     Ok(path)
 }
@@ -349,23 +422,50 @@ pub struct PreparedClone {
 }
 
 pub fn prepare_clone(payload: &Value) -> Result<PreparedClone, String> {
-    let destination = prepare_destination(payload.get("destinationPath").and_then(Value::as_str).unwrap_or(""))?;
+    let destination = prepare_destination(
+        payload
+            .get("destinationPath")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?;
     let mut repository = Value::Null;
-    let mut remote_url = payload.get("remoteUrl").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut remote_url = payload
+        .get("remoteUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if let (Some(provider), Some(repo)) = (
         payload.get("provider").and_then(Value::as_str),
         payload.get("repository").and_then(Value::as_str),
     ) {
         let looked = lookup_repository(&json!({ "provider": provider, "repository": repo }))?;
-        let protocol = payload.get("protocol").and_then(Value::as_str).unwrap_or("auto");
+        let protocol = payload
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
         remote_url = Some(if protocol == "https" {
-            looked.get("url").and_then(Value::as_str).unwrap_or("").to_string()
+            looked
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
         } else {
-            looked.get("sshUrl").and_then(Value::as_str).unwrap_or("").to_string()
+            looked
+                .get("sshUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
         });
         repository = looked;
     }
-    let clone_url = remote_url.ok_or_else(|| repo_error("unknown", "cloneRepository", "Enter a repository path or clone URL before cloning."))?;
+    let clone_url = remote_url.ok_or_else(|| {
+        repo_error(
+            "unknown",
+            "cloneRepository",
+            "Enter a repository path or clone URL before cloning.",
+        )
+    })?;
     Ok(PreparedClone {
         destination,
         remote_url: redact_remote_url(&clone_url),
@@ -389,7 +489,12 @@ pub fn clone_into(
     clone_url: &str,
     mut on_progress: Option<&mut dyn FnMut(&str)>,
 ) -> Result<(), String> {
-    clone_into_cancellable(destination, clone_url, on_progress.as_mut().map(|cb| cb as &mut dyn FnMut(&str)), None)
+    clone_into_cancellable(
+        destination,
+        clone_url,
+        on_progress.as_mut().map(|cb| cb as &mut dyn FnMut(&str)),
+        None,
+    )
 }
 
 pub fn clone_into_cancellable(
@@ -400,7 +505,10 @@ pub fn clone_into_cancellable(
 ) -> Result<(), String> {
     let parent = destination.parent().unwrap_or(destination);
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let name = destination.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+    let name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
     let mut cmd = Command::new("git");
     cmd.args(["clone", "--progress", "--", clone_url, name])
         .current_dir(parent)
@@ -409,13 +517,18 @@ pub fn clone_into_cancellable(
         .env("LANGUAGE", "C")
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| repo_error("unknown", "cloneRepository", &e.to_string()))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| repo_error("unknown", "cloneRepository", &e.to_string()))?;
     if let Some(mut stderr) = child.stderr.take() {
         use std::io::Read;
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+            if cancel
+                .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(false)
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("cancelled".into());
@@ -440,11 +553,18 @@ pub fn clone_into_cancellable(
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    if cancel.map(|c| c.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
+    if cancel
+        .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false)
+    {
         return Err("cancelled".into());
     }
     if !status.success() {
-        return Err(repo_error("unknown", "cloneRepository", "The repository could not be cloned."));
+        return Err(repo_error(
+            "unknown",
+            "cloneRepository",
+            "The repository could not be cloned.",
+        ));
     }
     Ok(())
 }
@@ -454,9 +574,15 @@ pub fn discard_clone(destination: &std::path::Path) -> Result<(), String> {
         std::fs::create_dir_all(destination).ok();
         return Ok(());
     }
-    let entries: Vec<_> = std::fs::read_dir(destination).map(|d| d.flatten().collect()).unwrap_or_default();
+    let entries: Vec<_> = std::fs::read_dir(destination)
+        .map(|d| d.flatten().collect())
+        .unwrap_or_default();
     if !entries.is_empty() && !destination.join(".git").exists() {
-        return Err(repo_error("unknown", "discardClone", "Destination path contains files that are not from the clone."));
+        return Err(repo_error(
+            "unknown",
+            "discardClone",
+            "Destination path contains files that are not from the clone.",
+        ));
     }
     let _ = std::fs::remove_dir_all(destination);
     std::fs::create_dir_all(destination).map_err(|e| e.to_string())?;
@@ -465,14 +591,39 @@ pub fn discard_clone(destination: &std::path::Path) -> Result<(), String> {
 
 pub fn publish_repository(payload: &Value) -> Result<Value, String> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-    let repository = payload.get("repository").and_then(Value::as_str).unwrap_or("").trim();
-    let visibility = payload.get("visibility").and_then(Value::as_str).unwrap_or("private");
-    let remote_name = payload.get("remoteName").and_then(Value::as_str).unwrap_or("origin");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let visibility = payload
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("private");
+    let remote_name = payload
+        .get("remoteName")
+        .and_then(Value::as_str)
+        .unwrap_or("origin");
     if provider != "github" {
-        return Err(repo_error(provider, "publishRepository", "Publishing is implemented for GitHub."));
+        return Err(repo_error(
+            provider,
+            "publishRepository",
+            "Publishing is implemented for GitHub.",
+        ));
     }
-    let mut args = vec!["repo", "create", repository, "--source", cwd, "--remote", remote_name];
+    let mut args = vec![
+        "repo",
+        "create",
+        repository,
+        "--source",
+        cwd,
+        "--remote",
+        remote_name,
+    ];
     if visibility == "private" {
         args.push("--private");
     } else {
@@ -480,14 +631,19 @@ pub fn publish_repository(payload: &Value) -> Result<Value, String> {
     }
     let created = run_cli("gh", &args);
     if !created.ok {
-        return Err(repo_error(provider, "publishRepository", &vcs::redact_credentials(&created.stderr)));
+        return Err(repo_error(
+            provider,
+            "publishRepository",
+            &vcs::redact_credentials(&created.stderr),
+        ));
     }
-    let looked = lookup_repository(&json!({ "provider": "github", "repository": repository })).unwrap_or(json!({
-        "provider": "github",
-        "nameWithOwner": repository,
-        "url": format!("https://github.com/{repository}"),
-        "sshUrl": format!("git@github.com:{repository}.git"),
-    }));
+    let looked = lookup_repository(&json!({ "provider": "github", "repository": repository }))
+        .unwrap_or(json!({
+            "provider": "github",
+            "nameWithOwner": repository,
+            "url": format!("https://github.com/{repository}"),
+            "sshUrl": format!("git@github.com:{repository}.git"),
+        }));
     let has_head = vcs::run_git(cwd, &["rev-parse", "--verify", "HEAD"]).ok;
     let branch = vcs::current_branch(cwd).unwrap_or_else(|| "main".into());
     if !has_head {
@@ -499,16 +655,31 @@ pub fn publish_repository(payload: &Value) -> Result<Value, String> {
             "status": "remote_added",
         }));
     }
-    let protocol = payload.get("protocol").and_then(Value::as_str).unwrap_or("auto");
+    let protocol = payload
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
     let remote_url = if protocol == "https" {
-        looked.get("url").and_then(Value::as_str).unwrap_or("").to_string()
+        looked
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     } else {
-        looked.get("sshUrl").and_then(Value::as_str).unwrap_or("").to_string()
+        looked
+            .get("sshUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     };
     let _ = vcs::run_git(cwd, &["remote", "set-url", remote_name, &remote_url]);
     let push = vcs::run_git(cwd, &["push", "-u", remote_name, "HEAD"]);
     if !push.ok {
-        return Err(repo_error(provider, "publishRepository", "Created the repository, but the push failed."));
+        return Err(repo_error(
+            provider,
+            "publishRepository",
+            "Created the repository, but the push failed.",
+        ));
     }
     Ok(json!({
         "repository": looked,
@@ -524,27 +695,77 @@ fn sign_in_error(provider: &str, host: &str, reason: &str, detail: &str) -> Stri
 }
 
 pub fn sign_in_start(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-    let host = payload.get("host").and_then(Value::as_str).unwrap_or("github.com");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let host = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("github.com");
     if provider != "github" {
-        return Err(sign_in_error(provider, host, "unsupported", &format!("This server cannot sign in to {provider}. Use a token or the host's CLI.")));
+        return Err(sign_in_error(
+            provider,
+            host,
+            "unsupported",
+            &format!("This server cannot sign in to {provider}. Use a token or the host's CLI."),
+        ));
     }
     let client_id = github_app_client_id();
     if client_id.is_empty() {
-        return Err(sign_in_error(provider, host, "unsupported", "GitHub app sign-in is not configured on this server."));
+        return Err(sign_in_error(
+            provider,
+            host,
+            "unsupported",
+            "GitHub app sign-in is not configured on this server.",
+        ));
     }
     if host != "github.com" {
-        return Err(sign_in_error(provider, host, "unsupported", "GitHub app sign-in only works on github.com."));
+        return Err(sign_in_error(
+            provider,
+            host,
+            "unsupported",
+            "GitHub app sign-in only works on github.com.",
+        ));
     }
     let response = ureq::post(&format!("https://{host}/login/device/code"))
         .set("Accept", "application/json")
         .send_form(&[("client_id", client_id.as_str())])
-        .map_err(|_| sign_in_error(provider, host, "failed", "The server could not reach GitHub to start the sign-in."))?;
-    let body: Value = response.into_json().map_err(|e| sign_in_error(provider, host, "failed", &e.to_string()))?;
-    let user_code = body.get("user_code").and_then(Value::as_str).ok_or_else(|| sign_in_error(provider, host, "failed", "GitHub would not start the sign-in."))?;
-    let verification = body.get("verification_uri").and_then(Value::as_str).unwrap_or("https://github.com/login/device");
-    let device_code = body.get("device_code").and_then(Value::as_str).unwrap_or("").to_string();
-    let expires_in = body.get("expires_in").and_then(Value::as_i64).unwrap_or(900);
+        .map_err(|_| {
+            sign_in_error(
+                provider,
+                host,
+                "failed",
+                "The server could not reach GitHub to start the sign-in.",
+            )
+        })?;
+    let body: Value = response
+        .into_json()
+        .map_err(|e| sign_in_error(provider, host, "failed", &e.to_string()))?;
+    let user_code = body
+        .get("user_code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            sign_in_error(
+                provider,
+                host,
+                "failed",
+                "GitHub would not start the sign-in.",
+            )
+        })?;
+    let verification = body
+        .get("verification_uri")
+        .and_then(Value::as_str)
+        .unwrap_or("https://github.com/login/device");
+    let device_code = body
+        .get("device_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let expires_in = body
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(900);
     let interval = body.get("interval").and_then(Value::as_u64).unwrap_or(5);
     let expires_at = now_ms() + expires_in * 1000;
     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -563,7 +784,16 @@ pub fn sign_in_start(state: &AppState, payload: &Value) -> Result<Value, String>
     let client_id_poll = client_id.clone();
     let host_poll = host.to_string();
     tokio::spawn(async move {
-        poll_device_flow(host_poll, client_id_poll, device_code, interval, expires_at, cancel_rx, result).await;
+        poll_device_flow(
+            host_poll,
+            client_id_poll,
+            device_code,
+            interval,
+            expires_at,
+            cancel_rx,
+            result,
+        )
+        .await;
     });
     Ok(json!({
         "userCode": user_code,
@@ -583,7 +813,12 @@ async fn poll_device_flow(
 ) {
     loop {
         if now_ms() > expires_at {
-            *result.lock().unwrap() = Some(Err(sign_in_error("github", &host, "expired", "The sign-in code expired. Start again.")));
+            *result.lock().unwrap() = Some(Err(sign_in_error(
+                "github",
+                &host,
+                "expired",
+                "The sign-in code expired. Start again.",
+            )));
             return;
         }
         tokio::select! {
@@ -636,15 +871,26 @@ async fn poll_device_flow(
         match body.get("error").and_then(Value::as_str) {
             Some("authorization_pending") | Some("slow_down") | None => {}
             Some("expired_token") => {
-                *result.lock().unwrap() = Some(Err(sign_in_error("github", &host, "expired", "The sign-in code expired. Start again.")));
+                *result.lock().unwrap() = Some(Err(sign_in_error(
+                    "github",
+                    &host,
+                    "expired",
+                    "The sign-in code expired. Start again.",
+                )));
                 return;
             }
             Some("access_denied") => {
-                *result.lock().unwrap() = Some(Err(sign_in_error("github", &host, "denied", "The sign-in was cancelled on GitHub.")));
+                *result.lock().unwrap() = Some(Err(sign_in_error(
+                    "github",
+                    &host,
+                    "denied",
+                    "The sign-in was cancelled on GitHub.",
+                )));
                 return;
             }
             Some(other) => {
-                *result.lock().unwrap() = Some(Err(sign_in_error("github", &host, "failed", other)));
+                *result.lock().unwrap() =
+                    Some(Err(sign_in_error("github", &host, "failed", other)));
                 return;
             }
         }
@@ -652,17 +898,30 @@ async fn poll_device_flow(
 }
 
 pub async fn sign_in_wait(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let host = payload.get("host").and_then(Value::as_str).unwrap_or("");
     if provider != "github" || github_app_client_id().is_empty() {
-        return Err(sign_in_error(provider, host, "unsupported", &format!("This server cannot sign in to {provider}. Use a token or the host's CLI.")));
+        return Err(sign_in_error(
+            provider,
+            host,
+            "unsupported",
+            &format!("This server cannot sign in to {provider}. Use a token or the host's CLI."),
+        ));
     }
     let result = {
         let sign_ins = state.git.sign_ins.lock().unwrap();
         sign_ins.get(host).map(|p| p.result.clone())
     };
     let Some(result) = result else {
-        return Err(sign_in_error(provider, host, "not-started", "No sign-in is in progress. Start again."));
+        return Err(sign_in_error(
+            provider,
+            host,
+            "not-started",
+            "No sign-in is in progress. Start again.",
+        ));
     };
     loop {
         if let Some(done) = result.lock().unwrap().clone() {
@@ -676,10 +935,18 @@ pub async fn sign_in_wait(state: &AppState, payload: &Value) -> Result<Value, St
 }
 
 pub fn sign_in_cancel(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let host = payload.get("host").and_then(Value::as_str).unwrap_or("");
     if provider != "github" || github_app_client_id().is_empty() {
-        return Err(sign_in_error(provider, host, "unsupported", &format!("This server cannot sign in to {provider}. Use a token or the host's CLI.")));
+        return Err(sign_in_error(
+            provider,
+            host,
+            "unsupported",
+            &format!("This server cannot sign in to {provider}. Use a token or the host's CLI."),
+        ));
     }
     let mut sign_ins = state.git.sign_ins.lock().unwrap();
     if let Some(pending) = sign_ins.get_mut(host) {
@@ -688,12 +955,20 @@ pub fn sign_in_cancel(state: &AppState, payload: &Value) -> Result<Value, String
         }
         Ok(Value::Null)
     } else {
-        Err(sign_in_error(provider, host, "not-started", "No sign-in is in progress. Start again."))
+        Err(sign_in_error(
+            provider,
+            host,
+            "not-started",
+            "No sign-in is in progress. Start again.",
+        ))
     }
 }
 
 pub fn app_access(payload: &Value) -> Value {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if provider != "github" || github_app_client_id().is_empty() {
         return json!({ "status": "signed-out" });
     }
@@ -702,7 +977,11 @@ pub fn app_access(payload: &Value) -> Value {
 
 fn starred_path(repository: &str) -> Option<String> {
     let parts: Vec<&str> = repository.split('/').collect();
-    if parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != "..") {
+    if parts.len() == 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..")
+    {
         Some(format!("user/starred/{}/{}", parts[0], parts[1]))
     } else {
         None
@@ -710,22 +989,38 @@ fn starred_path(repository: &str) -> Option<String> {
 }
 
 pub fn starred(payload: &Value) -> bool {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-    let repository = payload.get("repository").and_then(Value::as_str).unwrap_or("");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if provider != "github" {
         return false;
     }
-    let Some(path) = starred_path(repository) else { return false };
+    let Some(path) = starred_path(repository) else {
+        return false;
+    };
     run_cli("gh", &["api", "-i", &path]).stdout.contains("204")
 }
 
 pub fn star(payload: &Value) -> bool {
-    let provider = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-    let repository = payload.get("repository").and_then(Value::as_str).unwrap_or("");
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if provider != "github" {
         return false;
     }
-    let Some(path) = starred_path(repository) else { return false };
+    let Some(path) = starred_path(repository) else {
+        return false;
+    };
     run_cli("gh", &["api", "-X", "PUT", "-i", &path]).ok
 }
 
@@ -737,8 +1032,14 @@ mod tests {
     fn discovery_lists_git() {
         let result = discover();
         let vcs = result["versionControlSystems"].as_array().unwrap();
-        assert!(vcs.iter().any(|v| v["kind"] == "git" && v["status"] == "available"));
-        assert!(result["sourceControlProviders"].as_array().unwrap().iter().any(|p| p["kind"] == "github"));
+        assert!(vcs
+            .iter()
+            .any(|v| v["kind"] == "git" && v["status"] == "available"));
+        assert!(result["sourceControlProviders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["kind"] == "github"));
     }
 
     #[test]

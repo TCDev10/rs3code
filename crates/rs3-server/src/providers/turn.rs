@@ -24,7 +24,9 @@ pub fn driver_for_instance(state: &AppState, instance_id: &str) -> String {
         return driver.to_string();
     }
     match instance_id {
-        "cursor" | "fx" | "opencode" | "antigravity" | "kiro" | "pi" | "muse" => instance_id.to_string(),
+        "cursor" | "fx" | "opencode" | "antigravity" | "kiro" | "pi" | "muse" => {
+            instance_id.to_string()
+        }
         other if other.starts_with("acp:") || other.contains("acp") => "acpRegistry".into(),
         _ => instance_id.to_string(),
     }
@@ -106,7 +108,9 @@ fn remember_native(state: &AppState, thread_id: &str, cwd: &str, native: &str) {
             )
         });
     if let Some(run_id) = run.and_then(|run| run.get("id").and_then(Value::as_str)) {
-        state.db.set_native_thread_id(thread_id, run_id, native, cwd);
+        state
+            .db
+            .set_native_thread_id(thread_id, run_id, native, cwd);
     } else {
         state.db.remember_native_thread(thread_id, native);
     }
@@ -148,7 +152,8 @@ async fn run_cursor(
         .filter(|v| !v.trim().is_empty())
         .or_else(|| cfg.string("apiKey"))
         .ok_or("Sign in with Grok Build or add CURSOR_API_KEY in provider settings.")?;
-    let endpoint = std::env::var("CURSOR_BACKEND_URL").unwrap_or_else(|_| "https://api.cursor.com".into());
+    let endpoint =
+        std::env::var("CURSOR_BACKEND_URL").unwrap_or_else(|_| "https://api.cursor.com".into());
     let body = json!({
         "prompt": { "text": text },
         "model": model.unwrap_or("composer-2"),
@@ -184,7 +189,10 @@ async fn run_cursor(
     for _ in 0..120 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let (s, conv) = super::process::http_get(
-            &format!("{}/v0/agents/{id}/conversation", endpoint.trim_end_matches('/')),
+            &format!(
+                "{}/v0/agents/{id}/conversation",
+                endpoint.trim_end_matches('/')
+            ),
             Some(&key),
             15_000,
         )
@@ -479,7 +487,9 @@ async fn run_opencode(
             prompt["model"] = json!({ "providerID": provider, "modelID": id });
         }
     }
-    let reply_value = match post_json_local(&format!("{base}/session/{session}/prompt"), &prompt).await {
+    let reply_value = match post_json_local(&format!("{base}/session/{session}/prompt"), &prompt)
+        .await
+    {
         Ok(v) => v,
         Err(_) => post_json_local(&format!("{base}/session/{session}/message"), &prompt).await?,
     };

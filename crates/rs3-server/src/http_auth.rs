@@ -22,10 +22,8 @@ use std::sync::Arc;
 const TRACE: &str = "unavailable";
 
 pub fn credential_headers(mut res: Response) -> Response {
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res.headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     res
@@ -83,7 +81,8 @@ fn pending_approval() -> Response {
 }
 
 fn require_session(state: &AppState, headers: &HeaderMap) -> Result<Session, Response> {
-    authenticate_full(state, headers, None, None).ok_or_else(|| auth_invalid("invalid_credential", None))
+    authenticate_full(state, headers, None, None)
+        .ok_or_else(|| auth_invalid("invalid_credential", None))
 }
 
 fn require_scope(state: &AppState, headers: &HeaderMap, scope: &str) -> Result<Session, Response> {
@@ -108,7 +107,10 @@ pub fn authenticate_full(
         .and_then(|v| v.to_str().ok());
     let dpop_header = headers.get("dpop").and_then(|v| v.to_str().ok());
     let (token, dpop_scheme) = if let Some(authz) = authz {
-        if let Some(token) = authz.strip_prefix("DPoP ").or_else(|| authz.strip_prefix("dpop ")) {
+        if let Some(token) = authz
+            .strip_prefix("DPoP ")
+            .or_else(|| authz.strip_prefix("dpop "))
+        {
             (token.trim().to_string(), true)
         } else if let Some(token) = authz.strip_prefix("Bearer ") {
             (token.trim().to_string(), false)
@@ -149,7 +151,8 @@ fn cookie_session(state: &AppState, headers: &HeaderMap) -> Option<Session> {
 }
 
 fn request_url(state: &AppState, headers: &HeaderMap, path: &str) -> String {
-    let (issuer, _) = mcp_oauth::origin_from_headers(headers, &format!("127.0.0.1:{}", state.bootstrap.port));
+    let (issuer, _) =
+        mcp_oauth::origin_from_headers(headers, &format!("127.0.0.1:{}", state.bootstrap.port));
     format!("{issuer}{path}")
 }
 
@@ -199,7 +202,10 @@ enum GrantError {
     Pending(String),
 }
 
-pub fn consume_pairing_for_browser(state: &AppState, credential: &str) -> Option<(Session, String)> {
+pub fn consume_pairing_for_browser(
+    state: &AppState,
+    credential: &str,
+) -> Option<(Session, String)> {
     match consume_bootstrap(state, credential, None, None, None, None) {
         Ok((_method, subject, scopes, label, _)) => {
             let (session, token) = state.auth.issue_session(IssueSession {
@@ -232,7 +238,10 @@ fn consume_bootstrap(
         return Ok((
             "desktop-bootstrap".into(),
             "desktop-bootstrap".into(),
-            ADMINISTRATIVE_CLIENT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            ADMINISTRATIVE_CLIENT_SCOPES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             None,
             None,
         ));
@@ -249,7 +258,13 @@ fn consume_bootstrap(
     ) {
         Ok(Some(link)) => {
             let scopes: Vec<String> = serde_json::from_str(&link.scopes).unwrap_or_default();
-            Ok((link.method, link.subject, scopes, link.label, link.proof_key_thumbprint))
+            Ok((
+                link.method,
+                link.subject,
+                scopes,
+                link.label,
+                link.proof_key_thumbprint,
+            ))
         }
         Ok(None) => {
             if let Ok(Some(status)) = state.db.pairing_link_by_credential(&normalized) {
@@ -277,17 +292,27 @@ fn consume_bootstrap(
     }
 }
 
-pub async fn oauth_token(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+pub async fn oauth_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let form = parse_body_map(&body);
     let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
     if grant != "urn:ietf:params:oauth:grant-type:token-exchange" {
-        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "unsupported_grant_type" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "unsupported_grant_type" }),
+        );
     }
     let requested = match form.get("scope") {
         None => None,
         Some(scope) => match parse_oauth_scope(scope) {
             Some(scopes) => {
-                let granted: Vec<String> = scopes.into_iter().filter(|s| auth::is_grant_scope(s)).collect();
+                let granted: Vec<String> = scopes
+                    .into_iter()
+                    .filter(|s| auth::is_grant_scope(s))
+                    .collect();
                 if granted.is_empty() {
                     return invalid_request("invalid_scope");
                 }
@@ -307,7 +332,10 @@ pub async fn oauth_token(State(state): State<Arc<AppState>>, headers: HeaderMap,
         None
     };
     let subject_token = form.get("subject_token").map(String::as_str).unwrap_or("");
-    let subject_type = form.get("subject_token_type").map(String::as_str).unwrap_or("");
+    let subject_type = form
+        .get("subject_token_type")
+        .map(String::as_str)
+        .unwrap_or("");
     if subject_type == "urn:ietf:params:oauth:token-type:access_token" {
         if requested.is_some() {
             return invalid_request("invalid_scope");
@@ -345,9 +373,8 @@ pub async fn oauth_token(State(state): State<Arc<AppState>>, headers: HeaderMap,
                     return auth_invalid("invalid_credential", None);
                 }
             }
-            let renewable = proof.is_some()
-                && method == "one-time-token"
-                && subject == PAIRING_LINK_SUBJECT;
+            let renewable =
+                proof.is_some() && method == "one-time-token" && subject == PAIRING_LINK_SUBJECT;
             if renewable {
                 if let Some(proof) = &proof {
                     if !state.auth.consume_dpop_jti(&proof.jti) {
@@ -357,7 +384,9 @@ pub async fn oauth_token(State(state): State<Arc<AppState>>, headers: HeaderMap,
             }
             if subject == CLOUD_CONNECT_SUBJECT {
                 if let Some(proof) = &proof {
-                    let _ = state.db.trust_connect_device(&proof.thumbprint, None, &iso(now_ms()));
+                    let _ = state
+                        .db
+                        .trust_connect_device(&proof.thumbprint, None, &iso(now_ms()));
                 }
             }
             if method == "desktop-bootstrap" {
@@ -392,7 +421,10 @@ pub async fn oauth_token(State(state): State<Arc<AppState>>, headers: HeaderMap,
                 renewable,
             });
             record_issued(&state, &session);
-            credential_headers(json_response(StatusCode::OK, access_token_result(&session, token)))
+            credential_headers(json_response(
+                StatusCode::OK,
+                access_token_result(&session, token),
+            ))
         }
         Err(GrantError::Pending(id)) => {
             let _ = state.db.record_connect_request_client(&id, "{}");
@@ -404,7 +436,10 @@ pub async fn oauth_token(State(state): State<Arc<AppState>>, headers: HeaderMap,
 }
 
 fn renew_access_token(state: &AppState, token: &str, proof: &dpop::DpopProof) -> Response {
-    let Some(session) = state.auth.session_from_token_allow_expired(token, &state.db) else {
+    let Some(session) = state
+        .auth
+        .session_from_token_allow_expired(token, &state.db)
+    else {
         return auth_invalid("invalid_credential", None);
     };
     if session.proof_key_thumbprint.as_deref() != Some(proof.thumbprint.as_str()) {
@@ -464,7 +499,10 @@ pub async fn websocket_ticket_for(
     headers: HeaderMap,
 ) -> Response {
     if use_ != "rpc" && use_ != "media" {
-        return json_response(StatusCode::BAD_REQUEST, json!({ "error": "invalid_request" }));
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid_request" }),
+        );
     }
     issue_ticket(&state, &headers, Some(use_.as_str()))
 }
@@ -489,7 +527,11 @@ fn issue_ticket(state: &AppState, headers: &HeaderMap, audience: Option<&str>) -
     }
 }
 
-pub async fn pairing_token(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+pub async fn pairing_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let session = match require_scope(&state, &headers, "access:write") {
         Ok(s) => s,
         Err(r) => return r,
@@ -506,7 +548,10 @@ pub async fn pairing_token(State(state): State<Arc<AppState>>, headers: HeaderMa
             .map(str::to_string)
             .collect()
     } else {
-        STANDARD_CLIENT_SCOPES.iter().map(|s| s.to_string()).collect()
+        STANDARD_CLIENT_SCOPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     };
     if delegated.is_empty() {
         return invalid_request("invalid_scope");
@@ -522,7 +567,8 @@ pub async fn pairing_token(State(state): State<Arc<AppState>>, headers: HeaderMa
             return scope_required(scope);
         }
     }
-    let bind = purpose != Some("peer-link") && payload.get("bindToSessionKey") == Some(&json!(true));
+    let bind =
+        purpose != Some("peer-link") && payload.get("bindToSessionKey") == Some(&json!(true));
     if bind && session.proof_key_thumbprint.is_none() {
         return invalid_request("session_key_required");
     }
@@ -541,7 +587,10 @@ pub async fn pairing_token(State(state): State<Arc<AppState>>, headers: HeaderMa
         false,
     ) {
         Ok(result) => json_response(StatusCode::OK, result),
-        Err(message) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": message })),
+        Err(message) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": message }),
+        ),
     }
 }
 
@@ -656,7 +705,11 @@ pub async fn revoke_pairing_link(
     json_response(StatusCode::OK, json!({ "revoked": revoked }))
 }
 
-pub async fn revoke_client(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+pub async fn revoke_client(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let session = match require_scope(&state, &headers, "access:write") {
         Ok(s) => s,
         Err(r) => return r,
@@ -675,16 +728,25 @@ pub async fn revoke_client(State(state): State<Arc<AppState>>, headers: HeaderMa
         .clone()
         .or_else(|| state.db.session_proof_key(&session.session_id));
     let revoked = if target_key.is_some() && target_key == current_key {
-        state.db.revoke_session(&target, &iso(now_ms())).unwrap_or(false)
+        state
+            .db
+            .revoke_session(&target, &iso(now_ms()))
+            .unwrap_or(false)
     } else if let Some(key) = target_key {
         revoke_connect_device_inner(&state, &key)
     } else {
-        state.db.revoke_session(&target, &iso(now_ms())).unwrap_or(false)
+        state
+            .db
+            .revoke_session(&target, &iso(now_ms()))
+            .unwrap_or(false)
     };
     json_response(StatusCode::OK, json!({ "revoked": revoked }))
 }
 
-pub async fn revoke_other_clients(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn revoke_other_clients(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let session = match require_scope(&state, &headers, "access:write") {
         Ok(s) => s,
         Err(r) => return r,
@@ -694,7 +756,9 @@ pub async fn revoke_other_clients(State(state): State<Arc<AppState>>, headers: H
         .clone()
         .or_else(|| state.db.session_proof_key(&session.session_id));
     let now = iso(now_ms());
-    let _ = state.db.revoke_unspent_links_by_proof_key(None, keep.as_deref(), true, &now);
+    let _ = state
+        .db
+        .revoke_unspent_links_by_proof_key(None, keep.as_deref(), true, &now);
     let _ = state.db.revoke_connect_devices_except(keep.as_deref());
     let revoked = state
         .db
@@ -758,7 +822,10 @@ fn issuer_resource(state: &AppState, headers: &HeaderMap) -> (String, String) {
     mcp_oauth::origin_from_headers(headers, &format!("127.0.0.1:{}", state.bootstrap.port))
 }
 
-pub async fn protected_resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn protected_resource(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let (issuer, resource) = issuer_resource(&state, &headers);
     json_response(
         StatusCode::OK,
@@ -766,9 +833,15 @@ pub async fn protected_resource(State(state): State<Arc<AppState>>, headers: Hea
     )
 }
 
-pub async fn authorization_server(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn authorization_server(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let (issuer, _) = issuer_resource(&state, &headers);
-    json_response(StatusCode::OK, mcp_oauth::authorization_server_metadata(&issuer))
+    json_response(
+        StatusCode::OK,
+        mcp_oauth::authorization_server_metadata(&issuer),
+    )
 }
 
 pub async fn mcp_register(State(state): State<Arc<AppState>>, body: String) -> Response {
@@ -817,7 +890,8 @@ pub async fn mcp_authorize(
             let mut res = StatusCode::FOUND.into_response();
             res.headers_mut().insert(
                 header::LOCATION,
-                HeaderValue::from_str(&location).unwrap_or(HeaderValue::from_static("/connect-agent")),
+                HeaderValue::from_str(&location)
+                    .unwrap_or(HeaderValue::from_static("/connect-agent")),
             );
             res.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -836,7 +910,8 @@ pub async fn mcp_authorize(
             res
         }
         Err(err) => {
-            let location = mcp_oauth::redirect_for_error(&err, &issuer).unwrap_or_else(|| "/".into());
+            let location =
+                mcp_oauth::redirect_for_error(&err, &issuer).unwrap_or_else(|| "/".into());
             let mut res = StatusCode::FOUND.into_response();
             if let Ok(v) = HeaderValue::from_str(&location) {
                 res.headers_mut().insert(header::LOCATION, v);
@@ -850,13 +925,18 @@ fn authorization_from_payload(payload: &Value) -> Value {
     payload.clone()
 }
 
-pub async fn mcp_approval(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+pub async fn mcp_approval(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let payload = parse_json(&body);
     let (issuer, resource) = issuer_resource(&state, &headers);
-    match state
-        .mcp_oauth
-        .validate_authorization(&issuer, &resource, &authorization_from_payload(&payload))
-    {
+    match state.mcp_oauth.validate_authorization(
+        &issuer,
+        &resource,
+        &authorization_from_payload(&payload),
+    ) {
         Ok(authz) => {
             let session = authenticate_full(
                 &state,
@@ -896,21 +976,27 @@ pub async fn mcp_approval(State(state): State<Arc<AppState>>, headers: HeaderMap
             }
             credential_headers(json_response(StatusCode::OK, details))
         }
-        Err(AuthzError::Redirect { .. } ) => {
-            let location = match state.mcp_oauth.validate_authorization(&issuer, &resource, &payload) {
+        Err(AuthzError::Redirect { .. }) => {
+            let location = match state
+                .mcp_oauth
+                .validate_authorization(&issuer, &resource, &payload)
+            {
                 Err(err) => mcp_oauth::redirect_for_error(&err, &issuer).unwrap_or_default(),
                 _ => String::new(),
             };
             json_response(StatusCode::OK, json!({ "redirectTo": location }))
         }
-        Err(AuthzError::Page(message)) => json_response(
-            StatusCode::BAD_REQUEST,
-            json!({ "message": message }),
-        ),
+        Err(AuthzError::Page(message)) => {
+            json_response(StatusCode::BAD_REQUEST, json!({ "message": message }))
+        }
     }
 }
 
-pub async fn mcp_decision(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+pub async fn mcp_decision(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let payload = parse_json(&body);
     let authorization = payload.get("authorization").cloned().unwrap_or(Value::Null);
     let (issuer, resource) = issuer_resource(&state, &headers);
@@ -920,13 +1006,14 @@ pub async fn mcp_decision(State(state): State<Arc<AppState>>, headers: HeaderMap
     {
         Ok(authz) => authz,
         Err(AuthzError::Redirect { .. }) => {
-            let location = match state
-                .mcp_oauth
-                .validate_authorization(&issuer, &resource, &authorization)
-            {
-                Err(err) => mcp_oauth::redirect_for_error(&err, &issuer).unwrap_or_default(),
-                _ => String::new(),
-            };
+            let location =
+                match state
+                    .mcp_oauth
+                    .validate_authorization(&issuer, &resource, &authorization)
+                {
+                    Err(err) => mcp_oauth::redirect_for_error(&err, &issuer).unwrap_or_default(),
+                    _ => String::new(),
+                };
             return json_response(StatusCode::OK, json!({ "redirectTo": location }));
         }
         Err(AuthzError::Page(message)) => {
@@ -968,7 +1055,10 @@ pub async fn mcp_decision(State(state): State<Arc<AppState>>, headers: HeaderMap
             Some("POST"),
             Some(&request_url(&state, &headers, "/oauth/mcp/decision")),
         );
-        let csrf = decision.get("csrfToken").and_then(Value::as_str).unwrap_or("");
+        let csrf = decision
+            .get("csrfToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let Some(session) = session else {
             return json_response(
                 StatusCode::BAD_REQUEST,
@@ -1027,14 +1117,7 @@ fn consume_mcp_approval(
         vec![allowed]
     };
     for subject in allowed_subjects {
-        match consume_bootstrap(
-            state,
-            code,
-            None,
-            None,
-            Some(&required),
-            Some(&subject),
-        ) {
+        match consume_bootstrap(state, code, None, None, Some(&required), Some(&subject)) {
             Ok((_, grant_subject, _, _, _)) => {
                 if let Some(level) = grant_subject.strip_prefix(MCP_APPROVAL_SUBJECT_PREFIX) {
                     let level = level.strip_prefix("peer-link:").unwrap_or(level);
@@ -1049,7 +1132,11 @@ fn consume_mcp_approval(
     Err("The code is unknown or already used.".into())
 }
 
-pub async fn mcp_token(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+pub async fn mcp_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let form = parse_body_map(&body);
     let fail = |error: &str, description: &str| {
         credential_headers(json_response(
@@ -1058,7 +1145,10 @@ pub async fn mcp_token(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         ))
     };
     if form.get("grant_type").map(String::as_str) != Some("authorization_code") {
-        return fail("unsupported_grant_type", "Only authorization_code is supported.");
+        return fail(
+            "unsupported_grant_type",
+            "Only authorization_code is supported.",
+        );
     }
     let code = form.get("code").map(String::as_str).unwrap_or("");
     let redirect_uri = form.get("redirect_uri").map(String::as_str).unwrap_or("");
@@ -1085,7 +1175,10 @@ pub async fn mcp_token(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         expires_at,
     )) = state.mcp_oauth.take_code(code)
     else {
-        return fail("invalid_grant", "The authorization code is invalid or expired.");
+        return fail(
+            "invalid_grant",
+            "The authorization code is invalid or expired.",
+        );
     };
     let (_, resource) = issuer_resource(&state, &headers);
     if expires_at <= now_ms()
@@ -1095,7 +1188,10 @@ pub async fn mcp_token(State(state): State<Arc<AppState>>, headers: HeaderMap, b
         || !mcp_oauth::pkce_verifies(verifier, &challenge)
         || approved_at != state.auth.other_session_revocation_count()
     {
-        return fail("invalid_grant", "The authorization code is invalid or expired.");
+        return fail(
+            "invalid_grant",
+            "The authorization code is invalid or expired.",
+        );
     }
     let scopes = mcp_client_scopes(&access);
     let (session, token) = state.auth.issue_session(IssueSession {
@@ -1172,17 +1268,24 @@ pub async fn connect_relay_config(
     }
 }
 
-pub async fn connect_link_state(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn connect_link_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let session = match require_scope(&state, &headers, "relay:read") {
         Ok(s) => s,
         Err(r) => return r,
     };
     let mut body = connect::link_state(&state);
-    body["linkableHere"] = json!(session.has_scope("relay:configure") && session.has_scope("relay:write"));
+    body["linkableHere"] =
+        json!(session.has_scope("relay:configure") && session.has_scope("relay:write"));
     json_response(StatusCode::OK, body)
 }
 
-pub async fn connect_reachability(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn connect_reachability(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(r) = require_scope(&state, &headers, "relay:read") {
         return r;
     }
@@ -1219,7 +1322,10 @@ pub async fn connect_live_activity(
         return r;
     }
     let _ = parse_json(&body);
-    json_response(StatusCode::OK, connect::update_live_activity_preference(&state))
+    json_response(
+        StatusCode::OK,
+        connect::update_live_activity_preference(&state),
+    )
 }
 
 pub async fn t3_connect_health(State(state): State<Arc<AppState>>, body: String) -> Response {
@@ -1240,9 +1346,15 @@ pub async fn t3_connect_mint(State(state): State<Arc<AppState>>, body: String) -
                 .unwrap_or(false);
             let trusted = state.db.is_connect_device_trusted(&thumb);
             let must_wait = require_approval && !trusted;
-            let ttl = if must_wait { 10 * 60 * 1000 } else { 2 * 60 * 1000 };
+            let ttl = if must_wait {
+                10 * 60 * 1000
+            } else {
+                2 * 60 * 1000
+            };
             if must_wait {
-                if let Some((_id, credential)) = state.db.find_pending_connect(&thumb, &iso(now_ms())) {
+                if let Some((_id, credential)) =
+                    state.db.find_pending_connect(&thumb, &iso(now_ms()))
+                {
                     let expires = iso(now_ms() + ttl);
                     return match connect::mint_response(
                         &state,
@@ -1272,8 +1384,14 @@ pub async fn t3_connect_mint(State(state): State<Arc<AppState>>, body: String) -
                 Some(CLOUD_CONNECT_SUBJECT),
             ) {
                 Ok(issued) => {
-                    let credential = issued.get("credential").and_then(Value::as_str).unwrap_or("");
-                    let expires = issued.get("expiresAt").and_then(Value::as_str).unwrap_or("");
+                    let credential = issued
+                        .get("credential")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let expires = issued
+                        .get("expiresAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     match connect::mint_response(
                         &state,
                         &state.connect_keys,
@@ -1342,10 +1460,7 @@ pub async fn peer_client_pairing(
         );
     }
     let payload = parse_json(&body);
-    let via = session
-        .label
-        .clone()
-        .unwrap_or_else(|| "MCP client".into());
+    let via = session.label.clone().unwrap_or_else(|| "MCP client".into());
     if let Some(link) = payload.get("link") {
         let access = link.get("access").and_then(Value::as_str).unwrap_or("auto");
         return match issue_pairing_credential(
@@ -1477,7 +1592,12 @@ mod tests {
         (status, value)
     }
 
-    async fn post(state: Arc<AppState>, path: &str, body: &str, token: Option<&str>) -> (StatusCode, Value) {
+    async fn post(
+        state: Arc<AppState>,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
         let mut builder = Request::builder()
             .method("POST")
             .uri(path)
@@ -1544,11 +1664,17 @@ mod tests {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(body))
             .unwrap();
-        let res = crate::http::router(state.clone()).oneshot(req).await.unwrap();
+        let res = crate::http::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
         let (status, token_json) = json_of(res).await;
         assert_eq!(status, StatusCode::OK);
         assert!(token_json["access_token"].as_str().unwrap().len() > 10);
-        assert!(token_json["scope"].as_str().unwrap().contains("orchestration:read"));
+        assert!(token_json["scope"]
+            .as_str()
+            .unwrap()
+            .contains("orchestration:read"));
 
         let (status, ticket) = post(
             state.clone(),
@@ -1584,13 +1710,23 @@ mod tests {
     #[tokio::test]
     async fn mcp_oauth_register_authorize_and_metadata() {
         let (state, _dir) = test_state();
-        let (status, meta) = get(state.clone(), "/.well-known/oauth-authorization-server", None).await;
+        let (status, meta) = get(
+            state.clone(),
+            "/.well-known/oauth-authorization-server",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             meta["token_endpoint"],
             json!("http://127.0.0.1:3773/oauth/mcp/token")
         );
-        let (status, resource) = get(state.clone(), "/.well-known/oauth-protected-resource/mcp", None).await;
+        let (status, resource) = get(
+            state.clone(),
+            "/.well-known/oauth-protected-resource/mcp",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resource["resource"], json!("http://127.0.0.1:3773/mcp"));
 
@@ -1614,7 +1750,10 @@ mod tests {
             .header("host", "127.0.0.1:3773")
             .body(Body::empty())
             .unwrap();
-        let res = crate::http::router(state.clone()).oneshot(req).await.unwrap();
+        let res = crate::http::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::FOUND);
         let location = res.headers().get("location").unwrap().to_str().unwrap();
         assert!(location.starts_with("/connect-agent?"));
@@ -1639,7 +1778,13 @@ mod tests {
             },
             "decision": { "_tag": "pairing-code", "access": "auto", "code": code }
         });
-        let (status, decided) = post(state.clone(), "/oauth/mcp/decision", &decision.to_string(), None).await;
+        let (status, decided) = post(
+            state.clone(),
+            "/oauth/mcp/decision",
+            &decision.to_string(),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{decided}");
         let redirect = decided["redirectTo"].as_str().unwrap();
         let auth_code = url::Url::parse(redirect)
@@ -1661,14 +1806,18 @@ mod tests {
             .header("host", "127.0.0.1:3773")
             .body(Body::from(token_body))
             .unwrap();
-        let res = crate::http::router(state.clone()).oneshot(req).await.unwrap();
+        let res = crate::http::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
         let verifier = "c".repeat(43);
         let challenge = {
             use base64::Engine;
             use sha2::{Digest, Sha256};
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(Sha256::digest(verifier.as_bytes()))
         };
         let path_challenge = challenge.clone();
         let decision = json!({
@@ -1681,7 +1830,13 @@ mod tests {
             },
             "decision": { "_tag": "browser-session", "access": "read-only", "csrfToken": "nope" }
         });
-        let (status, _) = post(state.clone(), "/oauth/mcp/decision", &decision.to_string(), Some(&admin)).await;
+        let (status, _) = post(
+            state.clone(),
+            "/oauth/mcp/decision",
+            &decision.to_string(),
+            Some(&admin),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let approval_body = json!({
@@ -1704,7 +1859,13 @@ mod tests {
             "authorization": approval_body,
             "decision": { "_tag": "browser-session", "access": "read-only", "csrfToken": csrf }
         });
-        let (status, decided) = post(state.clone(), "/oauth/mcp/decision", &decision.to_string(), Some(&admin)).await;
+        let (status, decided) = post(
+            state.clone(),
+            "/oauth/mcp/decision",
+            &decision.to_string(),
+            Some(&admin),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{decided}");
         let redirect = decided["redirectTo"].as_str().unwrap();
         let auth_code = url::Url::parse(redirect)
@@ -1725,7 +1886,10 @@ mod tests {
             .header("host", "127.0.0.1:3773")
             .body(Body::from(token_body))
             .unwrap();
-        let res = crate::http::router(state.clone()).oneshot(req).await.unwrap();
+        let res = crate::http::router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
         let (status, token_json) = json_of(res).await;
         assert_eq!(status, StatusCode::OK, "{token_json}");
         let mcp_token = token_json["access_token"].as_str().unwrap();
@@ -1748,7 +1912,13 @@ mod tests {
         assert_eq!(link["linked"], json!(false));
         assert_eq!(link["linkableHere"], json!(true));
 
-        let (status, reach) = post(state.clone(), "/api/connect/reachability", "{}", Some(&admin)).await;
+        let (status, reach) = post(
+            state.clone(),
+            "/api/connect/reachability",
+            "{}",
+            Some(&admin),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reach["cause"], json!("not_linked"));
 
@@ -1775,7 +1945,13 @@ mod tests {
         let (status, _) = get(state.clone(), "/callback", None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let (status, others) = post(state.clone(), "/api/auth/clients/revoke-others", "{}", Some(&admin)).await;
+        let (status, others) = post(
+            state.clone(),
+            "/api/auth/clients/revoke-others",
+            "{}",
+            Some(&admin),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert!(others["revokedCount"].as_u64().is_some());
 
@@ -1809,7 +1985,8 @@ mod tests {
         pub struct TempDir(PathBuf);
         impl TempDir {
             pub fn new() -> Self {
-                let path = std::env::temp_dir().join(format!("rs3-http-auth-{}", uuid::Uuid::new_v4()));
+                let path =
+                    std::env::temp_dir().join(format!("rs3-http-auth-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&path).unwrap();
                 Self(path)
             }

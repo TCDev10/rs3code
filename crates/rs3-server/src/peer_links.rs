@@ -36,7 +36,10 @@ struct LinkRow {
 }
 
 fn peer_error(reason: &str, message: impl Into<String>) -> RpcError {
-    fail_tagged("PeerLinkError", json!({ "reason": reason, "message": message.into() }))
+    fail_tagged(
+        "PeerLinkError",
+        json!({ "reason": reason, "message": message.into() }),
+    )
 }
 
 fn read_error(reason: &str, label: Option<&str>, message: impl Into<String>) -> RpcError {
@@ -98,7 +101,11 @@ fn link_json(row: &LinkRow) -> Value {
 }
 
 fn expired(row: &LinkRow) -> bool {
-    let expires = if row.fenced == 1 { &row.expires_at } else { &row.linked_at };
+    let expires = if row.fenced == 1 {
+        &row.expires_at
+    } else {
+        &row.linked_at
+    };
     integrations::parse_iso_ms(expires).unwrap_or(0) <= now_ms()
 }
 
@@ -114,20 +121,32 @@ async fn probe(state: &AppState, origin: &str) -> Result<Value, RpcError> {
         Ok(res) if res.status().is_success() => res.json::<Value>().await.map_err(|_| {
             peer_error(
                 "not_a_t3_environment",
-                format!("{origin} answered, but not as a T3 Code environment this version understands."),
+                format!(
+                    "{origin} answered, but not as a T3 Code environment this version understands."
+                ),
             )
         }),
         Ok(_) => Err(peer_error(
             "not_a_t3_environment",
-            format!("{origin} answered, but not as a T3 Code environment this version understands."),
+            format!(
+                "{origin} answered, but not as a T3 Code environment this version understands."
+            ),
         )),
-        Err(_) => Err(peer_error("unreachable", format!("{origin} did not answer."))),
+        Err(_) => Err(peer_error(
+            "unreachable",
+            format!("{origin} did not answer."),
+        )),
     }
 }
 
 fn capabilities_ok(desc: &Value) -> bool {
-    desc.pointer("/capabilities/mcpModeLimitHeader").and_then(Value::as_bool) == Some(true)
-        && desc.pointer("/capabilities/linkFence").and_then(Value::as_bool) == Some(true)
+    desc.pointer("/capabilities/mcpModeLimitHeader")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && desc
+            .pointer("/capabilities/linkFence")
+            .and_then(Value::as_bool)
+            == Some(true)
 }
 
 pub fn names(state: &AppState) -> Result<Value, RpcError> {
@@ -152,7 +171,9 @@ pub async fn list(state: &AppState) -> Result<Value, RpcError> {
             for url in &row.urls {
                 if let Ok(origin) = origin_of(url) {
                     if let Ok(desc) = probe(state, &origin).await {
-                        if desc.get("environmentId").and_then(Value::as_str) == Some(row.environment_id.as_str()) {
+                        if desc.get("environmentId").and_then(Value::as_str)
+                            == Some(row.environment_id.as_str())
+                        {
                             reachable = true;
                             if let Some(label) = desc.get("label").and_then(Value::as_str) {
                                 if label != row.label {
@@ -172,7 +193,11 @@ pub async fn list(state: &AppState) -> Result<Value, RpcError> {
                     }
                 }
             }
-            if reachable { "reachable" } else { "unreachable" }
+            if reachable {
+                "reachable"
+            } else {
+                "unreachable"
+            }
         };
         link["status"] = json!(status);
         out.push(link);
@@ -184,19 +209,33 @@ fn token_of(state: &AppState, row: &LinkRow) -> Option<String> {
     integrations::read_secret(state, &row.secret_name).and_then(|b| String::from_utf8(b).ok())
 }
 
-async fn resolve(state: &AppState, environment_id: &str) -> Result<(LinkRow, String, String, Value), RpcError> {
+async fn resolve(
+    state: &AppState,
+    environment_id: &str,
+) -> Result<(LinkRow, String, String, Value), RpcError> {
     let row = read_rows(state)?
         .into_iter()
         .find(|r| r.environment_id == environment_id)
-        .ok_or_else(|| peer_error("unknown_link", "This environment is no longer linked to that one."))?;
+        .ok_or_else(|| {
+            peer_error(
+                "unknown_link",
+                "This environment is no longer linked to that one.",
+            )
+        })?;
     if expired(&row) {
         return Err(peer_error(
             "expired",
-            format!("The link to {} expired. Link it again with a new pairing code from {}.", row.label, row.label),
+            format!(
+                "The link to {} expired. Link it again with a new pairing code from {}.",
+                row.label, row.label
+            ),
         ));
     }
     let token = token_of(state, &row).ok_or_else(|| {
-        peer_error("storage", "Linked environments could not be read or saved here. The server log has details.")
+        peer_error(
+            "storage",
+            "Linked environments could not be read or saved here. The server log has details.",
+        )
     })?;
     for url in &row.urls {
         if let Ok(origin) = origin_of(url) {
@@ -207,7 +246,10 @@ async fn resolve(state: &AppState, environment_id: &str) -> Result<(LinkRow, Str
             }
         }
     }
-    Err(peer_error("unreachable", format!("{} did not answer.", row.label)))
+    Err(peer_error(
+        "unreachable",
+        format!("{} did not answer.", row.label),
+    ))
 }
 
 async fn sign_in(
@@ -241,7 +283,10 @@ async fn sign_in(
                 .or_else(|| registered.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("The peer refused to register this environment.");
-            peer_error("pairing_rejected", format!("The peer refused to register this environment: {message}"))
+            peer_error(
+                "pairing_rejected",
+                format!("The peer refused to register this environment: {message}"),
+            )
         })?
         .to_string();
     let verifier = random_b64(32);
@@ -265,7 +310,12 @@ async fn sign_in(
         }))
         .send()
         .await
-        .map_err(|_| peer_error("unreachable", format!("{origin} stopped answering while linking.")))?;
+        .map_err(|_| {
+            peer_error(
+                "unreachable",
+                format!("{origin} stopped answering while linking."),
+            )
+        })?;
     let status = decided.status();
     let body: Value = decided.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -300,7 +350,9 @@ async fn sign_in(
             .query_pairs()
             .find(|(k, _)| k == "error_description")
             .map(|(_, v)| v.into_owned())
-            .unwrap_or_else(|| "The peer did not approve the link. Check the pairing code and try again.".into());
+            .unwrap_or_else(|| {
+                "The peer did not approve the link. Check the pairing code and try again.".into()
+            });
         return Err(peer_error("pairing_rejected", message));
     }
     let token_res = state
@@ -320,23 +372,41 @@ async fn sign_in(
         .await
         .map_err(|_| peer_error("unreachable", format!("{origin} stopped answering while linking.")))?;
     let token_body: Value = token_res.json().await.unwrap_or(Value::Null);
-    let access_token = token_body.get("access_token").and_then(Value::as_str).ok_or_else(|| {
-        let message = token_body
-            .get("error_description")
-            .and_then(Value::as_str)
-            .unwrap_or("The peer refused the sign-in.");
-        peer_error("pairing_rejected", format!("The peer refused the sign-in: {message}"))
-    })?;
-    let expires_in = token_body.get("expires_in").and_then(Value::as_i64).unwrap_or(30 * 24 * 60 * 60);
+    let access_token = token_body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            let message = token_body
+                .get("error_description")
+                .and_then(Value::as_str)
+                .unwrap_or("The peer refused the sign-in.");
+            peer_error(
+                "pairing_rejected",
+                format!("The peer refused the sign-in: {message}"),
+            )
+        })?;
+    let expires_in = token_body
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .unwrap_or(30 * 24 * 60 * 60);
     Ok((access_token.to_string(), expires_in))
 }
 
 pub async fn link(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let url = input.get("url").and_then(Value::as_str).unwrap_or("");
-    let pairing = input.get("pairingCode").and_then(Value::as_str).unwrap_or("");
-    let access = input.get("access").and_then(Value::as_str).unwrap_or("auto");
+    let pairing = input
+        .get("pairingCode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let access = input
+        .get("access")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
     if url.is_empty() || pairing.is_empty() {
-        return Err(peer_error("unreachable", "That address is not an http or https address."));
+        return Err(peer_error(
+            "unreachable",
+            "That address is not an http or https address.",
+        ));
     }
     let mut urls = vec![url.to_string()];
     if let Some(extra) = input.get("alternateUrls").and_then(Value::as_array) {
@@ -351,7 +421,14 @@ pub async fn link(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let mut peer = None;
     for raw in &urls {
         let origin = origin_of(raw).map_err(|m| peer_error("unreachable", m))?;
-        if expected.is_some() && integrations::is_loopback_host(reqwest::Url::parse(&origin).ok().and_then(|u| u.host_str().map(str::to_string)).as_deref().unwrap_or(""))
+        if expected.is_some()
+            && integrations::is_loopback_host(
+                reqwest::Url::parse(&origin)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .as_deref()
+                    .unwrap_or(""),
+            )
         {
             continue;
         }
@@ -378,8 +455,16 @@ pub async fn link(state: &AppState, input: &Value) -> Result<Value, RpcError> {
             "This environment could not reach that address.",
         ));
     };
-    let environment_id = peer.get("environmentId").and_then(Value::as_str).unwrap_or("").to_string();
-    let label = peer.get("label").and_then(Value::as_str).unwrap_or("linked").to_string();
+    let environment_id = peer
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let label = peer
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("linked")
+        .to_string();
     if environment_id == state.environment_id {
         return Err(peer_error("self", "That address is this environment."));
     }
@@ -397,9 +482,14 @@ pub async fn link(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let expires_at = iso(now + expires_in * 1000);
     let secret_name = format!("peer-link-{}", random_hex(16));
     integrations::write_secret(state, &secret_name, token.as_bytes()).map_err(|_| {
-        peer_error("storage", "Linked environments could not be read or saved here. The server log has details.")
+        peer_error(
+            "storage",
+            "Linked environments could not be read or saved here. The server log has details.",
+        )
     })?;
-    let previous = read_rows(state)?.into_iter().find(|r| r.environment_id == environment_id);
+    let previous = read_rows(state)?
+        .into_iter()
+        .find(|r| r.environment_id == environment_id);
     state
         .db
         .with_conn(|conn| {
@@ -437,8 +527,13 @@ pub async fn link(state: &AppState, input: &Value) -> Result<Value, RpcError> {
 }
 
 pub async fn unlink(state: &AppState, input: &Value) -> Result<Value, RpcError> {
-    let environment_id = input.get("environmentId").and_then(Value::as_str).unwrap_or("");
-    let row = read_rows(state)?.into_iter().find(|r| r.environment_id == environment_id);
+    let environment_id = input
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let row = read_rows(state)?
+        .into_iter()
+        .find(|r| r.environment_id == environment_id);
     let Some(row) = row else {
         return Ok(json!({ "removed": false, "endedThere": false }));
     };
@@ -453,7 +548,12 @@ pub async fn unlink(state: &AppState, input: &Value) -> Result<Value, RpcError> 
             .map(|_| ())
             .map_err(|e| e.to_string())
         })
-        .map_err(|_| peer_error("storage", "Linked environments could not be read or saved here. The server log has details."))?;
+        .map_err(|_| {
+            peer_error(
+                "storage",
+                "Linked environments could not be read or saved here. The server log has details.",
+            )
+        })?;
     integrations::remove_secret(state, &row.secret_name);
     let mut ended = false;
     if let Some(token) = token {
@@ -549,7 +649,10 @@ pub async fn call_peer_tool(
     let text = called.text().await.unwrap_or_default();
     let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
         text.lines()
-            .find_map(|line| line.strip_prefix("data: ").and_then(|d| serde_json::from_str(d).ok()))
+            .find_map(|line| {
+                line.strip_prefix("data: ")
+                    .and_then(|d| serde_json::from_str(d).ok())
+            })
             .unwrap_or(Value::Null)
     });
     if let Some(error) = body.get("error") {
@@ -595,22 +698,31 @@ async fn open_peer(
     route: &str,
     query: &str,
 ) -> Result<(String, reqwest::Response), RpcError> {
-    let (row, origin, token, desc) = resolve(state, environment_id)
-        .await
-        .map_err(|e| match e {
-            RpcError::Fail(v) => {
-                let reason = v.get("reason").and_then(Value::as_str).unwrap_or("unreachable");
-                let message = v.get("message").and_then(Value::as_str).unwrap_or("The linked environment did not answer.");
-                let mapped = if reason == "unknown_link" || reason == "expired" || reason == "incompatible" {
+    let (row, origin, token, desc) = resolve(state, environment_id).await.map_err(|e| match e {
+        RpcError::Fail(v) => {
+            let reason = v
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unreachable");
+            let message = v
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The linked environment did not answer.");
+            let mapped =
+                if reason == "unknown_link" || reason == "expired" || reason == "incompatible" {
                     reason
                 } else {
                     "unreachable"
                 };
-                read_error(mapped, None, message)
-            }
-            other => other,
-        })?;
-    if desc.pointer("/capabilities/linkThreadStream").and_then(Value::as_bool) != Some(true) {
+            read_error(mapped, None, message)
+        }
+        other => other,
+    })?;
+    if desc
+        .pointer("/capabilities/linkThreadStream")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return Err(read_error(
             "incompatible",
             Some(&row.label),
@@ -625,13 +737,23 @@ async fn open_peer(
         .header("authorization", format!("Bearer {token}"))
         .send()
         .await
-        .map_err(|_| read_error("unreachable", Some(&row.label), format!("{} did not answer.", row.label)))?;
+        .map_err(|_| {
+            read_error(
+                "unreachable",
+                Some(&row.label),
+                format!("{} did not answer.", row.label),
+            )
+        })?;
     if response.status() != 200 {
         let status = response.status().as_u16();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         let code = body.get("error").and_then(Value::as_str);
         let err = if status == 404 && code == Some("thread_not_found") {
-            read_error("thread_not_found", Some(&row.label), format!("That thread is no longer on {}.", row.label))
+            read_error(
+                "thread_not_found",
+                Some(&row.label),
+                format!("That thread is no longer on {}.", row.label),
+            )
         } else if status == 404 {
             read_error(
                 "incompatible",
@@ -642,10 +764,17 @@ async fn open_peer(
             read_error(
                 "rejected",
                 Some(&row.label),
-                format!("{} refused the read. Its link may have been revoked there; link it again.", row.label),
+                format!(
+                    "{} refused the read. Its link may have been revoked there; link it again.",
+                    row.label
+                ),
             )
         } else {
-            read_error("unreachable", Some(&row.label), format!("{} did not answer.", row.label))
+            read_error(
+                "unreachable",
+                Some(&row.label),
+                format!("{} did not answer.", row.label),
+            )
         };
         record_outcome(state, environment_id, Some("refused"));
         return Err(err);
@@ -655,7 +784,10 @@ async fn open_peer(
 }
 
 pub async fn thread_history(state: &AppState, input: &Value) -> Result<Value, RpcError> {
-    let environment_id = input.get("environmentId").and_then(Value::as_str).unwrap_or("");
+    let environment_id = input
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let cursor = input.get("cursor").and_then(Value::as_str).unwrap_or("");
     let query = format!(
@@ -663,17 +795,37 @@ pub async fn thread_history(state: &AppState, input: &Value) -> Result<Value, Rp
         percent_encode(thread_id),
         percent_encode(cursor)
     );
-    let (_, response) = open_peer(state, environment_id, "/api/links/thread/history", &query).await?;
-    response.json::<Value>().await.map_err(|_| read_error("unreachable", None, "The linked environment did not answer."))
+    let (_, response) =
+        open_peer(state, environment_id, "/api/links/thread/history", &query).await?;
+    response.json::<Value>().await.map_err(|_| {
+        read_error(
+            "unreachable",
+            None,
+            "The linked environment did not answer.",
+        )
+    })
 }
 
 pub async fn thread_item(state: &AppState, input: &Value) -> Result<Value, RpcError> {
-    let environment_id = input.get("environmentId").and_then(Value::as_str).unwrap_or("");
+    let environment_id = input
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
-    let query = format!("thread={}&item={}", percent_encode(thread_id), percent_encode(item_id));
+    let query = format!(
+        "thread={}&item={}",
+        percent_encode(thread_id),
+        percent_encode(item_id)
+    );
     let (_, response) = open_peer(state, environment_id, "/api/links/thread/item", &query).await?;
-    response.json::<Value>().await.map_err(|_| read_error("unreachable", None, "The linked environment did not answer."))
+    response.json::<Value>().await.map_err(|_| {
+        read_error(
+            "unreachable",
+            None,
+            "The linked environment did not answer.",
+        )
+    })
 }
 
 pub fn subscribe_thread(
@@ -685,10 +837,22 @@ pub fn subscribe_thread(
 ) {
     let id_for_task = id.clone();
     let handle = tokio::spawn(async move {
-        let environment_id = payload.get("environmentId").and_then(Value::as_str).unwrap_or("").to_string();
-        let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+        let environment_id = payload
+            .get("environmentId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let thread_id = payload
+            .get("threadId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let mut query = format!("thread={}", percent_encode(&thread_id));
-        if payload.get("acceptCompactTurnItems").and_then(Value::as_bool) == Some(true) {
+        if payload
+            .get("acceptCompactTurnItems")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
             query.push_str("&compactTurnItems=1");
         }
         if payload.get("acceptDedupedBodies").and_then(Value::as_bool) == Some(true) {
@@ -729,8 +893,15 @@ pub fn subscribe_thread(
     streams.insert(id, handle);
 }
 
-pub async fn pair_client(state: &AppState, input: &Value, for_link: bool) -> Result<Value, RpcError> {
-    let environment_id = input.get("environmentId").and_then(Value::as_str).unwrap_or("");
+pub async fn pair_client(
+    state: &AppState,
+    input: &Value,
+    for_link: bool,
+) -> Result<Value, RpcError> {
+    let environment_id = input
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let (row, origin, token, desc) = resolve(state, environment_id).await?;
     let target = json!({
         "environmentId": row.environment_id,
@@ -746,8 +917,15 @@ pub async fn pair_client(state: &AppState, input: &Value, for_link: bool) -> Res
     if row.access != "full-access" {
         return unsupported("link_access");
     }
-    if desc.pointer("/capabilities/linkClientPairing").and_then(Value::as_bool) != Some(true)
-        || (for_link && desc.pointer("/capabilities/linkPairingForLink").and_then(Value::as_bool) != Some(true))
+    if desc
+        .pointer("/capabilities/linkClientPairing")
+        .and_then(Value::as_bool)
+        != Some(true)
+        || (for_link
+            && desc
+                .pointer("/capabilities/linkPairingForLink")
+                .and_then(Value::as_bool)
+                != Some(true))
     {
         return unsupported("version");
     }
@@ -756,7 +934,8 @@ pub async fn pair_client(state: &AppState, input: &Value, for_link: bool) -> Res
         "clientLabel": "T3 Code client",
     });
     if for_link {
-        payload["link"] = json!({ "access": input.get("access").cloned().unwrap_or(json!("auto")) });
+        payload["link"] =
+            json!({ "access": input.get("access").cloned().unwrap_or(json!("auto")) });
     }
     let response = state
         .integrations
@@ -772,10 +951,15 @@ pub async fn pair_client(state: &AppState, input: &Value, for_link: bool) -> Res
             let mut out = target;
             out["type"] = json!("credential");
             out["credential"] = body.get("credential").cloned().unwrap_or(json!(""));
-            out["expiresAt"] = body.get("expiresAt").cloned().unwrap_or(json!(iso(now_ms() + 180_000)));
+            out["expiresAt"] = body
+                .get("expiresAt")
+                .cloned()
+                .unwrap_or(json!(iso(now_ms() + 180_000)));
             Ok(out)
         }
-        Ok(res) if res.status().as_u16() == 403 || res.status().as_u16() == 401 => unsupported("refused"),
+        Ok(res) if res.status().as_u16() == 403 || res.status().as_u16() == 401 => {
+            unsupported("refused")
+        }
         Ok(_) => unsupported("version"),
         Err(_) => unsupported("unreachable"),
     }
@@ -815,8 +999,12 @@ fn update_turn_item(state: &AppState, thread_id: &str, item: &Value) -> Result<(
 
 pub async fn answer_request(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
-    let item_id = input.get("turnItemId").and_then(Value::as_str).unwrap_or("");
-    let mut card = find_turn_item(state, thread_id, item_id).ok_or_else(|| request_error("not_found"))?;
+    let item_id = input
+        .get("turnItemId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut card =
+        find_turn_item(state, thread_id, item_id).ok_or_else(|| request_error("not_found"))?;
     if card.get("type").and_then(Value::as_str) != Some("link_request") {
         return Err(request_error("not_found"));
     }
@@ -830,8 +1018,14 @@ pub async fn answer_request(state: &AppState, input: &Value) -> Result<Value, Rp
             card["linkStatus"] = json!("declined");
         }
         "use-existing" => {
-            let env = answer.get("environmentId").and_then(Value::as_str).unwrap_or("");
-            match read_rows(state)?.into_iter().find(|r| r.environment_id == env && !expired(r)) {
+            let env = answer
+                .get("environmentId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match read_rows(state)?
+                .into_iter()
+                .find(|r| r.environment_id == env && !expired(r))
+            {
                 Some(row) => {
                     card["linkStatus"] = json!("linked");
                     card["linkedEnvironmentId"] = json!(row.environment_id);
@@ -845,7 +1039,11 @@ pub async fn answer_request(state: &AppState, input: &Value) -> Result<Value, Rp
             }
         }
         "link" => {
-            let urls = answer.get("urls").and_then(Value::as_array).cloned().unwrap_or_default();
+            let urls = answer
+                .get("urls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             let url = urls.first().and_then(Value::as_str).unwrap_or("");
             let mut payload = json!({
                 "url": url,
@@ -853,7 +1051,10 @@ pub async fn answer_request(state: &AppState, input: &Value) -> Result<Value, Rp
                 "access": answer.get("access").cloned().unwrap_or(json!("auto")),
             });
             if urls.len() > 1 {
-                payload["alternateUrls"] = json!(urls[1..].iter().filter_map(|v| v.as_str()).collect::<Vec<_>>());
+                payload["alternateUrls"] = json!(urls[1..]
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>());
             }
             if let Some(id) = answer.get("environmentId") {
                 payload["expectedEnvironmentId"] = id.clone();
@@ -864,13 +1065,17 @@ pub async fn answer_request(state: &AppState, input: &Value) -> Result<Value, Rp
             match link(state, &payload).await {
                 Ok(linked) => {
                     card["linkStatus"] = json!("linked");
-                    card["linkedEnvironmentId"] = linked.get("environmentId").cloned().unwrap_or(Value::Null);
+                    card["linkedEnvironmentId"] =
+                        linked.get("environmentId").cloned().unwrap_or(Value::Null);
                     card["linkedLabel"] = linked.get("label").cloned().unwrap_or(Value::Null);
                     card["linkedAccess"] = linked.get("access").cloned().unwrap_or(Value::Null);
                 }
                 Err(RpcError::Fail(err)) => {
                     card["linkStatus"] = json!("failed");
-                    card["failure"] = err.get("message").cloned().unwrap_or(json!("Linking failed."));
+                    card["failure"] = err
+                        .get("message")
+                        .cloned()
+                        .unwrap_or(json!("Linking failed."));
                 }
                 Err(RpcError::Defect(message)) => {
                     card["linkStatus"] = json!("failed");
@@ -886,27 +1091,48 @@ pub async fn answer_request(state: &AppState, input: &Value) -> Result<Value, Rp
 
 fn admit_link(state: &AppState, headers: &HeaderMap) -> Result<(Value, Option<String>), Response> {
     if headers.get(axum::http::header::ORIGIN).is_some() {
-        return Err(integrations::json_status(StatusCode::FORBIDDEN, json!({ "error": "origin_not_allowed" })));
+        return Err(integrations::json_status(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "origin_not_allowed" }),
+        ));
     }
     let Some(token) = integrations::bearer(headers) else {
-        return Err(integrations::json_status(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+        return Err(integrations::json_status(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized" }),
+        ));
     };
     let Some(claims) = state.auth.verify_token(&token) else {
-        return Err(integrations::json_status(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+        return Err(integrations::json_status(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized" }),
+        ));
     };
     if claims.get("kind").and_then(Value::as_str) != Some("session") {
-        return Err(integrations::json_status(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+        return Err(integrations::json_status(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized" }),
+        ));
     }
     let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
     if exp <= now_ms() {
-        return Err(integrations::json_status(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+        return Err(integrations::json_status(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized" }),
+        ));
     }
     let sid = claims.get("sid").and_then(Value::as_str).unwrap_or("");
     if !state.db.session_active(sid) {
-        return Err(integrations::json_status(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })));
+        return Err(integrations::json_status(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized" }),
+        ));
     }
     if claims.get("plk").and_then(Value::as_i64) != Some(1) {
-        return Err(integrations::json_status(StatusCode::FORBIDDEN, json!({ "error": "not_a_link_session" })));
+        return Err(integrations::json_status(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "not_a_link_session" }),
+        ));
     }
     Ok((claims, Some(iso(exp))))
 }
@@ -923,36 +1149,64 @@ pub async fn thread_http(state: Arc<AppState>, req: Request) -> Response {
     let _ = claims;
     let thread_id = integrations::query_param(&uri, "thread").unwrap_or_default();
     if thread_id.is_empty() {
-        return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_request" }));
+        return integrations::json_status(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid_request" }),
+        );
     }
     let Some(thread) = state.db.thread_payload(&thread_id) else {
-        return integrations::json_status(StatusCode::NOT_FOUND, json!({ "error": "thread_not_found" }));
+        return integrations::json_status(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "thread_not_found" }),
+        );
     };
-    if thread.get("deletedAt").map(|v| !v.is_null()).unwrap_or(false) {
-        return integrations::json_status(StatusCode::NOT_FOUND, json!({ "error": "thread_not_found" }));
+    if thread
+        .get("deletedAt")
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+    {
+        return integrations::json_status(
+            StatusCode::NOT_FOUND,
+            json!({ "error": "thread_not_found" }),
+        );
     }
     let path = integrations::percent_decode(uri.path());
     let mut res = if path.ends_with("/history") {
         let Some(cursor) = integrations::query_param(&uri, "cursor") else {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_request" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_request" }),
+            );
         };
         match integrations::thread_history_page(&state, &thread_id, &cursor) {
             Some(page) => integrations::json_status(StatusCode::OK, page),
-            None => integrations::json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "thread_read_failed" })),
+            None => integrations::json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "thread_read_failed" }),
+            ),
         }
     } else if path.ends_with("/item") {
         let Some(item) = integrations::query_param(&uri, "item") else {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_request" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_request" }),
+            );
         };
         match integrations::turn_item(&state, &thread_id, &item) {
             Some(body) => integrations::json_status(StatusCode::OK, body),
-            None => integrations::json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "thread_read_failed" })),
+            None => integrations::json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "thread_read_failed" }),
+            ),
         }
     } else if path.ends_with("/stream") {
         let projection = match state.db.thread_projection(&thread_id) {
             Some(p) => p,
             None => {
-                return integrations::json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "thread_read_failed" }))
+                return integrations::json_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "thread_read_failed" }),
+                )
             }
         };
         let (tx, rx) = mpsc::unbounded_channel::<String>();
@@ -1004,14 +1258,24 @@ fn pairing_code() -> String {
     out
 }
 
-fn insert_pairing(state: &AppState, access: &str, label: &str, ttl_ms: i64) -> Result<(String, String), String> {
+fn insert_pairing(
+    state: &AppState,
+    access: &str,
+    label: &str,
+    ttl_ms: i64,
+) -> Result<(String, String), String> {
     let credential = pairing_code();
     let id = uuid::Uuid::new_v4().to_string();
     let now = iso(now_ms());
     let exp = iso(now_ms() + ttl_ms);
     let scopes = match access {
         "read-only" => json!(["orchestration:read"]),
-        "full-access" => json!(["orchestration:read", "orchestration:operate", "settings:write", "source-control:write"]),
+        "full-access" => json!([
+            "orchestration:read",
+            "orchestration:operate",
+            "settings:write",
+            "source-control:write"
+        ]),
         _ => json!(["orchestration:read", "orchestration:operate"]),
     };
     state.db.with_conn(|conn| {
@@ -1025,7 +1289,12 @@ fn insert_pairing(state: &AppState, access: &str, label: &str, ttl_ms: i64) -> R
     Ok((credential, exp))
 }
 
-fn consume_pairing(state: &AppState, code: &str, access: &str, peer_link: bool) -> Result<(), String> {
+fn consume_pairing(
+    state: &AppState,
+    code: &str,
+    access: &str,
+    peer_link: bool,
+) -> Result<(), String> {
     let now = iso(now_ms());
     state.db.with_conn(|conn| {
         let row: Option<(String, String, Option<String>, String)> = conn
@@ -1057,7 +1326,12 @@ fn consume_pairing(state: &AppState, code: &str, access: &str, peer_link: bool) 
     })
 }
 
-fn issue_link_session(state: &AppState, label: &str, access: &str, peer_link: bool) -> (String, i64) {
+fn issue_link_session(
+    state: &AppState,
+    label: &str,
+    access: &str,
+    peer_link: bool,
+) -> (String, i64) {
     let session_id = uuid::Uuid::new_v4().to_string();
     let iat = now_ms();
     let exp = iat + 30 * 24 * 60 * 60 * 1000;
@@ -1080,7 +1354,9 @@ fn issue_link_session(state: &AppState, label: &str, access: &str, peer_link: bo
         claims["plk"] = json!(1);
     }
     let token = state.auth.issue_token(&claims);
-    let _ = state.db.insert_session(&session_id, "bearer-access-token", &iso(iat), &iso(exp));
+    let _ = state
+        .db
+        .insert_session(&session_id, "bearer-access-token", &iso(iat), &iso(exp));
     let _ = state.db.with_conn(|conn| {
         conn.execute(
             "UPDATE auth_sessions SET client_label = ?2, subject = 'mcp-client' WHERE session_id = ?1",
@@ -1144,7 +1420,11 @@ pub async fn oauth_http(state: Arc<AppState>, req: Request) -> Response {
         let redirects: Vec<String> = payload
             .get("redirect_uris")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         if redirects.is_empty() {
             return integrations::json_status(
@@ -1172,11 +1452,20 @@ pub async fn oauth_http(state: Arc<AppState>, req: Request) -> Response {
         let decision = payload.get("decision").cloned().unwrap_or(Value::Null);
         let client_id = authz.get("client_id").and_then(Value::as_str).unwrap_or("");
         let Some((name, redirects, peer_link)) = parse_client_id(&state, client_id) else {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "message": "Unknown client." }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Unknown client." }),
+            );
         };
-        let redirect_uri = authz.get("redirect_uri").and_then(Value::as_str).unwrap_or("");
+        let redirect_uri = authz
+            .get("redirect_uri")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !redirects.iter().any(|r| r == redirect_uri) {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "message": "The redirect URI is not registered." }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "The redirect URI is not registered." }),
+            );
         }
         if decision.get("_tag").and_then(Value::as_str) != Some("pairing-code") {
             return integrations::json_status(
@@ -1184,13 +1473,27 @@ pub async fn oauth_http(state: Arc<AppState>, req: Request) -> Response {
                 json!({ "message": "Your session cannot approve this request. Enter a pairing code instead." }),
             );
         }
-        let access = decision.get("access").and_then(Value::as_str).unwrap_or("auto");
+        let access = decision
+            .get("access")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
         let code_in = decision.get("code").and_then(Value::as_str).unwrap_or("");
         if let Err(message) = consume_pairing(&state, code_in, access, peer_link) {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "message": message }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": message }),
+            );
         }
-        let challenge = authz.get("code_challenge").and_then(Value::as_str).unwrap_or("").to_string();
-        let oauth_state = authz.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+        let challenge = authz
+            .get("code_challenge")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let oauth_state = authz
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let auth_code = random_b64(24);
         state.integrations.oauth_codes.lock().unwrap().insert(
             auth_code.clone(),
@@ -1216,29 +1519,48 @@ pub async fn oauth_http(state: Arc<AppState>, req: Request) -> Response {
         let mut map = HashMap::new();
         for pair in form.split('&') {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            map.insert(integrations::percent_decode(k), integrations::percent_decode(&v.replace('+', " ")));
+            map.insert(
+                integrations::percent_decode(k),
+                integrations::percent_decode(&v.replace('+', " ")),
+            );
         }
         if map.get("grant_type").map(String::as_str) != Some("authorization_code") {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "unsupported_grant_type" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "unsupported_grant_type" }),
+            );
         }
         let code = map.get("code").cloned().unwrap_or_default();
         let stored = state.integrations.oauth_codes.lock().unwrap().remove(&code);
         let Some(stored) = stored else {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_grant" }),
+            );
         };
         if stored.expires_at_ms <= now_ms() {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_grant" }),
+            );
         }
         if map.get("client_id").map(String::as_str) != Some(stored.client_id.as_str())
             || map.get("redirect_uri").map(String::as_str) != Some(stored.redirect_uri.as_str())
         {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_grant" }),
+            );
         }
         let verifier = map.get("code_verifier").cloned().unwrap_or_default();
         if integrations::sha256_b64(&verifier) != stored.challenge {
-            return integrations::json_status(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+            return integrations::json_status(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_grant" }),
+            );
         }
-        let (token, exp) = issue_link_session(&state, &stored.label, &stored.access, stored.peer_link);
+        let (token, exp) =
+            issue_link_session(&state, &stored.label, &stored.access, stored.peer_link);
         let expires_in = ((exp - now_ms()) / 1000).max(1);
         return integrations::json_status(
             StatusCode::OK,
@@ -1254,7 +1576,10 @@ pub async fn oauth_http(state: Arc<AppState>, req: Request) -> Response {
         let form = String::from_utf8_lossy(&body);
         let token = form
             .split('&')
-            .find_map(|p| p.strip_prefix("token=").map(|v| integrations::percent_decode(v)))
+            .find_map(|p| {
+                p.strip_prefix("token=")
+                    .map(|v| integrations::percent_decode(v))
+            })
             .unwrap_or_default();
         if let Some(claims) = state.auth.verify_token(&token) {
             if let Some(sid) = claims.get("sid").and_then(Value::as_str) {
@@ -1285,18 +1610,28 @@ pub async fn client_pairing_http(state: Arc<AppState>, req: Request) -> Response
         let access = link.get("access").and_then(Value::as_str).unwrap_or("auto");
         match insert_pairing(&state, access, "Link · via peer", 180_000) {
             Ok((credential, expires)) => {
-                return integrations::json_status(StatusCode::OK, json!({ "credential": credential, "expiresAt": expires }))
+                return integrations::json_status(
+                    StatusCode::OK,
+                    json!({ "credential": credential, "expiresAt": expires }),
+                )
             }
             Err(_) => {
-                return integrations::json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "internal" }))
+                return integrations::json_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "internal" }),
+                )
             }
         }
     }
     match insert_pairing(&state, "auto", "T3 Code client · via peer", 180_000) {
-        Ok((credential, expires)) => {
-            integrations::json_status(StatusCode::OK, json!({ "credential": credential, "expiresAt": expires }))
-        }
-        Err(_) => integrations::json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "internal" })),
+        Ok((credential, expires)) => integrations::json_status(
+            StatusCode::OK,
+            json!({ "credential": credential, "expiresAt": expires }),
+        ),
+        Err(_) => integrations::json_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "internal" }),
+        ),
     }
 }
 

@@ -29,11 +29,19 @@ impl Maintenance {
     }
 
     pub fn latest_report(&self) -> Value {
-        self.latest_report.lock().unwrap().clone().unwrap_or(Value::Null)
+        self.latest_report
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(Value::Null)
     }
 
     pub fn latest_db(&self) -> Value {
-        self.latest_db.lock().unwrap().clone().unwrap_or(Value::Null)
+        self.latest_db
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(Value::Null)
     }
 
     pub fn run_cleanup(&self, db: &Database, settings: &Value) -> Value {
@@ -60,7 +68,9 @@ impl Maintenance {
             return Err("This database already shrinks on its own. Nothing to reclaim.".into());
         }
         let (database_bytes, reclaimable, _) = db.storage_pages().unwrap_or((0, 0, false));
-        if let Some((needed, free)) = reclaim_space_shortfall(&self.t3_home, database_bytes.saturating_sub(reclaimable)) {
+        if let Some((needed, free)) =
+            reclaim_space_shortfall(&self.t3_home, database_bytes.saturating_sub(reclaimable))
+        {
             return Err(format!(
                 "Reclaiming needs {} of free disk space on this machine. {} is free.",
                 format_gib(needed),
@@ -142,7 +152,9 @@ fn run_storage_cleanup(t3_home: &Path, db: &Database, settings: &Value) -> Value
     clean_worktrees(t3_home, db, settings, &cleanup, &mut entries);
     clean_retention(
         &t3_home.join("userdata").join("browser-artifacts"),
-        cleanup.get("browserArtifactsAfterDays").and_then(Value::as_i64),
+        cleanup
+            .get("browserArtifactsAfterDays")
+            .and_then(Value::as_i64),
         false,
         "browser-artifacts",
         "browser artifacts",
@@ -206,7 +218,10 @@ fn clean_checkpoint_refs(db: &Database) {
             if path.starts_with("\\\\") {
                 continue;
             }
-            targets.entry(PathBuf::from(path)).or_default().extend(prefixes.iter().cloned());
+            targets
+                .entry(PathBuf::from(path))
+                .or_default()
+                .extend(prefixes.iter().cloned());
         }
     }
     let mut repositories: HashMap<PathBuf, (PathBuf, HashSet<String>)> = HashMap::new();
@@ -214,26 +229,40 @@ fn clean_checkpoint_refs(db: &Database) {
         if !cwd.exists() {
             continue;
         }
-        let Some(common) = git_stdout(&cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else {
+        let Some(common) = git_stdout(
+            &cwd,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ) else {
             continue;
         };
-        let common_dir = std::fs::canonicalize(common.trim()).unwrap_or_else(|_| PathBuf::from(common.trim()));
-        let entry = repositories.entry(common_dir).or_insert_with(|| (cwd.clone(), HashSet::new()));
+        let common_dir =
+            std::fs::canonicalize(common.trim()).unwrap_or_else(|_| PathBuf::from(common.trim()));
+        let entry = repositories
+            .entry(common_dir)
+            .or_insert_with(|| (cwd.clone(), HashSet::new()));
         entry.1.extend(prefixes);
     }
     for (_common, (cwd, prefixes)) in repositories {
         let patterns: Vec<String> = if prefixes.len() <= 64 {
-            prefixes.iter().map(|p| p.trim_end_matches('/').to_string()).collect()
+            prefixes
+                .iter()
+                .map(|p| p.trim_end_matches('/').to_string())
+                .collect()
         } else {
             vec![
                 "refs/t3/checkpoints/".into(),
                 "refs/t3/orchestration-v2/checkpoints/".into(),
             ]
         };
-        let mut args = vec!["for-each-ref".to_string(), "--format=%(refname)".to_string()];
+        let mut args = vec![
+            "for-each-ref".to_string(),
+            "--format=%(refname)".to_string(),
+        ];
         args.extend(patterns);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let Some(listed) = git_stdout(&cwd, &arg_refs) else { continue };
+        let Some(listed) = git_stdout(&cwd, &arg_refs) else {
+            continue;
+        };
         let refs: Vec<String> = listed
             .lines()
             .filter(|reference| {
@@ -246,13 +275,19 @@ fn clean_checkpoint_refs(db: &Database) {
         if refs.is_empty() {
             continue;
         }
-        let stdin = refs.iter().map(|reference| format!("delete {reference}\0\0")).collect::<String>();
+        let stdin = refs
+            .iter()
+            .map(|reference| format!("delete {reference}\0\0"))
+            .collect::<String>();
         let _ = git_stdin(&cwd, &["update-ref", "--no-deref", "-z", "--stdin"], &stdin);
     }
 }
 
 fn is_ordinal(value: &str) -> bool {
-    value == "0" || (!value.is_empty() && !value.starts_with('0') && value.chars().all(|c| c.is_ascii_digit()))
+    value == "0"
+        || (!value.is_empty()
+            && !value.starts_with('0')
+            && value.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -273,7 +308,9 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
 fn git_stdin(cwd: &Path, args: &[&str], stdin: &str) -> Option<()> {
     use std::io::Write;
     let mut cmd = std::process::Command::new("git");
-    cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::piped());
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -292,7 +329,9 @@ fn clean_worktrees(
     entries: &mut Vec<Value>,
 ) {
     let after_days = cleanup.get("worktreeAfterDays").and_then(Value::as_i64);
-    let settled_days = cleanup.get("worktreeSettledAfterDays").and_then(Value::as_i64);
+    let settled_days = cleanup
+        .get("worktreeSettledAfterDays")
+        .and_then(Value::as_i64);
     let on_delete = cleanup.get("worktreeOnDelete").and_then(Value::as_bool) == Some(true);
     if after_days.is_none() && settled_days.is_none() && !on_delete {
         return;
@@ -321,14 +360,18 @@ fn clean_worktrees(
                 .map(str::to_owned)
         })
         .collect();
-    let Ok(read) = std::fs::read_dir(&root) else { return };
+    let Ok(read) = std::fs::read_dir(&root) else {
+        return;
+    };
     for dirent in read.flatten() {
         let path = dirent.path();
         if !path.is_dir() {
             continue;
         }
         let path_str = path.to_string_lossy().into_owned();
-        let in_use = live_paths.iter().any(|p| path_str.starts_with(p) || p.starts_with(&path_str));
+        let in_use = live_paths
+            .iter()
+            .any(|p| path_str.starts_with(p) || p.starts_with(&path_str));
         if in_use {
             entries.push(cleanup_entry(
                 "worktree",
@@ -351,7 +394,12 @@ fn clean_worktrees(
             .map(|days| older_than(&path, days))
             .unwrap_or(on_delete);
         if !age_ok {
-            entries.push(cleanup_entry("worktree", "kept", "Worktree is still within retention", Some(&path_str)));
+            entries.push(cleanup_entry(
+                "worktree",
+                "kept",
+                "Worktree is still within retention",
+                Some(&path_str),
+            ));
             continue;
         }
         let bytes = dir_size(&path);
@@ -477,12 +525,20 @@ fn visit_expired(
 }
 
 fn is_rotated_log(name: &str) -> bool {
-    let Some((stem, suffix)) = name.rsplit_once('.') else { return false };
-    suffix.chars().all(|c| c.is_ascii_digit()) && (stem.ends_with(".log") || stem.ends_with(".ndjson") || stem.contains(".log") || stem.contains(".ndjson"))
+    let Some((stem, suffix)) = name.rsplit_once('.') else {
+        return false;
+    };
+    suffix.chars().all(|c| c.is_ascii_digit())
+        && (stem.ends_with(".log")
+            || stem.ends_with(".ndjson")
+            || stem.contains(".log")
+            || stem.contains(".ndjson"))
 }
 
 fn older_than(path: &Path, days: i64) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
     let modified = meta
         .modified()
         .ok()

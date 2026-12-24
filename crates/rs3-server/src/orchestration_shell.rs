@@ -91,9 +91,13 @@ fn remote_urls(root: &Path) -> HashMap<String, String> {
     if let Some(config) = run(&["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"]) {
         for line in config.lines() {
             if let Some((key, url)) = line.split_once(' ') {
-                if let Some(name) = key.strip_prefix("remote.").and_then(|rest| rest.strip_suffix(".url"))
+                if let Some(name) = key
+                    .strip_prefix("remote.")
+                    .and_then(|rest| rest.strip_suffix(".url"))
                 {
-                    configured.entry(name.to_owned()).or_insert_with(|| url.to_owned());
+                    configured
+                        .entry(name.to_owned())
+                        .or_insert_with(|| url.to_owned());
                 }
             }
         }
@@ -205,7 +209,8 @@ fn identity(project: &Value) -> Option<Value> {
                 let display = origin_path.strip_suffix(".git").unwrap_or(&origin_path);
                 let key = format!("{}/{}", origin_host, display.to_ascii_lowercase());
                 if key != canonical {
-                    identity["origin"] = json!({"canonicalKey":key,"displayName":display,"remoteUrl":origin_url});
+                    identity["origin"] =
+                        json!({"canonicalKey":key,"displayName":display,"remoteUrl":origin_url});
                 }
             }
         }

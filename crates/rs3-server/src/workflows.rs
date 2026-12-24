@@ -103,8 +103,18 @@ fn questions(state: &AppState) -> Vec<Value> {
 fn summaries(state: &AppState) -> Vec<Value> {
     let files = definition_files(state);
     let mut out = Vec::new();
-    for file in files.get("files").and_then(Value::as_array).cloned().unwrap_or_default() {
-        for tag in file.get("workflows").and_then(Value::as_array).cloned().unwrap_or_default() {
+    for file in files
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        for tag in file
+            .get("workflows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
             if let Some(text) = tag.as_str() {
                 let (name, version) = text.split_once('@').unwrap_or((text, "1"));
                 out.push(json!({
@@ -161,7 +171,11 @@ fn counts_value(state: &AppState) -> Value {
         .unwrap_or_else(|_| json!({ "needsYou": 0, "active": 0, "total": 0 }))
 }
 
-fn changed_list(previous: &[Value], next: &[Value], key: &dyn Fn(&Value) -> String) -> (Vec<Value>, Vec<String>) {
+fn changed_list(
+    previous: &[Value],
+    next: &[Value],
+    key: &dyn Fn(&Value) -> String,
+) -> (Vec<Value>, Vec<String>) {
     let mut prev = std::collections::HashMap::new();
     for item in previous {
         prev.insert(key(item), item);
@@ -203,8 +217,16 @@ pub fn subscribe(
                     let next = snapshot(&state);
                     if next != last {
                         let frame = if changes {
-                            let last_runs = last.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
-                            let next_runs = next.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let last_runs = last
+                                .get("runs")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let next_runs = next
+                                .get("runs")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
                             let last_questions = last
                                 .get("questions")
                                 .and_then(Value::as_array)
@@ -216,7 +238,10 @@ pub fn subscribe(
                                 .cloned()
                                 .unwrap_or_default();
                             let (runs, removed) = changed_list(&last_runs, &next_runs, &|run| {
-                                run.get("runId").and_then(Value::as_str).unwrap_or("").to_string()
+                                run.get("runId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string()
                             });
                             let (questions, closed_ids) =
                                 changed_list(&last_questions, &next_questions, &|question| {
@@ -273,7 +298,10 @@ pub fn counts(
                 Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let next = counts_value(&state);
                     if next != last {
-                        if tx.send(rpc::chunk(&id_for_task, vec![next.clone()])).is_err() {
+                        if tx
+                            .send(rpc::chunk(&id_for_task, vec![next.clone()]))
+                            .is_err()
+                        {
                             break;
                         }
                         last = next;
@@ -427,7 +455,9 @@ pub fn answer(state: &AppState, input: &Value) -> Result<Value, RpcError> {
         })
         .map_err(|e| request_error(e))?;
     if updated == 0 {
-        return Err(request_error(format!("Workflow run {run_id} has no open question named {name}.")));
+        return Err(request_error(format!(
+            "Workflow run {run_id} has no open question named {name}."
+        )));
     }
     let _ = state.db.with_conn(|conn| {
         conn.execute(
@@ -457,7 +487,9 @@ pub fn resume(state: &AppState, input: &Value) -> Result<Value, RpcError> {
         })
         .map_err(|e| request_error(e))?;
     if n == 0 {
-        return Err(request_error(format!("Workflow run {run_id} was not found.")));
+        return Err(request_error(format!(
+            "Workflow run {run_id} was not found."
+        )));
     }
     let _ = state.integrations.changes.send(());
     Ok(Value::Null)
@@ -480,7 +512,9 @@ pub fn cancel(state: &AppState, input: &Value) -> Result<Value, RpcError> {
         })
         .map_err(|e| request_error(e))?;
     if n == 0 {
-        return Err(request_error(format!("Workflow run {run_id} was not found.")));
+        return Err(request_error(format!(
+            "Workflow run {run_id} was not found."
+        )));
     }
     let _ = state.integrations.changes.send(());
     Ok(Value::Null)
@@ -488,14 +522,21 @@ pub fn cancel(state: &AppState, input: &Value) -> Result<Value, RpcError> {
 
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     if !(first.is_ascii_alphanumeric() || first == '_') {
         return false;
     }
-    if !(name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".js") || name.ends_with(".mjs")) {
+    if !(name.ends_with(".ts")
+        || name.ends_with(".mts")
+        || name.ends_with(".js")
+        || name.ends_with(".mjs"))
+    {
         return false;
     }
-    name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn parse_workflows(source: &str) -> Vec<String> {
@@ -594,7 +635,9 @@ pub fn save_definition(state: &AppState, input: &Value) -> Result<Value, RpcErro
     let dir = workflows_dir(state);
     let _ = std::fs::create_dir_all(&dir);
     if std::fs::write(dir.join(name), source).is_err() {
-        return Ok(json!({ "changed": false, "problems": [{ "message": format!("Could not write {name}.") }] }));
+        return Ok(
+            json!({ "changed": false, "problems": [{ "message": format!("Could not write {name}.") }] }),
+        );
     }
     let _ = state.integrations.changes.send(());
     Ok(json!({ "changed": true, "problems": [] }))
@@ -606,11 +649,15 @@ pub fn delete_definition(state: &AppState, input: &Value) -> Result<Value, RpcEr
     }
     let name = input.get("name").and_then(Value::as_str).unwrap_or("");
     if !valid_name(name) {
-        return Ok(json!({ "changed": false, "problems": [{ "message": "That file name is not valid." }] }));
+        return Ok(
+            json!({ "changed": false, "problems": [{ "message": "That file name is not valid." }] }),
+        );
     }
     let path = workflows_dir(state).join(name);
     if std::fs::remove_file(path).is_err() {
-        return Ok(json!({ "changed": false, "problems": [{ "message": format!("Could not delete {name}.") }] }));
+        return Ok(
+            json!({ "changed": false, "problems": [{ "message": format!("Could not delete {name}.") }] }),
+        );
     }
     let _ = state.integrations.changes.send(());
     Ok(json!({ "changed": true, "problems": [] }))
@@ -634,13 +681,18 @@ mod tests {
         }
         let defs = get_definition(&state).unwrap();
         assert_eq!(defs["files"], json!([]));
-        assert!(defs["problems"][0]["message"].as_str().unwrap().contains("Workflows are off"));
+        assert!(defs["problems"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Workflows are off"));
     }
 
     #[test]
     fn enabled_reads_runs_and_definitions() {
         let (_home, state) = test_state();
-        state.settings.apply_patch(&json!({ "workflowsEnabled": true }));
+        state
+            .settings
+            .apply_patch(&json!({ "workflowsEnabled": true }));
         save_definition(
             &state,
             &json!({

@@ -178,7 +178,8 @@ pub(super) fn resolve_dispatch_mode(
                     != Some(false)
                 {
                     json!({"type":"queue_after_active"})
-                } else if caps.is_some_and(|turns| turns["supportsSteeringByInterruptRestart"] == true)
+                } else if caps
+                    .is_some_and(|turns| turns["supportsSteeringByInterruptRestart"] == true)
                 {
                     json!({"type":"restart_active","targetRunId":run["id"]})
                 } else {

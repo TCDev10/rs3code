@@ -40,27 +40,57 @@ fn wants_pr(action: &str) -> bool {
 }
 
 fn default_branch(cwd: &str) -> Option<String> {
-    vcs::run_git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    vcs::run_git(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .ok
+    .then(|| {
+        vcs::run_git(
+            cwd,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .stdout
+        .trim_start_matches("origin/")
+        .to_string()
+    })
+    .or_else(|| {
+        if vcs::run_git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/main"]).ok {
+            Some("main".into())
+        } else if vcs::run_git(
+            cwd,
+            &["show-ref", "--verify", "--quiet", "refs/heads/master"],
+        )
         .ok
-        .then(|| {
-            vcs::run_git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-                .stdout
-                .trim_start_matches("origin/")
-                .to_string()
-        })
-        .or_else(|| {
-            if vcs::run_git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/main"]).ok {
-                Some("main".into())
-            } else if vcs::run_git(cwd, &["show-ref", "--verify", "--quiet", "refs/heads/master"]).ok {
-                Some("master".into())
-            } else {
-                None
-            }
-        })
+        {
+            Some("master".into())
+        } else {
+            None
+        }
+    })
 }
 
 fn has_upstream(cwd: &str) -> bool {
-    vcs::run_git(cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).ok
+    vcs::run_git(
+        cwd,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .ok
 }
 
 fn ahead_count(cwd: &str) -> i64 {
@@ -110,11 +140,23 @@ fn normalize_pr_reference(reference: &str) -> String {
 }
 
 fn resolved_from_gh(value: &Value) -> Result<Value, String> {
-    let number = value.get("number").and_then(Value::as_u64).ok_or("pull request number missing")?;
-    let title = value.get("title").and_then(Value::as_str).unwrap_or("Pull request");
+    let number = value
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or("pull request number missing")?;
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Pull request");
     let url = value.get("url").and_then(Value::as_str).unwrap_or("");
-    let base = value.get("baseRefName").and_then(Value::as_str).unwrap_or("main");
-    let head = value.get("headRefName").and_then(Value::as_str).unwrap_or("HEAD");
+    let base = value
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
+    let head = value
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("HEAD");
     let state = match value.get("state").and_then(Value::as_str).unwrap_or("OPEN") {
         "MERGED" | "merged" => "merged",
         "CLOSED" | "closed" => "closed",
@@ -150,11 +192,21 @@ pub fn resolve_pull_request(payload: &Value) -> Result<Value, String> {
 }
 
 fn toast_for(result: &Value) -> Value {
-    let pr_status = result.pointer("/pr/status").and_then(Value::as_str).unwrap_or("");
+    let pr_status = result
+        .pointer("/pr/status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if pr_status == "created" || pr_status == "opened_existing" {
         let number = result.pointer("/pr/number").and_then(Value::as_u64);
         let title = if let Some(n) = number {
-            format!("{} PR #{n}", if pr_status == "created" { "Created" } else { "Opened" })
+            format!(
+                "{} PR #{n}",
+                if pr_status == "created" {
+                    "Created"
+                } else {
+                    "Opened"
+                }
+            )
         } else {
             "Created PR".into()
         };
@@ -183,7 +235,10 @@ fn toast_for(result: &Value) -> Value {
         });
     }
     if result.pointer("/commit/status").and_then(Value::as_str) == Some("created") {
-        let sha = result.pointer("/commit/commitSha").and_then(Value::as_str).unwrap_or("");
+        let sha = result
+            .pointer("/commit/commitSha")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let short = sha.chars().take(7).collect::<String>();
         return json!({
             "title": if short.is_empty() { "Committed changes".into() } else { format!("Committed {short}") },
@@ -202,18 +257,31 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
         return (events, Err("actionId, cwd and action are required".into()));
     }
     if !vcs::is_repo(&cwd) {
-        return (events, Err(vcs::git_command_error("git.runStackedAction", "git", &cwd, "not a git repository")));
+        return (
+            events,
+            Err(vcs::git_command_error(
+                "git.runStackedAction",
+                "git",
+                &cwd,
+                "not a git repository",
+            )),
+        );
     }
     let feature_branch = payload.get("featureBranch").and_then(Value::as_bool) == Some(true);
     if feature_branch && !wants_commit(&action) {
-        return (events, Err("Feature-branch checkout is only supported for commit actions.".into()));
+        return (
+            events,
+            Err("Feature-branch checkout is only supported for commit actions.".into()),
+        );
     }
     let initial_branch = vcs::current_branch(&cwd);
     if let Some(expected) = payload.get("expectedBranch").and_then(Value::as_str) {
         if initial_branch.as_deref() != Some(expected) {
             return (
                 events,
-                Err(format!("{expected} is no longer checked out at {cwd}. Nothing was changed.")),
+                Err(format!(
+                    "{expected} is no longer checked out at {cwd}. Nothing was changed."
+                )),
             );
         }
     }
@@ -232,12 +300,20 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
     if wants_pr(&action) {
         phases.push("pr");
     }
-    emit(&mut events, payload, json!({ "kind": "action_started", "phases": phases }));
+    emit(
+        &mut events,
+        payload,
+        json!({ "kind": "action_started", "phases": phases }),
+    );
 
     let mut created_branch = None;
     let mut branch_step = json!({ "status": "skipped_not_requested" });
     if feature_branch {
-        emit(&mut events, payload, json!({ "kind": "phase_started", "phase": "branch", "label": "Preparing feature branch..." }));
+        emit(
+            &mut events,
+            payload,
+            json!({ "kind": "phase_started", "phase": "branch", "label": "Preparing feature branch..." }),
+        );
         let name = payload
             .get("commitMessage")
             .and_then(Value::as_str)
@@ -246,7 +322,13 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
                     .next()
                     .unwrap_or("work")
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
                     .collect::<String>()
                     .trim_matches('-')
                     .chars()
@@ -256,8 +338,14 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "t3code-work".into());
         let branch_name = format!("t3code/{name}");
-        if let Err(err) = vcs::create_ref(&json!({ "cwd": cwd, "refName": branch_name, "switchRef": true })) {
-            emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "branch", "message": err }));
+        if let Err(err) =
+            vcs::create_ref(&json!({ "cwd": cwd, "refName": branch_name, "switchRef": true }))
+        {
+            emit(
+                &mut events,
+                payload,
+                json!({ "kind": "action_failed", "phase": "branch", "message": err }),
+            );
             return (events, Err(err));
         }
         created_branch = Some(branch_name.clone());
@@ -266,15 +354,28 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
 
     let mut commit_step = json!({ "status": "skipped_not_requested" });
     if wants_commit(&action) {
-        emit(&mut events, payload, json!({ "kind": "phase_started", "phase": "commit", "label": "Committing..." }));
+        emit(
+            &mut events,
+            payload,
+            json!({ "kind": "phase_started", "phase": "commit", "label": "Committing..." }),
+        );
         let files = payload.get("filePaths").and_then(Value::as_array);
         if let Some(files) = files {
             for file in files {
                 if let Some(path) = file.as_str() {
                     let add = vcs::run_git(&cwd, &["add", "--", path]);
                     if !add.ok {
-                        let err = vcs::git_command_error("git.runStackedAction", "git add", &cwd, &add.stderr);
-                        emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "commit", "message": err, "createdBranch": created_branch }));
+                        let err = vcs::git_command_error(
+                            "git.runStackedAction",
+                            "git add",
+                            &cwd,
+                            &add.stderr,
+                        );
+                        emit(
+                            &mut events,
+                            payload,
+                            json!({ "kind": "action_failed", "phase": "commit", "message": err, "createdBranch": created_branch }),
+                        );
                         return (events, Err(err));
                     }
                 }
@@ -282,8 +383,13 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
         } else {
             let add = vcs::run_git(&cwd, &["add", "-A"]);
             if !add.ok {
-                let err = vcs::git_command_error("git.runStackedAction", "git add", &cwd, &add.stderr);
-                emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "commit", "message": err }));
+                let err =
+                    vcs::git_command_error("git.runStackedAction", "git add", &cwd, &add.stderr);
+                emit(
+                    &mut events,
+                    payload,
+                    json!({ "kind": "action_failed", "phase": "commit", "message": err }),
+                );
                 return (events, Err(err));
             }
         }
@@ -299,8 +405,17 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
                 .unwrap_or("Update files");
             let commit = vcs::run_git(&cwd, &["commit", "-m", message]);
             if !commit.ok {
-                let err = vcs::git_command_error("git.runStackedAction", "git commit", &cwd, &commit.stderr);
-                emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "commit", "message": err, "createdBranch": created_branch }));
+                let err = vcs::git_command_error(
+                    "git.runStackedAction",
+                    "git commit",
+                    &cwd,
+                    &commit.stderr,
+                );
+                emit(
+                    &mut events,
+                    payload,
+                    json!({ "kind": "action_failed", "phase": "commit", "message": err, "createdBranch": created_branch }),
+                );
                 return (events, Err(err));
             }
             let sha = vcs::run_git(&cwd, &["rev-parse", "HEAD"]).stdout;
@@ -311,11 +426,19 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
 
     let mut push_step = json!({ "status": "skipped_not_requested" });
     if needs_push {
-        emit(&mut events, payload, json!({ "kind": "phase_started", "phase": "push", "label": "Pushing..." }));
+        emit(
+            &mut events,
+            payload,
+            json!({ "kind": "phase_started", "phase": "push", "label": "Pushing..." }),
+        );
         let branch = vcs::current_branch(&cwd).unwrap_or_default();
         if branch.is_empty() {
             let err = "Cannot push a detached HEAD.".to_string();
-            emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "push", "message": err }));
+            emit(
+                &mut events,
+                payload,
+                json!({ "kind": "action_failed", "phase": "push", "message": err }),
+            );
             return (events, Err(err));
         }
         if has_upstream(&cwd) && ahead_count(&cwd) == 0 {
@@ -327,12 +450,25 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
                 vcs::run_git(&cwd, &["push", "-u", "origin", "HEAD"])
             };
             if !push.ok {
-                let err = vcs::git_command_error("git.runStackedAction", "git push", &cwd, &push.stderr);
-                emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "push", "message": err, "createdBranch": created_branch }));
+                let err =
+                    vcs::git_command_error("git.runStackedAction", "git push", &cwd, &push.stderr);
+                emit(
+                    &mut events,
+                    payload,
+                    json!({ "kind": "action_failed", "phase": "push", "message": err, "createdBranch": created_branch }),
+                );
                 return (events, Err(err));
             }
-            let upstream = vcs::run_git(&cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
-                .stdout;
+            let upstream = vcs::run_git(
+                &cwd,
+                &[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "--symbolic-full-name",
+                    "@{upstream}",
+                ],
+            )
+            .stdout;
             push_step = json!({
                 "status": "pushed",
                 "branch": branch,
@@ -344,18 +480,31 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
 
     let mut pr_step = json!({ "status": "skipped_not_requested" });
     if wants_pr(&action) {
-        emit(&mut events, payload, json!({ "kind": "phase_started", "phase": "pr", "label": "Preparing PR..." }));
+        emit(
+            &mut events,
+            payload,
+            json!({ "kind": "phase_started", "phase": "pr", "label": "Preparing PR..." }),
+        );
         let branch = vcs::current_branch(&cwd).unwrap_or_default();
         if let Some(base) = default_branch(&cwd) {
             if branch == base && !feature_branch {
                 let err = "Cannot open a pull request from the default branch.".to_string();
-                emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "pr", "message": err }));
+                emit(
+                    &mut events,
+                    payload,
+                    json!({ "kind": "action_failed", "phase": "pr", "message": err }),
+                );
                 return (events, Err(err));
             }
         }
         if let Ok(existing) = gh_json(
             &cwd,
-            &["pr", "view", "--json", "number,title,url,baseRefName,headRefName,state"],
+            &[
+                "pr",
+                "view",
+                "--json",
+                "number,title,url,baseRefName,headRefName,state",
+            ],
         ) {
             if existing.get("state").and_then(Value::as_str) == Some("OPEN") {
                 pr_step = json!({
@@ -369,22 +518,48 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
             }
         }
         if pr_step.get("status").and_then(Value::as_str) != Some("opened_existing") {
-            emit(&mut events, payload, json!({ "kind": "phase_started", "phase": "pr", "label": "Creating PR..." }));
+            emit(
+                &mut events,
+                payload,
+                json!({ "kind": "phase_started", "phase": "pr", "label": "Creating PR..." }),
+            );
             let title = payload
                 .get("commitMessage")
                 .and_then(Value::as_str)
                 .and_then(|m| m.lines().next())
                 .unwrap_or("Update");
-            let created = run_cmd("gh", &cwd, &["pr", "create", "--title", title, "--body", title]);
+            let created = run_cmd(
+                "gh",
+                &cwd,
+                &["pr", "create", "--title", title, "--body", title],
+            );
             if !created.ok {
-                let err = format!("Could not create pull request: {}", vcs::redact_credentials(&created.stderr));
-                emit(&mut events, payload, json!({ "kind": "action_failed", "phase": "pr", "message": err }));
+                let err = format!(
+                    "Could not create pull request: {}",
+                    vcs::redact_credentials(&created.stderr)
+                );
+                emit(
+                    &mut events,
+                    payload,
+                    json!({ "kind": "action_failed", "phase": "pr", "message": err }),
+                );
                 return (events, Err(err));
             }
-            let url = created.stdout.lines().last().unwrap_or("").trim().to_string();
+            let url = created
+                .stdout
+                .lines()
+                .last()
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let viewed = gh_json(
                 &cwd,
-                &["pr", "view", "--json", "number,title,url,baseRefName,headRefName,state"],
+                &[
+                    "pr",
+                    "view",
+                    "--json",
+                    "number,title,url,baseRefName,headRefName,state",
+                ],
             )
             .unwrap_or(json!({ "url": url, "title": title }));
             pr_step = json!({
@@ -406,7 +581,11 @@ pub fn run_stacked_action(payload: &Value) -> (Vec<Value>, Result<Value, String>
         "pr": pr_step,
     });
     result["toast"] = toast_for(&result);
-    emit(&mut events, payload, json!({ "kind": "action_finished", "result": result }));
+    emit(
+        &mut events,
+        payload,
+        json!({ "kind": "action_finished", "result": result }),
+    );
     (events, Ok(result))
 }
 
@@ -415,7 +594,10 @@ pub fn prepare_pull_request_thread(state: &AppState, payload: &Value) -> Result<
     let mode = payload_str(payload, "mode");
     let resolved = resolve_pull_request(payload)?;
     let pr = resolved.get("pullRequest").cloned().unwrap_or(Value::Null);
-    let head = pr.get("headBranch").and_then(Value::as_str).unwrap_or("HEAD");
+    let head = pr
+        .get("headBranch")
+        .and_then(Value::as_str)
+        .unwrap_or("HEAD");
     let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
     if mode == "local" {
         let dirty = vcs::run_git(cwd, &["status", "--porcelain", "--untracked-files=no"]);
@@ -442,9 +624,15 @@ pub fn prepare_pull_request_thread(state: &AppState, payload: &Value) -> Result<
     if mode != "worktree" {
         return Err("mode must be local or worktree".into());
     }
-    let _ = run_cmd("gh", cwd, &["pr", "checkout", "--detach", &number.to_string()]);
+    let _ = run_cmd(
+        "gh",
+        cwd,
+        &["pr", "checkout", "--detach", &number.to_string()],
+    );
     let _ = vcs::run_git(cwd, &["fetch", "origin", &format!("pull/{number}/head")]);
-    let _ = vcs::switch_ref(&json!({ "cwd": cwd, "refName": default_branch(cwd).unwrap_or_else(|| "main".into()) }));
+    let _ = vcs::switch_ref(
+        &json!({ "cwd": cwd, "refName": default_branch(cwd).unwrap_or_else(|| "main".into()) }),
+    );
     let created = git_worktrees::create_worktree(
         state,
         &json!({

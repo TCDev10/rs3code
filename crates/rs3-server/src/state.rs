@@ -96,7 +96,8 @@ impl AppState {
         }
         let core = crate::server_core::ServerCore::new(&t3_home).expect("server core");
         let mcp_oauth = crate::mcp_oauth::McpOAuth::load(&t3_home).expect("mcp oauth key");
-        let connect_keys = crate::connect::ConnectKeys::load(&t3_home).expect("connect signing key");
+        let connect_keys =
+            crate::connect::ConnectKeys::load(&t3_home).expect("connect signing key");
         Self {
             bootstrap,
             t3_home,
@@ -163,10 +164,23 @@ impl AppState {
         if let Ok(snapshots) = self.providers.try_snapshots() {
             if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
                 for provider in providers {
-                    let Some(id) = provider.get("instanceId").and_then(Value::as_str) else { continue };
+                    let Some(id) = provider.get("instanceId").and_then(Value::as_str) else {
+                        continue;
+                    };
                     if let Some(live) = snapshots.get(id) {
                         if let Some(obj) = provider.as_object_mut() {
-                            for key in ["enabled", "installed", "version", "status", "auth", "checkedAt", "message", "models", "slashCommands", "skills"] {
+                            for key in [
+                                "enabled",
+                                "installed",
+                                "version",
+                                "status",
+                                "auth",
+                                "checkedAt",
+                                "message",
+                                "models",
+                                "slashCommands",
+                                "skills",
+                            ] {
                                 if let Some(v) = live.get(key) {
                                     obj.insert(key.to_string(), v.clone());
                                 }
@@ -288,7 +302,9 @@ impl AppState {
         if let Some(obs) = cfg.get_mut("observability").and_then(Value::as_object_mut) {
             obs.insert(
                 "logsDirectoryPath".into(),
-                json!(Self::path_string(&self.t3_home.join("userdata").join("logs"))),
+                json!(Self::path_string(
+                    &self.t3_home.join("userdata").join("logs")
+                )),
             );
         }
         self.claude.merge_config(&mut cfg);

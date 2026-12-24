@@ -7,20 +7,20 @@
 mod assets;
 mod auth;
 mod bootstrap;
-mod cloud;
-mod connect;
-mod codex_session;
+#[path = "providers/claude.rs"]
+mod claude;
 mod claude_session;
+mod cloud;
 #[path = "providers/codex_app_server.rs"]
 mod codex_app_server;
 #[path = "providers/codex_catalog.rs"]
 mod codex_catalog;
 #[path = "providers/codex_projection.rs"]
 mod codex_projection;
+mod codex_session;
 #[path = "providers/codex_store.rs"]
 mod codex_store;
-#[path = "providers/claude.rs"]
-mod claude;
+mod connect;
 mod db;
 mod devices;
 mod diagnostics;
@@ -46,8 +46,8 @@ mod orchestration_checkpoints;
 mod orchestration_commands;
 mod orchestration_delegation;
 mod orchestration_delivery;
-mod orchestration_http;
 mod orchestration_guest;
+mod orchestration_http;
 mod orchestration_lineage;
 mod orchestration_native;
 mod orchestration_prepare;
@@ -55,9 +55,9 @@ mod orchestration_pull_watch;
 mod orchestration_recovery;
 mod orchestration_runs;
 mod orchestration_runtime;
+mod orchestration_search;
 mod orchestration_settlement;
 mod orchestration_shell;
-mod orchestration_search;
 mod orchestration_terminal;
 mod orchestration_title;
 mod orchestration_wire;

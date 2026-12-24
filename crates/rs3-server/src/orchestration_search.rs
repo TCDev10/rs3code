@@ -643,7 +643,9 @@ pub(crate) fn search_threads(state: &AppState, input: &Value) -> Result<Value, S
         let picked_at = shell
             .map(|shell| active_pick(shell, &query, now))
             .unwrap_or(0);
-        let usage = shell.map(|shell| thread_usage_boost(shell, now)).unwrap_or(1.0);
+        let usage = shell
+            .map(|shell| thread_usage_boost(shell, now))
+            .unwrap_or(1.0);
         let source = if row["source"] == "user" { 1.35 } else { 1.0 };
         let tier = if quality >= 1.25 {
             2

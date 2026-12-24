@@ -109,9 +109,11 @@ pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value
         dispatch
     });
     if initial.as_ref().is_some_and(|message| {
-        list(message, "attachments")
-            .iter()
-            .any(|file| file["id"].as_str().is_some_and(|id| id.starts_with("pending-")))
+        list(message, "attachments").iter().any(|file| {
+            file["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("pending-"))
+        })
     }) && input["threadId"].as_str().is_none()
     {
         return Err("Uploaded attachments need a thread id at launch.".into());
@@ -196,7 +198,12 @@ pub async fn launch_thread(state: &Arc<AppState>, input: &Value) -> Result<Value
         )?;
         if workspace_strategy.get("type").and_then(Value::as_str) == Some("worktree") {
             let cwd = state.db.project_root(project).unwrap_or_else(|| ".".into());
-            crate::git_worktrees::begin_setup_for_launch(state, &thread_id, &cwd, workspace_strategy);
+            crate::git_worktrees::begin_setup_for_launch(
+                state,
+                &thread_id,
+                &cwd,
+                workspace_strategy,
+            );
         }
         sequence
     };

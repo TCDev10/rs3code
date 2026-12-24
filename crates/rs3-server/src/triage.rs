@@ -46,12 +46,30 @@ pub fn prepare(t3_home: &Path, input: &Value) -> Result<Value, String> {
 }
 
 fn describe_client(client: Option<&Value>) -> String {
-    let Some(client) = client else { return "an unknown client".into() };
+    let Some(client) = client else {
+        return "an unknown client".into();
+    };
     [
-        client.get("label").and_then(Value::as_str).unwrap_or("an unknown client").to_string(),
-        client.get("appVersion").and_then(Value::as_str).map(|v| format!("version {v}")).unwrap_or_default(),
-        client.get("os").and_then(Value::as_str).map(|v| format!("on {v}")).unwrap_or_default(),
-        client.get("browser").and_then(Value::as_str).map(|v| format!("in {v}")).unwrap_or_default(),
+        client
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("an unknown client")
+            .to_string(),
+        client
+            .get("appVersion")
+            .and_then(Value::as_str)
+            .map(|v| format!("version {v}"))
+            .unwrap_or_default(),
+        client
+            .get("os")
+            .and_then(Value::as_str)
+            .map(|v| format!("on {v}"))
+            .unwrap_or_default(),
+        client
+            .get("browser")
+            .and_then(Value::as_str)
+            .map(|v| format!("in {v}"))
+            .unwrap_or_default(),
     ]
     .into_iter()
     .filter(|s| !s.is_empty())
@@ -61,7 +79,10 @@ fn describe_client(client: Option<&Value>) -> String {
 
 fn composer_file_link(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("triage-playbook.md");
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("triage-playbook.md");
     let dest = raw.replace('\\', "/");
     format!("[{name}]({dest})")
 }
@@ -89,7 +110,10 @@ fn start_source_clone(t3_home: &Path) -> SourceClone {
         ],
         5,
     );
-    let Some((reference, commit)) = listed.as_deref().and_then(|out| pick_source_ref(out, version)) else {
+    let Some((reference, commit)) = listed
+        .as_deref()
+        .and_then(|out| pick_source_ref(out, version))
+    else {
         return SourceClone {
             tag: "failed",
             directory: None,
@@ -147,7 +171,9 @@ fn pick_source_ref(ls_remote: &str, version: &str) -> Option<(String, String)> {
     for line in ls_remote.lines() {
         let mut parts = line.split('\t');
         let Some(commit) = parts.next() else { continue };
-        let Some(reference) = parts.next() else { continue };
+        let Some(reference) = parts.next() else {
+            continue;
+        };
         commits.insert(reference.trim().to_string(), commit.trim().to_string());
     }
     let tag = format!("v{version}");
@@ -157,7 +183,9 @@ fn pick_source_ref(ls_remote: &str, version: &str) -> Option<(String, String)> {
     {
         return Some((tag, commit.clone()));
     }
-    commits.get("refs/heads/main").map(|commit| ("main".into(), commit.clone()))
+    commits
+        .get("refs/heads/main")
+        .map(|commit| ("main".into(), commit.clone()))
 }
 
 fn clone_source(t3_home: &Path, commit: &str) -> Result<(), String> {
@@ -171,7 +199,14 @@ fn clone_source(t3_home: &Path, commit: &str) -> Result<(), String> {
         git_ok(&staging, &["remote", "add", "origin", REPO_URL], 10)?;
         git_ok(
             &staging,
-            &["fetch", "--depth", "1", "--filter=blob:none", "origin", commit],
+            &[
+                "fetch",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                "origin",
+                commit,
+            ],
             600,
         )?;
         git_ok(&staging, &["checkout", "--quiet", "FETCH_HEAD"], 600)?;
@@ -193,7 +228,11 @@ fn source_section(clone: &SourceClone) -> String {
             clone.reason.as_deref().unwrap_or("unknown")
         );
     }
-    let verb = if clone.tag == "cloned" { "The server cloned" } else { "The server is cloning" };
+    let verb = if clone.tag == "cloned" {
+        "The server cloned"
+    } else {
+        "The server is cloning"
+    };
     let wait = if clone.tag == "cloned" {
         String::new()
     } else {
@@ -209,7 +248,9 @@ fn source_section(clone: &SourceClone) -> String {
 }
 
 fn git_ok(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<(), String> {
-    git_output(cwd, args, timeout_secs).map(|_| ()).ok_or_else(|| "git failed".into())
+    git_output(cwd, args, timeout_secs)
+        .map(|_| ())
+        .ok_or_else(|| "git failed".into())
 }
 
 fn git_output(cwd: &Path, args: &[&str], timeout_secs: u64) -> Option<String> {
@@ -264,7 +305,11 @@ mod tests {
         assert!(prompt.contains("triage-playbook.md"));
         let triage_root = dir.join("userdata").join("triage");
         assert!(triage_root.is_dir());
-        let session = std::fs::read_dir(&triage_root).unwrap().next().unwrap().unwrap();
+        let session = std::fs::read_dir(&triage_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
         let context = std::fs::read_to_string(session.path().join("context.md")).unwrap();
         assert!(context.contains("## Source"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -273,6 +318,9 @@ mod tests {
     #[test]
     fn picks_release_tag_over_main() {
         let listed = "aaa\trefs/heads/main\nbbb\trefs/tags/v0.1.15\nccc\trefs/tags/v0.1.15^{}\n";
-        assert_eq!(pick_source_ref(listed, "0.1.15"), Some(("v0.1.15".into(), "ccc".into())));
+        assert_eq!(
+            pick_source_ref(listed, "0.1.15"),
+            Some(("v0.1.15".into(), "ccc".into()))
+        );
     }
 }

@@ -54,7 +54,9 @@ impl SettingsStore {
             if let Some(obj) = patch.as_object() {
                 for (k, v) in obj {
                     match k.as_str() {
-                        "setModelFavorites" | "setModelsHidden" | "setProviderModelOrder"
+                        "setModelFavorites"
+                        | "setModelsHidden"
+                        | "setProviderModelOrder"
                         | "migrateModelPreferences" => {}
                         _ => {
                             stored.insert(k.clone(), v.clone());
@@ -117,7 +119,10 @@ fn apply_model_ops(stored: &mut Map<String, Value>, defaults: &Value, patch: &Ma
         }
         stored.insert("favorites".into(), Value::Array(favs));
     }
-    if let Some(migrate) = patch.get("migrateModelPreferences").and_then(Value::as_object) {
+    if let Some(migrate) = patch
+        .get("migrateModelPreferences")
+        .and_then(Value::as_object)
+    {
         for key in ["favorites", "providerModelPreferences"] {
             let unset = matches!(stored.get(key), None | Some(Value::Null));
             if unset {

@@ -60,7 +60,9 @@ fn managed_path(state: &AppState, cwd: &str, branch: &str) -> PathBuf {
         }
         prefix.push(ch);
     }
-    let mut path = worktrees_root(state).join(&repo_name).join(format!("{prefix}-{}", &hash[..16]));
+    let mut path = worktrees_root(state)
+        .join(&repo_name)
+        .join(format!("{prefix}-{}", &hash[..16]));
     let mut n = 2;
     while path.exists() {
         path = worktrees_root(state)
@@ -86,7 +88,10 @@ pub fn create_worktree(state: &AppState, payload: &Value) -> Result<Value, Strin
         ));
     }
     let prefix = vcs::run_git(cwd, &["rev-parse", "--show-prefix"]);
-    if prefix.ok && !prefix.stdout.is_empty() && !vcs::run_git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD:./"]).ok {
+    if prefix.ok
+        && !prefix.stdout.is_empty()
+        && !vcs::run_git(cwd, &["rev-parse", "--verify", "--quiet", "HEAD:./"]).ok
+    {
         return Err(vcs::git_command_error(
             "vcs.createWorktree",
             "git worktree add",
@@ -94,7 +99,11 @@ pub fn create_worktree(state: &AppState, payload: &Value) -> Result<Value, Strin
             "Worktrees can only be created from the repository root.",
         ));
     }
-    let new_ref = payload.get("newRefName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let new_ref = payload
+        .get("newRefName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let checkout_ref = if let Some(new_ref) = new_ref {
         let created = vcs::run_git(cwd, &["branch", "--no-track", "--", new_ref, ref_name]);
         if !created.ok {
@@ -121,7 +130,8 @@ pub fn create_worktree(state: &AppState, payload: &Value) -> Result<Value, Strin
         _ => managed_path(state, cwd, &checkout_ref),
     };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create worktree parent: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create worktree parent: {e}"))?;
     }
     let path_str = path.to_string_lossy().into_owned();
     let out = vcs::run_git(cwd, &["worktree", "add", "--", &path_str, &checkout_ref]);
@@ -188,7 +198,10 @@ fn empty_stage(id: &str) -> Value {
 }
 
 fn publish_setup(state: &AppState, thread_id: &str, snapshot: Value) {
-    let _ = state.git.setup_changes.send((thread_id.to_string(), snapshot));
+    let _ = state
+        .git
+        .setup_changes
+        .send((thread_id.to_string(), snapshot));
 }
 
 pub fn setup_snapshot(state: &AppState, thread_id: &str) -> Value {
@@ -223,7 +236,8 @@ fn update_stage(snapshot: &mut Value, id: &str, status: &str, detail: Option<&st
     if let Some(stages) = snapshot.get_mut("stages").and_then(Value::as_array_mut) {
         for stage in stages {
             if stage.get("id").and_then(Value::as_str) == Some(id) {
-                if status == "running" && stage.get("startedAt").map(Value::is_null).unwrap_or(true) {
+                if status == "running" && stage.get("startedAt").map(Value::is_null).unwrap_or(true)
+                {
                     stage["startedAt"] = json!(now);
                 }
                 if matches!(status, "done" | "skipped" | "warning" | "failed") {
@@ -236,7 +250,11 @@ fn update_stage(snapshot: &mut Value, id: &str, status: &str, detail: Option<&st
             }
         }
     }
-    let seq = snapshot.get("sequence").and_then(Value::as_u64).unwrap_or(0) + 1;
+    let seq = snapshot
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1;
     snapshot["sequence"] = json!(seq);
 }
 
@@ -306,7 +324,12 @@ pub fn begin_setup_for_launch(state: &Arc<AppState>, thread_id: &str, cwd: &str,
                     tracked.snapshot["worktreePath"] = json!(path);
                 }
                 tracked.cancel = None;
-                let seq = tracked.snapshot.get("sequence").and_then(Value::as_u64).unwrap_or(0) + 1;
+                let seq = tracked
+                    .snapshot
+                    .get("sequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
                 tracked.snapshot["sequence"] = json!(seq);
                 publish_setup(&state2, &thread_id, tracked.snapshot.clone());
             }
@@ -400,7 +423,8 @@ mod tests {
         )
         .unwrap();
         assert!(Path::new(created["worktree"]["path"].as_str().unwrap()).is_dir());
-        remove_worktree(&json!({ "cwd": cwd, "path": dest.to_str().unwrap(), "force": true })).unwrap();
+        remove_worktree(&json!({ "cwd": cwd, "path": dest.to_str().unwrap(), "force": true }))
+            .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

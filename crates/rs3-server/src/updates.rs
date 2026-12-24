@@ -27,9 +27,16 @@ fn npm_installed() -> bool {
 }
 
 fn command_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
     let names: Vec<String> = if cfg!(windows) {
-        vec![format!("{name}.cmd"), format!("{name}.exe"), format!("{name}.bat"), name.to_string()]
+        vec![
+            format!("{name}.cmd"),
+            format!("{name}.exe"),
+            format!("{name}.bat"),
+            name.to_string(),
+        ]
     } else {
         vec![name.to_string()]
     };
@@ -58,18 +65,30 @@ fn spec_ok(spec: &str) -> bool {
     let mut parts = spec.splitn(2, '-');
     let core = parts.next().unwrap_or("");
     let nums: Vec<&str> = core.split('.').collect();
-    nums.len() == 3 && nums.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    nums.len() == 3
+        && nums
+            .iter()
+            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn npm_view(spec: &str) -> NpmLookup {
     let mut cmd = std::process::Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
-    cmd.args(["view", "--global", "--json", &format!("t3@{spec}"), "version", "t3code"]);
+    cmd.args([
+        "view",
+        "--global",
+        "--json",
+        &format!("t3@{spec}"),
+        "version",
+        "t3code",
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let Ok(out) = cmd.output() else { return NpmLookup::Unavailable };
+    let Ok(out) = cmd.output() else {
+        return NpmLookup::Unavailable;
+    };
     if out.stdout.len() > 256 * 1024 {
         return NpmLookup::Incomplete;
     }
@@ -90,16 +109,22 @@ fn public_registry(spec: &str) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(|_| "npm is not installed and the public npm registry could not be reached.".to_string())?;
+        .map_err(|_| {
+            "npm is not installed and the public npm registry could not be reached.".to_string()
+        })?;
     let response = client
         .get(format!("https://registry.npmjs.org/t3/{spec}"))
         .send()
-        .map_err(|_| "npm is not installed and the public npm registry could not be reached.".to_string())?;
+        .map_err(|_| {
+            "npm is not installed and the public npm registry could not be reached.".to_string()
+        })?;
     if response.status().as_u16() == 404 {
         return Ok(Value::Null);
     }
     if !response.status().is_success() {
-        return Err("npm is not installed and the public npm registry could not be reached.".into());
+        return Err(
+            "npm is not installed and the public npm registry could not be reached.".into(),
+        );
     }
     let text = response
         .text()
@@ -112,7 +137,8 @@ fn parse_release(spec: &str, raw: &str) -> Result<Value, String> {
     if trimmed == "null" {
         return Ok(Value::Null);
     }
-    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| "npm returned invalid release metadata.".to_string())?;
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "npm returned invalid release metadata.".to_string())?;
     let manifest = if parsed.is_string() {
         json!({ "version": parsed })
     } else if parsed.is_array() {
@@ -120,19 +146,29 @@ fn parse_release(spec: &str, raw: &str) -> Result<Value, String> {
     } else {
         parsed
     };
-    let version = manifest.get("version").and_then(Value::as_str).unwrap_or("");
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if version.is_empty() || (spec != "latest" && spec != "nightly" && version != spec) {
         return Err("npm returned invalid release metadata.".into());
     }
     let mut out = json!({ "version": version });
-    if let Some(mig) = manifest.pointer("/t3code/databaseMigration").and_then(Value::as_i64) {
+    if let Some(mig) = manifest
+        .pointer("/t3code/databaseMigration")
+        .and_then(Value::as_i64)
+    {
         out["databaseMigration"] = json!(mig);
     }
     Ok(out)
 }
 
 pub fn update_server(mode: &str, input: &Value) -> Result<Value, String> {
-    let target = input.get("targetVersion").and_then(Value::as_str).unwrap_or("").trim();
+    let target = input
+        .get("targetVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if target.is_empty() {
         return Err("targetVersion is required.".into());
     }

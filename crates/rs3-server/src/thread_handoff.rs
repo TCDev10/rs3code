@@ -74,9 +74,15 @@ fn git_can_pack(cwd: &str) -> bool {
     git_out(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
 
-fn pack_checkout(cwd: &str, handoff_id: &str, out_dir: &std::path::Path) -> Result<PackedCheckout, String> {
+fn pack_checkout(
+    cwd: &str,
+    handoff_id: &str,
+    out_dir: &std::path::Path,
+) -> Result<PackedCheckout, String> {
     if !git_can_pack(cwd) {
-        return Err("This thread's folder is not a Git repository with a commit, so it cannot move.".into());
+        return Err(
+            "This thread's folder is not a Git repository with a commit, so it cannot move.".into(),
+        );
     }
     let top = git_out(cwd, &["rev-parse", "--show-toplevel"])?;
     let tip = git_out(&top, &["rev-parse", "HEAD"])?;
@@ -86,7 +92,9 @@ fn pack_checkout(cwd: &str, handoff_id: &str, out_dir: &std::path::Path) -> Resu
         .filter(|o| o.status.success())
         .and_then(|o| {
             let name = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            name.strip_prefix("refs/heads/").map(str::to_string).or(Some(name))
+            name.strip_prefix("refs/heads/")
+                .map(str::to_string)
+                .or(Some(name))
         })
         .filter(|name| !name.is_empty());
     let git_dir = git_out(&top, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
@@ -116,7 +124,14 @@ fn pack_checkout(cwd: &str, handoff_id: &str, out_dir: &std::path::Path) -> Resu
         let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
         let commit = git_cmd(
             &top,
-            &["commit-tree", &tree, "-p", &tip, "-m", &format!("T3 Code handoff {handoff_id}")],
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &tip,
+                "-m",
+                &format!("T3 Code handoff {handoff_id}"),
+            ],
         )
         .env("GIT_INDEX_FILE", &index_path)
         .env("GIT_AUTHOR_NAME", "T3 Code")
@@ -137,7 +152,12 @@ fn pack_checkout(cwd: &str, handoff_id: &str, out_dir: &std::path::Path) -> Resu
     git_out(&top, &["update-ref", &snapshot_ref, &snapshot])?;
     let bundle_path = out_dir.join(format!("{handoff_id}.bundle"));
     let has_origin = git_out(&top, &["remote", "get-url", "origin"]).is_ok();
-    let mut args = vec!["bundle", "create", bundle_path.to_str().unwrap_or(""), &snapshot_ref];
+    let mut args = vec![
+        "bundle",
+        "create",
+        bundle_path.to_str().unwrap_or(""),
+        &snapshot_ref,
+    ];
     if has_origin {
         args.extend(["--not", "--remotes=origin"]);
     }
@@ -191,14 +211,24 @@ fn running(state: &AppState, thread_id: &str) -> bool {
 pub async fn options(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let thread = thread_of(state, thread_id)?;
-    let listed = peer_links::list(state).await.unwrap_or_else(|_| json!({ "links": [] }));
+    let listed = peer_links::list(state)
+        .await
+        .unwrap_or_else(|_| json!({ "links": [] }));
     let cwd = thread_cwd(state, &thread);
     let not_git = cwd.as_deref().map(|c| !git_can_pack(c)).unwrap_or(false);
     let mut options = Vec::new();
-    for link in listed.get("links").and_then(Value::as_array).cloned().unwrap_or_default() {
+    for link in listed
+        .get("links")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
         let environment_id = link.get("environmentId").cloned().unwrap_or(Value::Null);
         let label = link.get("label").cloned().unwrap_or(json!(""));
-        let status = link.get("status").and_then(Value::as_str).unwrap_or("unreachable");
+        let status = link
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unreachable");
         let access = link.get("access").and_then(Value::as_str).unwrap_or("");
         if status != "reachable" || access == "read-only" {
             let reason = if status == "expired" {
@@ -238,9 +268,16 @@ pub async fn options(state: &AppState, input: &Value) -> Result<Value, RpcError>
 
 pub async fn start(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
-    let environment_id = input.get("environmentId").and_then(Value::as_str).unwrap_or("");
+    let environment_id = input
+        .get("environmentId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut thread = thread_of(state, thread_id)?;
-    if thread.get("archivedAt").map(|v| !v.is_null()).unwrap_or(false) {
+    if thread
+        .get("archivedAt")
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+    {
         return Err(handoff_error("refused", "Unarchive the thread to move it."));
     }
     if is_fenced(&thread) {
@@ -256,7 +293,9 @@ pub async fn start(state: &AppState, input: &Value) -> Result<Value, RpcError> {
             format!("This thread's move is already {}.", current.unwrap()),
         ));
     }
-    let listed = peer_links::list(state).await.unwrap_or_else(|_| json!({ "links": [] }));
+    let listed = peer_links::list(state)
+        .await
+        .unwrap_or_else(|_| json!({ "links": [] }));
     let link = listed
         .get("links")
         .and_then(Value::as_array)
@@ -372,13 +411,26 @@ async fn depart(
         .get(format!("{origin}/.well-known/t3/environment"))
         .send()
         .await
-        .map_err(|_| format!("{} did not answer.", link.get("label").and_then(Value::as_str).unwrap_or("The peer")))?;
+        .map_err(|_| {
+            format!(
+                "{} did not answer.",
+                link.get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The peer")
+            )
+        })?;
     if !desc.status().is_success() {
         return Err("The linked environment did not answer.".into());
     }
     let body: Value = desc.json().await.unwrap_or(Value::Null);
-    if body.pointer("/capabilities/threadImport").and_then(Value::as_bool) != Some(true) {
-        return Err("The linked environment cannot take a moved thread. Update it, then try again.".into());
+    if body
+        .pointer("/capabilities/threadImport")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err(
+            "The linked environment cannot take a moved thread. Update it, then try again.".into(),
+        );
     }
     let thread = state
         .db
@@ -520,7 +572,8 @@ async fn depart(
             "snapshot": packed.snapshot,
         });
     }
-    let imported = peer_links::call_peer_tool(state, environment_id, "t3_thread_import", args).await?;
+    let imported =
+        peer_links::call_peer_tool(state, environment_id, "t3_thread_import", args).await?;
     let remote_id = imported
         .get("threadId")
         .or_else(|| imported.pointer("/thread/id"))
@@ -590,7 +643,10 @@ pub fn cancel(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     if !matches!(state_name, Some("pending" | "failed"))
         || (handoff_id.is_some() && handoff.get("handoffId").and_then(Value::as_str) != handoff_id)
     {
-        return Err(handoff_error("refused", "This thread has no move to cancel."));
+        return Err(handoff_error(
+            "refused",
+            "This thread has no move to cancel.",
+        ));
     }
     thread.as_object_mut().map(|o| o.remove("handoff"));
     thread["updatedAt"] = json!(now_iso());
@@ -607,7 +663,11 @@ pub fn adopt(state: &AppState, input: &Value) -> Result<Value, RpcError> {
             "This thread was not moved here from a linked environment.",
         ));
     }
-    if thread.pointer("/linkOrigin/adopted").and_then(Value::as_bool) != Some(true) {
+    if thread
+        .pointer("/linkOrigin/adopted")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         if let Some(origin) = thread.get_mut("linkOrigin").and_then(Value::as_object_mut) {
             origin.insert("adopted".into(), json!(true));
         }
@@ -625,7 +685,9 @@ mod tests {
     #[tokio::test]
     async fn options_missing_thread() {
         let (_home, state) = test_state();
-        let err = options(&state, &json!({ "threadId": "missing" })).await.unwrap_err();
+        let err = options(&state, &json!({ "threadId": "missing" }))
+            .await
+            .unwrap_err();
         match err {
             RpcError::Fail(v) => assert_eq!(v["reason"], "not_found"),
             _ => panic!("fail"),
@@ -691,7 +753,7 @@ mod tests {
                 "updatedAt": now_iso(),
             }),
         );
-        let err =         cancel(&state, &json!({ "threadId": "thread-2" })).unwrap_err();
+        let err = cancel(&state, &json!({ "threadId": "thread-2" })).unwrap_err();
         match err {
             RpcError::Fail(v) => assert_eq!(v["reason"], "refused"),
             _ => panic!("fail"),

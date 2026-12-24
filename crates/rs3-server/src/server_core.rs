@@ -56,7 +56,10 @@ impl ServerCore {
             diagnostics: Diagnostics::new(t3_home.to_path_buf()),
             maintenance: Maintenance::new(t3_home.to_path_buf()),
             usage: UsageState::new(),
-            lifecycle: Mutex::new(LifecycleState { sequence: 0, events: Vec::new() }),
+            lifecycle: Mutex::new(LifecycleState {
+                sequence: 0,
+                events: Vec::new(),
+            }),
             lifecycle_changes: broadcast::channel(32).0,
             auth_changes: broadcast::channel(32).0,
             leases: Mutex::new(HashMap::new()),
@@ -90,8 +93,16 @@ impl ServerCore {
     }
 
     pub fn report_activity(&self, session_id: &str, rpc_client_id: &str, input: &Value) {
-        let ttl = input.get("ttlMs").and_then(Value::as_u64).unwrap_or(45_000).clamp(1_000, 120_000);
-        let client_id = input.get("clientId").and_then(Value::as_str).unwrap_or("").to_string();
+        let ttl = input
+            .get("ttlMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(45_000)
+            .clamp(1_000, 120_000);
+        let client_id = input
+            .get("clientId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let key = format!("{session_id}\0{rpc_client_id}\0{client_id}");
         let mut lease = input.clone();
         let now = now_ms();
@@ -113,7 +124,10 @@ impl ServerCore {
                     continue;
                 }
                 count += 1;
-                let updated = current.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0);
+                let updated = current
+                    .get("updatedAtMs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 if oldest.as_ref().map(|(_, at)| updated < *at).unwrap_or(true) {
                     oldest = Some((current_key.clone(), updated));
                 }
@@ -202,7 +216,9 @@ pub fn handle(
                 .map_err(|message| kb_error(&state.core.keybindings, message)),
         ),
         "server.reportClientActivity" => {
-            state.core.report_activity(session_id, rpc_client_id, &payload);
+            state
+                .core
+                .report_activity(session_id, rpc_client_id, &payload);
             let _ = tx.send(rpc::success(&id, Value::Null));
         }
         "subscribeServerLifecycle" => {
@@ -218,7 +234,9 @@ pub fn handle(
                     loop {
                         match live.recv().await {
                             Ok(event) => {
-                                if event.get("sequence").and_then(Value::as_u64).unwrap_or(0) > snap_seq {
+                                if event.get("sequence").and_then(Value::as_u64).unwrap_or(0)
+                                    > snap_seq
+                                {
                                     if tx2.send(rpc::chunk(&id2, vec![event])).is_err() {
                                         break;
                                     }
@@ -236,7 +254,9 @@ pub fn handle(
             let snapshot = auth_snapshot(state, session_id);
             let _ = tx.send(rpc::chunk(
                 &id,
-                vec![json!({ "version": 1, "revision": 1, "type": "snapshot", "payload": snapshot })],
+                vec![
+                    json!({ "version": 1, "revision": 1, "type": "snapshot", "payload": snapshot }),
+                ],
             ));
             let state2 = state.clone();
             let tx2 = tx.clone();
@@ -251,7 +271,9 @@ pub fn handle(
                         match live.recv().await {
                             Ok(()) => {
                                 let next = auth_snapshot(&state2, &session);
-                                for event in auth_diff_events(&previous, &next, &session, &mut revision) {
+                                for event in
+                                    auth_diff_events(&previous, &next, &session, &mut revision)
+                                {
                                     if tx2.send(rpc::chunk(&id2, vec![event])).is_err() {
                                         return;
                                     }
@@ -266,26 +288,41 @@ pub fn handle(
             );
         }
         "server.getTraceDiagnostics" => {
-            let _ = tx.send(rpc::success(&id, state.core.diagnostics.trace_diagnostics()));
+            let _ = tx.send(rpc::success(
+                &id,
+                state.core.diagnostics.trace_diagnostics(),
+            ));
         }
         "server.getProcessDiagnostics" => {
-            let _ = tx.send(rpc::success(&id, state.core.diagnostics.process_diagnostics()));
+            let _ = tx.send(rpc::success(
+                &id,
+                state.core.diagnostics.process_diagnostics(),
+            ));
         }
         "server.getHostResources" => {
             let _ = tx.send(rpc::success(&id, state.core.diagnostics.host_resources()));
         }
         "server.getProcessResourceHistory" => {
-            let _ = tx.send(rpc::success(&id, state.core.diagnostics.process_history(&payload)));
+            let _ = tx.send(rpc::success(
+                &id,
+                state.core.diagnostics.process_history(&payload),
+            ));
         }
         "server.getResourceTelemetryHistory" => {
-            let _ = tx.send(rpc::success(&id, state.core.diagnostics.resource_history(&payload)));
+            let _ = tx.send(rpc::success(
+                &id,
+                state.core.diagnostics.resource_history(&payload),
+            ));
         }
         "server.retryResourceTelemetry" => {
             let _ = tx.send(rpc::success(&id, state.core.diagnostics.retry()));
         }
         "server.checkOtlpEndpoint" => {
             let settings = state.settings.current();
-            let _ = tx.send(rpc::success(&id, state.core.diagnostics.check_otlp(&payload, &settings)));
+            let _ = tx.send(rpc::success(
+                &id,
+                state.core.diagnostics.check_otlp(&payload, &settings),
+            ));
         }
         "subscribeResourceTelemetry" => {
             let latest = state.core.diagnostics.latest();
@@ -342,7 +379,10 @@ pub fn handle(
             let current = state.core.maintenance.latest_db();
             let _ = tx.send(rpc::chunk(&id, vec![current]));
             if state.core.maintenance.latest_db().is_null() {
-                let status = state.core.maintenance.database_status(&state.db, &state.bootstrap.mode);
+                let status = state
+                    .core
+                    .maintenance
+                    .database_status(&state.db, &state.bootstrap.mode);
                 let _ = tx.send(rpc::chunk(&id, vec![status]));
             }
             let mut live = state.core.maintenance.db_status.subscribe();
@@ -365,23 +405,36 @@ pub fn handle(
                 }),
             );
         }
-        "server.reclaimDatabaseSpace" => match state.core.maintenance.request_reclaim(&state.db, &state.bootstrap.mode) {
+        "server.reclaimDatabaseSpace" => match state
+            .core
+            .maintenance
+            .request_reclaim(&state.db, &state.bootstrap.mode)
+        {
             Ok(()) => {
                 let _ = tx.send(rpc::success(&id, Value::Null));
             }
             Err(reason) => {
-                let _ = tx.send(rpc::fail(&id, json!({ "_tag": "DatabaseReclaimError", "reason": reason })));
+                let _ = tx.send(rpc::fail(
+                    &id,
+                    json!({ "_tag": "DatabaseReclaimError", "reason": reason }),
+                ));
             }
         },
         "server.signalProcess" => {
-            let _ = tx.send(rpc::success(&id, state.core.diagnostics.signal_process(&payload)));
+            let _ = tx.send(rpc::success(
+                &id,
+                state.core.diagnostics.signal_process(&payload),
+            ));
         }
         "server.getNpmRelease" => match updates::get_npm_release(&payload) {
             Ok(value) => {
                 let _ = tx.send(rpc::success(&id, value));
             }
             Err(reason) => {
-                let _ = tx.send(rpc::fail(&id, json!({ "_tag": "ServerNpmReleaseError", "reason": reason })));
+                let _ = tx.send(rpc::fail(
+                    &id,
+                    json!({ "_tag": "ServerNpmReleaseError", "reason": reason }),
+                ));
             }
         },
         "server.updateServer" => match updates::update_server(&state.bootstrap.mode, &payload) {
@@ -389,32 +442,51 @@ pub fn handle(
                 let _ = tx.send(rpc::success(&id, value));
             }
             Err(reason) => {
-                let _ = tx.send(rpc::fail(&id, json!({ "_tag": "ServerSelfUpdateError", "reason": reason })));
+                let _ = tx.send(rpc::fail(
+                    &id,
+                    json!({ "_tag": "ServerSelfUpdateError", "reason": reason }),
+                ));
             }
         },
         "server.updateServerWithProgress" => {
             match updates::update_server(&state.bootstrap.mode, &payload) {
                 Ok(result) => {
-                    let _ = tx.send(rpc::chunk(&id, vec![json!({ "type": "complete", "result": result })]));
+                    let _ = tx.send(rpc::chunk(
+                        &id,
+                        vec![json!({ "type": "complete", "result": result })],
+                    ));
                     let _ = tx.send(rpc::success(&id, Value::Null));
                 }
                 Err(reason) => {
-                    let _ = tx.send(rpc::fail(&id, json!({ "_tag": "ServerSelfUpdateError", "reason": reason })));
+                    let _ = tx.send(rpc::fail(
+                        &id,
+                        json!({ "_tag": "ServerSelfUpdateError", "reason": reason }),
+                    ));
                 }
             }
         }
         "server.commitDesktopUpdate" => {
-            let request_id = payload.get("requestId").and_then(Value::as_str).unwrap_or("");
+            let request_id = payload
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match updates::commit_desktop_update(request_id) {
                 Ok(value) => {
                     let _ = tx.send(rpc::success(&id, value));
                 }
                 Err(reason) => {
-                    let _ = tx.send(rpc::fail(&id, json!({ "_tag": "ServerSelfUpdateError", "reason": reason })));
+                    let _ = tx.send(rpc::fail(
+                        &id,
+                        json!({ "_tag": "ServerSelfUpdateError", "reason": reason }),
+                    ));
                 }
             }
         }
-        "server.getUsageSummary" => match state.core.usage.summary(&payload, &state.settings.current()) {
+        "server.getUsageSummary" => match state
+            .core
+            .usage
+            .summary(&payload, &state.settings.current())
+        {
             Ok(value) => {
                 let _ = tx.send(rpc::success(&id, value));
             }
@@ -434,7 +506,10 @@ pub fn handle(
                 let _ = tx.send(rpc::success(&id, value));
             }
             Err(message) => {
-                let _ = tx.send(rpc::fail(&id, json!({ "_tag": "ServerPrepareTriageError", "cause": message })));
+                let _ = tx.send(rpc::fail(
+                    &id,
+                    json!({ "_tag": "ServerPrepareTriageError", "cause": message }),
+                ));
             }
         },
         "server.checkSecretSource" => {
@@ -442,7 +517,12 @@ pub fn handle(
             let source = payload.get("source").cloned().unwrap_or(payload.clone());
             let _ = tx.send(rpc::success(&id, secrets::check_source(&settings, &source)));
         }
-        "secrets.answerRequest" => match secrets::answer_secret(&state.db, &state.t3_home, &state.settings.current(), &payload) {
+        "secrets.answerRequest" => match secrets::answer_secret(
+            &state.db,
+            &state.t3_home,
+            &state.settings.current(),
+            &payload,
+        ) {
             Ok(()) => {
                 let _ = tx.send(rpc::success(&id, Value::Null));
             }
@@ -466,7 +546,10 @@ pub fn handle(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let _ = tx.send(rpc::success(&id, tools::list_tools(&settings, &providers, &payload)));
+            let _ = tx.send(rpc::success(
+                &id,
+                tools::list_tools(&settings, &providers, &payload),
+            ));
         }
         "tools.agentMcpServers" => {
             let _ = tx.send(rpc::success(&id, tools::agent_mcp_servers()));
@@ -496,7 +579,10 @@ pub fn handle(
             );
         }
         other => {
-            let _ = tx.send(rpc::defect(&id, format!("{other} is not implemented by the Rust server yet")));
+            let _ = tx.send(rpc::defect(
+                &id,
+                format!("{other} is not implemented by the Rust server yet"),
+            ));
         }
     }
 }
@@ -520,7 +606,12 @@ fn kb_error(store: &crate::keybindings::KeybindingStore, message: String) -> Val
     })
 }
 
-fn auth_diff_events(previous: &Value, next: &Value, current_session_id: &str, revision: &mut u64) -> Vec<Value> {
+fn auth_diff_events(
+    previous: &Value,
+    next: &Value,
+    current_session_id: &str,
+    revision: &mut u64,
+) -> Vec<Value> {
     if previous.get("connectDevices") != next.get("connectDevices") {
         *revision += 1;
         return vec![json!({
@@ -607,10 +698,17 @@ pub fn auth_snapshot(state: &AppState, current_session_id: &str) -> Value {
 pub fn desktop_readiness_proof(secret: &str, challenge: &str) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(format!("t3-desktop-readiness:{challenge}").as_bytes());
-    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-pub fn desktop_readiness_response(bootstrap: &Bootstrap, challenge: Option<&str>) -> Option<String> {
+pub fn desktop_readiness_response(
+    bootstrap: &Bootstrap,
+    challenge: Option<&str>,
+) -> Option<String> {
     let secret = bootstrap.desktop_readiness_secret.as_deref()?;
     let challenge = challenge.filter(|c| !c.is_empty() && c.len() <= 128)?;
     Some(desktop_readiness_proof(secret, challenge))
@@ -710,11 +808,16 @@ mod tests {
         {
             let leases = core.leases.lock().unwrap();
             let lease = leases.values().next().unwrap();
-            let ttl = lease["expiresAtMs"].as_i64().unwrap() - lease["updatedAtMs"].as_i64().unwrap();
+            let ttl =
+                lease["expiresAtMs"].as_i64().unwrap() - lease["updatedAtMs"].as_i64().unwrap();
             assert_eq!(ttl, 45_000);
         }
         for i in 0..20 {
-            core.report_activity("s1", "rpc1", &json!({ "clientId": format!("c{i}"), "ttlMs": 500 }));
+            core.report_activity(
+                "s1",
+                "rpc1",
+                &json!({ "clientId": format!("c{i}"), "ttlMs": 500 }),
+            );
         }
         assert!(core.leases.lock().unwrap().len() <= 16);
         let _ = std::fs::remove_dir_all(&dir);

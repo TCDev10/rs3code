@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
-const ACP_REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+const ACP_REGISTRY_URL: &str =
+    "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 
 #[derive(Clone)]
 pub struct AuthFlow {
@@ -130,7 +131,11 @@ pub async fn auth_start(
         "antigravity" => {
             let bin = cfg.binary("agy");
             if which(&bin).is_none() {
-                return Err(setup_error(instance_id, "auth-start", "Antigravity CLI (`agy`) was not found."));
+                return Err(setup_error(
+                    instance_id,
+                    "auth-start",
+                    "Antigravity CLI (`agy`) was not found.",
+                ));
             }
             let url = start_cli_login(&bin, &["auth", "login"]).await.ok();
             auth_state["phase"] = json!("waiting");
@@ -206,17 +211,31 @@ fn extract_http_url(text: &str) -> Option<String> {
     None
 }
 
-pub async fn auth_respond(hub: &ProviderHub, owner: &str, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+pub async fn auth_respond(
+    hub: &ProviderHub,
+    owner: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut flows = hub.manage.auth_flows.lock().await;
     let flow = flows
         .get_mut(instance_id)
         .ok_or_else(|| setup_error(instance_id, "auth-respond", "No sign-in is in progress."))?;
     if flow.owner != owner {
-        return Err(setup_error(instance_id, "auth-respond", "This sign-in belongs to another session."));
+        return Err(setup_error(
+            instance_id,
+            "auth-respond",
+            "This sign-in belongs to another session.",
+        ));
     }
     if payload.pointer("/response/type").and_then(Value::as_str) == Some("credentials") {
-        if let Some(key) = payload.pointer("/response/values/apiKey").and_then(Value::as_str) {
+        if let Some(key) = payload
+            .pointer("/response/values/apiKey")
+            .and_then(Value::as_str)
+        {
             if !key.trim().is_empty() {
                 std::env::set_var("CURSOR_API_KEY", key.trim());
             }
@@ -230,18 +249,37 @@ pub async fn auth_respond(hub: &ProviderHub, owner: &str, payload: &Value) -> Re
     Ok(state)
 }
 
-pub async fn auth_complete(hub: &ProviderHub, state: &AppState, owner: &str, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let callback = payload.get("callbackUrl").and_then(Value::as_str).unwrap_or("");
+pub async fn auth_complete(
+    hub: &ProviderHub,
+    state: &AppState,
+    owner: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let callback = payload
+        .get("callbackUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if !(callback.starts_with("http://") || callback.starts_with("https://")) {
-        return Err(setup_error(instance_id, "auth-complete", "callbackUrl must be an http(s) URL."));
+        return Err(setup_error(
+            instance_id,
+            "auth-complete",
+            "callbackUrl must be an http(s) URL.",
+        ));
     }
     let mut flows = hub.manage.auth_flows.lock().await;
     let flow = flows
         .get_mut(instance_id)
         .ok_or_else(|| setup_error(instance_id, "auth-complete", "No sign-in is in progress."))?;
     if flow.owner != owner {
-        return Err(setup_error(instance_id, "auth-complete", "This sign-in belongs to another session."));
+        return Err(setup_error(
+            instance_id,
+            "auth-complete",
+            "This sign-in belongs to another session.",
+        ));
     }
     flow.state["phase"] = json!("verifying");
     drop(flows);
@@ -259,11 +297,18 @@ pub async fn auth_complete(hub: &ProviderHub, state: &AppState, owner: &str, pay
 }
 
 pub async fn auth_cancel(hub: &ProviderHub, owner: &str, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut flows = hub.manage.auth_flows.lock().await;
     if let Some(flow) = flows.get(instance_id) {
         if flow.owner != owner {
-            return Err(setup_error(instance_id, "auth-cancel", "This sign-in belongs to another session."));
+            return Err(setup_error(
+                instance_id,
+                "auth-cancel",
+                "This sign-in belongs to another session.",
+            ));
         }
     }
     let mut state = idle_auth(instance_id);
@@ -274,8 +319,15 @@ pub async fn auth_cancel(hub: &ProviderHub, owner: &str, payload: &Value) -> Res
     Ok(state)
 }
 
-pub async fn auth_logout(hub: &ProviderHub, state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+pub async fn auth_logout(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let driver = super::turn::driver_for_instance(state, instance_id);
     let cfg = instance_config(state, instance_id, &driver);
     match driver.as_str() {
@@ -304,7 +356,10 @@ pub async fn auth_logout(hub: &ProviderHub, state: &AppState, payload: &Value) -
 }
 
 pub async fn auth_remove_method(payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     Err(setup_error(
         instance_id,
         "auth-remove-method",
@@ -313,7 +368,10 @@ pub async fn auth_remove_method(payload: &Value) -> Result<Value, String> {
 }
 
 pub async fn auth_subscribe_snapshot(hub: &ProviderHub, payload: &Value) -> Value {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     hub.manage
         .auth_flows
         .lock()
@@ -337,12 +395,21 @@ fn install_state(driver: &str, phase: &str, message: Option<&str>) -> Value {
     })
 }
 
-pub async fn install_start(hub: &ProviderHub, state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+pub async fn install_start(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let driver = super::turn::driver_for_instance(state, instance_id);
     let command = match driver.as_str() {
         "antigravity" => Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
-        "codex" => Some("curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"),
+        "codex" => {
+            Some("curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh")
+        }
         "claudeAgent" => Some("curl -fsSL https://claude.ai/install.sh | bash"),
         _ => None,
     };
@@ -355,7 +422,11 @@ pub async fn install_start(hub: &ProviderHub, state: &AppState, payload: &Value)
     };
     let mut started = install_state(&driver, "downloading", Some("Installing…"));
     let operation_id = started["operationId"].as_str().unwrap_or("").to_string();
-    hub.manage.installs.lock().await.insert(instance_id.to_string(), started.clone());
+    hub.manage
+        .installs
+        .lock()
+        .await
+        .insert(instance_id.to_string(), started.clone());
     let _ = hub.manage.install_events.send(started.clone());
     let output = run_cmd("bash", &["-lc", command], None, &[], 300_000).await;
     let finished = match output {
@@ -387,7 +458,10 @@ pub async fn install_start(hub: &ProviderHub, state: &AppState, payload: &Value)
 }
 
 pub async fn install_cancel(hub: &ProviderHub, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut installs = hub.manage.installs.lock().await;
     let mut state = installs
         .get(instance_id)
@@ -400,8 +474,15 @@ pub async fn install_cancel(hub: &ProviderHub, payload: &Value) -> Result<Value,
     Ok(state)
 }
 
-pub async fn install_subscribe_snapshot(hub: &ProviderHub, state: &AppState, payload: &Value) -> Value {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+pub async fn install_subscribe_snapshot(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Value {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if let Some(existing) = hub.manage.installs.lock().await.get(instance_id).cloned() {
         return existing;
     }
@@ -409,8 +490,15 @@ pub async fn install_subscribe_snapshot(hub: &ProviderHub, state: &AppState, pay
     install_state(&driver, "idle", None)
 }
 
-pub async fn install_remove(hub: &ProviderHub, state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+pub async fn install_remove(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let driver = super::turn::driver_for_instance(state, instance_id);
     if driver != "antigravity" {
         return Err(setup_error(
@@ -454,7 +542,11 @@ fn search_agent_view(agent: &Value) -> Option<Value> {
     } else {
         return None;
     };
-    let integrity = if distribution == "binary" { "sha256" } else { "registry" };
+    let integrity = if distribution == "binary" {
+        "sha256"
+    } else {
+        "registry"
+    };
     Some(json!({
         "id": id,
         "name": agent.get("name").and_then(Value::as_str).unwrap_or(id),
@@ -479,8 +571,15 @@ pub async fn search_acp_registry(hub: &ProviderHub, payload: &Value) -> Result<V
     let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
     let registry = load_registry(hub).await?;
     let mut agents = Vec::new();
-    for agent in registry.get("agents").and_then(Value::as_array).into_iter().flatten() {
-        let Some(view) = search_agent_view(agent) else { continue };
+    for agent in registry
+        .get("agents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(view) = search_agent_view(agent) else {
+            continue;
+        };
         let hay = format!(
             "{} {} {}",
             view["id"].as_str().unwrap_or(""),
@@ -498,8 +597,15 @@ pub async fn search_acp_registry(hub: &ProviderHub, payload: &Value) -> Result<V
     Ok(json!({ "agents": agents }))
 }
 
-pub async fn prepare_acp_agent(hub: &ProviderHub, state: &AppState, payload: &Value) -> Result<Value, String> {
-    let agent_id = payload.get("agentId").and_then(Value::as_str).ok_or("agentId is required")?;
+pub async fn prepare_acp_agent(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
+    let agent_id = payload
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or("agentId is required")?;
     let registry = load_registry(hub).await?;
     let agent = registry
         .get("agents")
@@ -509,13 +615,25 @@ pub async fn prepare_acp_agent(hub: &ProviderHub, state: &AppState, payload: &Va
         .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_id))
         .ok_or_else(|| format!("ACP registry has no agent '{agent_id}'"))?;
     let version = agent.get("version").and_then(Value::as_str).unwrap_or("0");
-    let install_dir = state.t3_home.join("acp-registry").join(agent_id).join(version);
+    let install_dir = state
+        .t3_home
+        .join("acp-registry")
+        .join(agent_id)
+        .join(version);
     std::fs::create_dir_all(&install_dir).map_err(|e| e.to_string())?;
     let distribution = if let Some(npx) = agent.pointer("/distribution/npx") {
-        let package = npx.get("package").and_then(Value::as_str).unwrap_or(agent_id);
+        let package = npx
+            .get("package")
+            .and_then(Value::as_str)
+            .unwrap_or(agent_id);
         let out = run_cmd(
             "npm",
-            &["install", "--prefix", &install_dir.to_string_lossy(), package],
+            &[
+                "install",
+                "--prefix",
+                &install_dir.to_string_lossy(),
+                package,
+            ],
             None,
             &[],
             300_000,
@@ -526,7 +644,10 @@ pub async fn prepare_acp_agent(hub: &ProviderHub, state: &AppState, payload: &Va
         }
         "npx"
     } else if let Some(uvx) = agent.pointer("/distribution/uvx") {
-        let package = uvx.get("package").and_then(Value::as_str).unwrap_or(agent_id);
+        let package = uvx
+            .get("package")
+            .and_then(Value::as_str)
+            .unwrap_or(agent_id);
         let out = run_cmd("uv", &["tool", "install", package], None, &[], 300_000).await?;
         if out.code != 0 {
             return Err(out.stderr);
@@ -546,7 +667,10 @@ pub async fn prepare_acp_agent(hub: &ProviderHub, state: &AppState, payload: &Va
 }
 
 pub async fn uninstall_acp_binary(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let agent_id = payload.get("agentId").and_then(Value::as_str).ok_or("agentId is required")?;
+    let agent_id = payload
+        .get("agentId")
+        .and_then(Value::as_str)
+        .ok_or("agentId is required")?;
     let dir = state.t3_home.join("acp-registry").join(agent_id);
     let removed = dir.exists();
     if removed {
@@ -556,9 +680,20 @@ pub async fn uninstall_acp_binary(state: &AppState, payload: &Value) -> Result<V
 }
 
 pub async fn accept_acp_url_auth(hub: &ProviderHub, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let elicitation = payload.get("elicitationId").and_then(Value::as_str).unwrap_or("");
-    let pending = hub.manage.url_auth.lock().await.remove(&format!("{instance_id}:{elicitation}"));
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let elicitation = payload
+        .get("elicitationId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let pending = hub
+        .manage
+        .url_auth
+        .lock()
+        .await
+        .remove(&format!("{instance_id}:{elicitation}"));
     Ok(json!({ "accepted": pending.is_some() }))
 }
 
@@ -594,8 +729,14 @@ async fn acp_command(state: &AppState, instance_id: &str) -> Result<(String, Vec
 }
 
 pub async fn list_acp_sessions_rpc(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let cwd = project_cwd(state, project_id)?;
     let (bin, args) = acp_command(state, instance_id).await?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -627,9 +768,18 @@ pub async fn list_acp_sessions_rpc(state: &AppState, payload: &Value) -> Result<
 }
 
 pub async fn import_acp_session(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
-    let session_id = payload.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let session_id = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let title = payload
         .get("title")
         .and_then(Value::as_str)
@@ -662,15 +812,26 @@ pub async fn import_acp_session(state: &AppState, payload: &Value) -> Result<Val
         "lastVisitedAt": null,
         "deletedAt": null
     });
-    state.db.create_launched_thread(&thread, &format!("acp-import:{thread_id}"), &now, None)?;
+    state
+        .db
+        .create_launched_thread(&thread, &format!("acp-import:{thread_id}"), &now, None)?;
     state.db.remember_native_thread(&thread_id, session_id);
     Ok(json!({ "threadId": thread_id, "imported": true }))
 }
 
 pub async fn delete_acp_session(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
-    let session_id = payload.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let session_id = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let cwd = project_cwd(state, project_id)?;
     let (bin, args) = acp_command(state, instance_id).await?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -688,8 +849,14 @@ pub async fn delete_acp_session(state: &AppState, payload: &Value) -> Result<Val
 }
 
 pub async fn list_acp_providers(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let cwd = project_cwd(state, project_id)?;
     let (bin, args) = acp_command(state, instance_id).await?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -704,8 +871,14 @@ pub async fn list_acp_providers(state: &AppState, payload: &Value) -> Result<Val
 }
 
 pub async fn set_acp_provider(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let cwd = project_cwd(state, project_id)?;
     let (bin, args) = acp_command(state, instance_id).await?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -728,8 +901,14 @@ pub async fn set_acp_provider(state: &AppState, payload: &Value) -> Result<Value
 }
 
 pub async fn disable_acp_provider(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
-    let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let cwd = project_cwd(state, project_id)?;
     let (bin, args) = acp_command(state, instance_id).await?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -746,7 +925,11 @@ pub async fn disable_acp_provider(state: &AppState, payload: &Value) -> Result<V
     Ok(json!({ "disabled": true }))
 }
 
-pub async fn logout_acp_registry(hub: &ProviderHub, state: &AppState, payload: &Value) -> Result<Value, String> {
+pub async fn logout_acp_registry(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
     auth_logout(hub, state, payload).await?;
     Ok(json!({ "loggedOut": true }))
 }
@@ -761,7 +944,11 @@ pub fn scan_agent_sessions(state: &AppState) -> Value {
         .db
         .projects()
         .iter()
-        .filter_map(|p| p.get("workspaceRoot").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|p| {
+            p.get("workspaceRoot")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .collect();
     let mut candidates = Vec::new();
     for (path, (sources, count, last)) in by_path {
@@ -795,9 +982,13 @@ fn pi_sessions_dir(home: &Path) -> PathBuf {
 }
 
 fn collect_claude(dir: &Path, by_path: &mut HashMap<String, (Vec<String>, u64, Option<String>)>) {
-    let Ok(projects) = std::fs::read_dir(dir) else { return };
+    let Ok(projects) = std::fs::read_dir(dir) else {
+        return;
+    };
     for project in projects.flatten() {
-        let Ok(files) = std::fs::read_dir(project.path()) else { continue };
+        let Ok(files) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
         for file in files.flatten() {
             let path = file.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -827,7 +1018,9 @@ fn collect_pi(dir: &Path, by_path: &mut HashMap<String, (Vec<String>, u64, Optio
 }
 
 fn visit_jsonl(dir: &Path, f: &mut impl FnMut(&Path)) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -841,12 +1034,17 @@ fn visit_jsonl(dir: &Path, f: &mut impl FnMut(&Path)) {
 fn transcript_cwd(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines().take(40) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         for key in ["cwd", "workspaceRoot", "directory"] {
             if let Some(cwd) = value.get(key).and_then(Value::as_str) {
                 return Some(cwd.to_string());
             }
-            if let Some(cwd) = value.pointer(&format!("/payload/{key}")).and_then(Value::as_str) {
+            if let Some(cwd) = value
+                .pointer(&format!("/payload/{key}"))
+                .and_then(Value::as_str)
+            {
                 return Some(cwd.to_string());
             }
         }
@@ -881,23 +1079,55 @@ fn bump(
 }
 
 pub fn import_agent_sessions(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let project_id = payload.get("projectId").and_then(Value::as_str).ok_or("projectId is required")?;
-    let project = state.db.project(project_id).ok_or_else(|| format!("Project '{project_id}' does not exist."))?;
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .ok_or("projectId is required")?;
+    let project = state
+        .db
+        .project(project_id)
+        .ok_or_else(|| format!("Project '{project_id}' does not exist."))?;
     let root = project
         .get("workspaceRoot")
         .and_then(Value::as_str)
         .ok_or("project workspace missing")?;
     if let Some(expected) = payload.get("expectedWorkspaceRoot").and_then(Value::as_str) {
         if expected != root {
-            return Err("Project changed directories. Scan for projects again before importing history.".into());
+            return Err(
+                "Project changed directories. Scan for projects again before importing history."
+                    .into(),
+            );
         }
     }
     let home = home_dir();
     let mut imported = 0u64;
     let mut skipped = 0u64;
-    import_from_dir(state, project_id, root, &home.join(".claude").join("projects"), "claudeAgent", &mut imported, &mut skipped);
-    import_codex(state, project_id, root, &home.join(".codex").join("sessions"), &mut imported, &mut skipped);
-    import_from_dir(state, project_id, root, &pi_sessions_dir(&home), "pi", &mut imported, &mut skipped);
+    import_from_dir(
+        state,
+        project_id,
+        root,
+        &home.join(".claude").join("projects"),
+        "claudeAgent",
+        &mut imported,
+        &mut skipped,
+    );
+    import_codex(
+        state,
+        project_id,
+        root,
+        &home.join(".codex").join("sessions"),
+        &mut imported,
+        &mut skipped,
+    );
+    import_from_dir(
+        state,
+        project_id,
+        root,
+        &pi_sessions_dir(&home),
+        "pi",
+        &mut imported,
+        &mut skipped,
+    );
     Ok(json!({ "importedCount": imported, "skippedCount": skipped }))
 }
 
@@ -988,7 +1218,11 @@ fn import_transcript(
         "lastVisitedAt": null,
         "deletedAt": null
     });
-    if state.db.create_launched_thread(&thread, &format!("import:{thread_id}"), &now, None).is_err() {
+    if state
+        .db
+        .create_launched_thread(&thread, &format!("import:{thread_id}"), &now, None)
+        .is_err()
+    {
         *skipped += 1;
         return;
     }
@@ -1010,10 +1244,14 @@ fn import_transcript(
 }
 
 fn transcript_messages(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return vec![];
+    };
     let mut out = Vec::new();
     for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         let role = value
             .get("role")
             .or_else(|| value.pointer("/message/role"))
@@ -1024,15 +1262,17 @@ fn transcript_messages(path: &Path) -> Vec<(String, String)> {
             .get("text")
             .or_else(|| value.pointer("/message/content"))
             .or_else(|| value.get("content"))
-            .and_then(|v| v.as_str().map(str::to_owned).or_else(|| {
-                v.as_array().map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("")
+            .and_then(|v| {
+                v.as_str().map(str::to_owned).or_else(|| {
+                    v.as_array().map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
                 })
-            }))
+            })
             .unwrap_or_default();
         if (role == "user" || role == "assistant") && !body.trim().is_empty() {
             out.push((role.to_string(), body));
@@ -1041,8 +1281,14 @@ fn transcript_messages(path: &Path) -> Vec<(String, String)> {
     out
 }
 
-pub async fn list_text_generator_models(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let id = payload.get("id").and_then(Value::as_str).ok_or("id is required")?;
+pub async fn list_text_generator_models(
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or("id is required")?;
     let settings = state.settings.current();
     let saved = settings.pointer(&format!("/textGenerators/{id}")).cloned();
     let config = if let Some(unsaved) = payload.get("config") {
@@ -1058,7 +1304,10 @@ pub async fn list_text_generator_models(state: &AppState, payload: &Value) -> Re
     } else {
         saved.ok_or("That text generator no longer exists.")?
     };
-    let kind = config.get("kind").and_then(Value::as_str).unwrap_or("openaiCompatible");
+    let kind = config
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("openaiCompatible");
     let base = config
         .get("baseUrl")
         .and_then(Value::as_str)
@@ -1076,7 +1325,12 @@ pub async fn list_text_generator_models(state: &AppState, payload: &Value) -> Re
     }
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let mut models = Vec::new();
-    for entry in parsed.get("data").and_then(Value::as_array).into_iter().flatten() {
+    for entry in parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         if let Some(id) = entry.get("id").and_then(Value::as_str) {
             let name = entry
                 .get("display_name")
@@ -1091,7 +1345,11 @@ pub async fn list_text_generator_models(state: &AppState, payload: &Value) -> Re
             .get("model")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| models.first().and_then(|m| m.get("id")?.as_str().map(str::to_owned)))
+            .or_else(|| {
+                models
+                    .first()
+                    .and_then(|m| m.get("id")?.as_str().map(str::to_owned))
+            })
             .ok_or("lists no models to test with.")?;
         return Ok(json!({ "models": models, "testedModel": model }));
     }
@@ -1121,7 +1379,11 @@ async fn anthropic_models(url: &str, key: &str) -> Result<(u16, String), String>
     Ok((code.trim().parse().unwrap_or(0), body.to_string()))
 }
 
-pub async fn update_provider(hub: &ProviderHub, state: &AppState, payload: &Value) -> Result<Value, String> {
+pub async fn update_provider(
+    hub: &ProviderHub,
+    state: &AppState,
+    payload: &Value,
+) -> Result<Value, String> {
     let instance_id = payload
         .get("instanceId")
         .and_then(Value::as_str)
@@ -1132,7 +1394,10 @@ pub async fn update_provider(hub: &ProviderHub, state: &AppState, payload: &Valu
 }
 
 pub fn runtime_mode_limits(state: &AppState, payload: &Value) -> Value {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let driver = super::turn::driver_for_instance(state, instance_id);
     let mut limits = Vec::new();
@@ -1156,7 +1421,10 @@ pub async fn consume_reset_credit(state: &AppState, payload: &Value) -> Result<V
     if payload.get("sourceId").is_some() {
         return Ok(json!({ "outcome": "noCredit" }));
     }
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let driver = super::turn::driver_for_instance(state, instance_id);
     if driver != "codex" && driver != "claudeAgent" {
         return Err(setup_error(
@@ -1247,12 +1515,18 @@ async fn read_jsonrpc_id(
 }
 
 pub fn upload_feedback(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let thread = state
         .db
         .thread_payload(thread_id)
         .ok_or_else(|| "No provider session has run in this thread yet.".to_string())?;
-    if thread.get("activeProviderThreadId").map(|v| v.is_null()).unwrap_or(true)
+    if thread
+        .get("activeProviderThreadId")
+        .map(|v| v.is_null())
+        .unwrap_or(true)
         && state.db.native_thread_id(thread_id).is_none()
     {
         return Err("No provider session has run in this thread yet.".into());
@@ -1263,13 +1537,18 @@ pub fn upload_feedback(state: &AppState, payload: &Value) -> Result<Value, Strin
         .map(|id| super::turn::driver_for_instance(state, id))
         .unwrap_or_default();
     if driver != "cursor" {
-        return Err(format!("Provider '{driver}' does not support feedback uploads."));
+        return Err(format!(
+            "Provider '{driver}' does not support feedback uploads."
+        ));
     }
     Ok(json!({ "feedbackId": uuid::Uuid::new_v4().to_string() }))
 }
 
 pub fn mcp_sign_in_start(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let server = payload.get("server").and_then(Value::as_str).unwrap_or("");
     if state.db.thread_payload(thread_id).is_none() {
         return Err(format!("Couldn't start the sign-in to {server}."));
@@ -1289,8 +1568,14 @@ pub fn mcp_sign_in_start(state: &AppState, payload: &Value) -> Result<Value, Str
 }
 
 pub fn mcp_sign_in_complete(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
-    let callback = payload.get("callbackUrl").and_then(Value::as_str).unwrap_or("");
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let callback = payload
+        .get("callbackUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if state.db.thread_payload(thread_id).is_none() {
         return Err("Couldn't complete the sign-in.".into());
     }
@@ -1301,7 +1586,10 @@ pub fn mcp_sign_in_complete(state: &AppState, payload: &Value) -> Result<Value, 
 }
 
 pub fn chatgpt_reconnect(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("codex");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("codex");
     let home = std::env::var("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home_dir().join(".codex"));
@@ -1315,7 +1603,13 @@ pub fn chatgpt_reconnect(state: &AppState, payload: &Value) -> Result<Value, Str
         .or_else(|| parsed.get("client_id"))
         .and_then(Value::as_str)
         .filter(|id| id.starts_with("oaiapp_"))
-        .ok_or_else(|| setup_error(instance_id, "chatgpt-reconnect", "No ChatGPT profile is stored for this instance."))?;
+        .ok_or_else(|| {
+            setup_error(
+                instance_id,
+                "chatgpt-reconnect",
+                "No ChatGPT profile is stored for this instance.",
+            )
+        })?;
     let _ = state;
     let mut profile = json!({ "clientId": client_id });
     if let Some(email) = parsed.pointer("/tokens/email").cloned() {
@@ -1325,12 +1619,16 @@ pub fn chatgpt_reconnect(state: &AppState, payload: &Value) -> Result<Value, Str
 }
 
 pub fn chatgpt_import(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload.get("instanceId").and_then(Value::as_str).unwrap_or("codex");
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or("codex");
     let profile = payload.get("profile").cloned().unwrap_or(Value::Null);
     let home = state.t3_home.join("codex-profiles").join(instance_id);
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     // Persist the transferred profile without writing token values to logs.
-    std::fs::write(home.join("imported-profile.json"), profile.to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(home.join("imported-profile.json"), profile.to_string())
+        .map_err(|e| e.to_string())?;
     Ok(idle_auth(instance_id))
 }
 

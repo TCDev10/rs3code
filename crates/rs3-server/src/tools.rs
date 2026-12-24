@@ -6,11 +6,20 @@ use std::path::{Path, PathBuf};
 
 pub fn list_tools(settings: &Value, providers: &[Value], input: &Value) -> Value {
     let project_id = input.get("projectId").and_then(Value::as_str);
-    let mcp_servers = settings.get("mcpServers").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mcp_servers = settings
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let disabled_skills: Vec<String> = settings
         .get("disabledSkills")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     let project_overrides = project_id.and_then(|id| {
         settings
@@ -21,8 +30,13 @@ pub fn list_tools(settings: &Value, providers: &[Value], input: &Value) -> Value
         .iter()
         .map(|(name, server)| {
             let transport = server.get("transport").cloned().unwrap_or(json!({}));
-            let own = project_overrides.map(|o| o.contains_key(name)).unwrap_or(false)
-                && project_overrides.and_then(|o| o.get(name)).and_then(|s| s.get("transport")).is_some();
+            let own = project_overrides
+                .map(|o| o.contains_key(name))
+                .unwrap_or(false)
+                && project_overrides
+                    .and_then(|o| o.get(name))
+                    .and_then(|s| s.get("transport"))
+                    .is_some();
             json!({
                 "name": name,
                 "summary": transport_summary(&transport),
@@ -35,7 +49,11 @@ pub fn list_tools(settings: &Value, providers: &[Value], input: &Value) -> Value
     servers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let mut skills: HashMap<String, Value> = HashMap::new();
     for provider in providers {
-        let instance = provider.get("instanceId").and_then(Value::as_str).unwrap_or("").to_string();
+        let instance = provider
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if instance.is_empty() {
             continue;
         }
@@ -70,7 +88,9 @@ pub fn list_tools(settings: &Value, providers: &[Value], input: &Value) -> Value
         .into_values()
         .map(|mut skill| {
             let name = skill["name"].as_str().unwrap_or("").to_string();
-            let disabled = disabled_skills.iter().any(|s| s.eq_ignore_ascii_case(&name));
+            let disabled = disabled_skills
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&name));
             skill["settingsEnabled"] = json!(!disabled);
             skill["enabled"] = json!(!disabled);
             skill
@@ -110,7 +130,9 @@ pub fn agent_mcp_servers() -> Value {
         (
             "Antigravity",
             "antigravity",
-            home.join(".gemini").join("antigravity").join("mcp_config.json"),
+            home.join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
             ConfigKind::Json,
         ),
         (
@@ -122,7 +144,9 @@ pub fn agent_mcp_servers() -> Value {
     ];
     let mut merged: BTreeMap<String, Value> = BTreeMap::new();
     for (agent, driver, path, kind) in files {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         let found = match kind {
             ConfigKind::Claude => parse_claude(&text),
             ConfigKind::Codex => parse_codex(&text),
@@ -176,7 +200,9 @@ fn tilde(home: &Path, path: &Path) -> String {
     let path_s = path.to_string_lossy();
     if path_s == home_s {
         "~".into()
-    } else if let Some(rest) = path_s.strip_prefix(&format!("{home_s}{}", std::path::MAIN_SEPARATOR)) {
+    } else if let Some(rest) =
+        path_s.strip_prefix(&format!("{home_s}{}", std::path::MAIN_SEPARATOR))
+    {
         format!("~/{rest}").replace('\\', "/")
     } else if let Some(rest) = path_s.strip_prefix(&format!("{home_s}/")) {
         format!("~/{rest}")
@@ -187,23 +213,35 @@ fn tilde(home: &Path, path: &Path) -> String {
 
 fn transport_summary(transport: &Value) -> String {
     if transport.get("type").and_then(Value::as_str) == Some("stdio") {
-        let mut parts = vec![transport.get("command").and_then(Value::as_str).unwrap_or("").to_string()];
+        let mut parts = vec![transport
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()];
         if let Some(args) = transport.get("args").and_then(Value::as_array) {
             parts.extend(args.iter().filter_map(Value::as_str).map(str::to_owned));
         }
         parts.join(" ")
     } else {
-        transport.get("url").and_then(Value::as_str).unwrap_or("").to_string()
+        transport
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     }
 }
 
 fn parse_mcp_json(text: &str) -> Vec<Value> {
-    let Ok(file) = serde_json::from_str::<Value>(&strip_jsonc(text)) else { return Vec::new() };
+    let Ok(file) = serde_json::from_str::<Value>(&strip_jsonc(text)) else {
+        return Vec::new();
+    };
     json_servers(file.get("mcpServers"), None)
 }
 
 fn parse_claude(text: &str) -> Vec<Value> {
-    let Ok(file) = serde_json::from_str::<Value>(&strip_jsonc(text)) else { return Vec::new() };
+    let Ok(file) = serde_json::from_str::<Value>(&strip_jsonc(text)) else {
+        return Vec::new();
+    };
     let mut out = json_servers(file.get("mcpServers"), None);
     if let Some(projects) = file.get("projects").and_then(Value::as_object) {
         for (folder, project) in projects {
@@ -240,7 +278,9 @@ fn parse_codex(text: &str) -> Vec<Value> {
             }
             continue;
         }
-        let Some((_, fields)) = current.as_mut() else { continue };
+        let Some((_, fields)) = current.as_mut() else {
+            continue;
+        };
         if let Some((key, value)) = line.split_once('=') {
             fields.insert(key.trim().to_string(), parse_toml_value(value.trim()));
         }
@@ -259,14 +299,19 @@ fn parse_toml_value(raw: &str) -> Value {
         json!(true)
     } else if trimmed.eq_ignore_ascii_case("false") {
         json!(false)
-    } else if (trimmed.starts_with('"') && trimmed.ends_with('"')) || (trimmed.starts_with('\'') && trimmed.ends_with('\'')) {
+    } else if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    {
         json!(trimmed[1..trimmed.len() - 1].to_string())
     } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
         let inner = &trimmed[1..trimmed.len() - 1];
-        json!(inner.split(',').filter_map(|part| {
-            let v = parse_toml_value(part.trim());
-            v.as_str().map(|s| json!(s)).or(Some(v))
-        }).collect::<Vec<_>>())
+        json!(inner
+            .split(',')
+            .filter_map(|part| {
+                let v = parse_toml_value(part.trim());
+                v.as_str().map(|s| json!(s)).or(Some(v))
+            })
+            .collect::<Vec<_>>())
     } else {
         json!(trimmed)
     }
@@ -285,7 +330,9 @@ fn codex_server(name: &str, fields: &Map<String, Value>) -> Option<Value> {
         }));
     }
     let url = fields.get("url").and_then(Value::as_str)?;
-    let headers = redact_map(fields.get("http_headers"), &mut values_to_enter, |n| format!("{n} header"));
+    let headers = redact_map(fields.get("http_headers"), &mut values_to_enter, |n| {
+        format!("{n} header")
+    });
     Some(json!({
         "name": name,
         "transport": { "type": "http", "url": url, "headers": headers },
@@ -295,8 +342,12 @@ fn codex_server(name: &str, fields: &Map<String, Value>) -> Option<Value> {
 }
 
 fn json_servers(servers: Option<&Value>, project: Option<&str>) -> Vec<Value> {
-    let Some(obj) = servers.and_then(Value::as_object) else { return Vec::new() };
-    obj.iter().filter_map(|(name, entry)| json_entry(name, entry, project)).collect()
+    let Some(obj) = servers.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    obj.iter()
+        .filter_map(|(name, entry)| json_entry(name, entry, project))
+        .collect()
 }
 
 fn json_entry(name: &str, entry: &Value, project: Option<&str>) -> Option<Value> {
@@ -307,7 +358,16 @@ fn json_entry(name: &str, entry: &Value, project: Option<&str>) -> Option<Value>
         .filter(|k| {
             !matches!(
                 k.as_str(),
-                "type" | "command" | "args" | "env" | "url" | "serverUrl" | "httpUrl" | "headers" | "disabled" | "enabled"
+                "type"
+                    | "command"
+                    | "args"
+                    | "env"
+                    | "url"
+                    | "serverUrl"
+                    | "httpUrl"
+                    | "headers"
+                    | "disabled"
+                    | "enabled"
             )
         })
         .map(String::as_str)
@@ -337,7 +397,9 @@ fn json_entry(name: &str, entry: &Value, project: Option<&str>) -> Option<Value>
         .or_else(|| obj.get("serverUrl"))
         .or_else(|| obj.get("httpUrl"))
         .and_then(Value::as_str)?;
-    let headers = redact_map(obj.get("headers"), &mut values_to_enter, |n| format!("{n} header"));
+    let headers = redact_map(obj.get("headers"), &mut values_to_enter, |n| {
+        format!("{n} header")
+    });
     Some(json!({
         "name": name,
         "transport": { "type": "http", "url": url, "headers": headers },
@@ -346,8 +408,14 @@ fn json_entry(name: &str, entry: &Value, project: Option<&str>) -> Option<Value>
     }))
 }
 
-fn redact_map(value: Option<&Value>, values_to_enter: &mut Vec<String>, label: impl Fn(&str) -> String) -> Value {
-    let Some(obj) = value.and_then(Value::as_object) else { return json!([]) };
+fn redact_map(
+    value: Option<&Value>,
+    values_to_enter: &mut Vec<String>,
+    label: impl Fn(&str) -> String,
+) -> Value {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return json!([]);
+    };
     let mut out = Vec::new();
     for (name, raw) in obj {
         let Some(text) = raw.as_str() else { continue };
@@ -367,9 +435,16 @@ fn is_plain_reference(value: &str) -> bool {
         .or_else(|| value.strip_prefix("Basic "))
         .or_else(|| value.strip_prefix("Token "))
         .unwrap_or(value);
-    let Some(inner) = rest.strip_prefix("${").and_then(|s| s.strip_suffix('}')) else { return false };
+    let Some(inner) = rest.strip_prefix("${").and_then(|s| s.strip_suffix('}')) else {
+        return false;
+    };
     let name = inner.strip_prefix("env:").unwrap_or(inner);
-    !name.is_empty() && name.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -377,7 +452,10 @@ fn server_key(server: &Value) -> String {
     format!(
         "{}|{}|{}",
         server.get("name").and_then(Value::as_str).unwrap_or(""),
-        server.pointer("/transport/type").and_then(Value::as_str).unwrap_or(""),
+        server
+            .pointer("/transport/type")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
         server
             .pointer("/transport/command")
             .or_else(|| server.pointer("/transport/url"))
@@ -442,7 +520,9 @@ mod tests {
 
     #[test]
     fn redacts_written_mcp_env_values() {
-        let servers = parse_mcp_json(r#"{ "mcpServers": { "x": { "command": "run", "env": { "TOKEN": "secret-value", "REF": "${TOKEN}" } } } }"#);
+        let servers = parse_mcp_json(
+            r#"{ "mcpServers": { "x": { "command": "run", "env": { "TOKEN": "secret-value", "REF": "${TOKEN}" } } } }"#,
+        );
         let encoded = serde_json::to_string(&servers).unwrap();
         assert!(!encoded.contains("secret-value"));
         assert!(encoded.contains("${TOKEN}"));

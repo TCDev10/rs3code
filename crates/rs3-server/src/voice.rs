@@ -114,14 +114,16 @@ fn selected_model(state: &AppState) -> Value {
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_MODEL_ID)
         .to_string();
-    model_by_id(&id).or_else(|| model_by_id(DEFAULT_MODEL_ID)).unwrap_or(json!({
-        "id": DEFAULT_MODEL_ID,
-        "name": "Parakeet Unified English 0.6B",
-        "size": 0,
-        "supportsStreaming": true,
-        "supportsTranslation": false,
-        "languages": ["en"]
-    }))
+    model_by_id(&id)
+        .or_else(|| model_by_id(DEFAULT_MODEL_ID))
+        .unwrap_or(json!({
+            "id": DEFAULT_MODEL_ID,
+            "name": "Parakeet Unified English 0.6B",
+            "size": 0,
+            "supportsStreaming": true,
+            "supportsTranslation": false,
+            "languages": ["en"]
+        }))
 }
 
 fn platform_supported() -> bool {
@@ -200,7 +202,11 @@ pub async fn http(
         ("GET", "/api/voice/status") => json_response(StatusCode::OK, status(&state)),
         ("GET", "/api/voice/models") => json_response(
             StatusCode::OK,
-            models(&state, query.get("benchmarks").map(String::as_str) == Some("1"), true),
+            models(
+                &state,
+                query.get("benchmarks").map(String::as_str) == Some("1"),
+                true,
+            ),
         ),
         ("POST", "/api/voice/models/prepare") => {
             *state.voice.loaded.lock().unwrap() = model_ready(&state, &selected_model(&state));
@@ -248,7 +254,9 @@ pub async fn http(
         ("POST", "/api/voice/acceleration") => {
             if let Ok(v) = serde_json::from_slice::<Value>(&body) {
                 if let Some(acc) = v.get("acceleration") {
-                    state.settings.apply_patch(&json!({ "speechAcceleration": acc }));
+                    state
+                        .settings
+                        .apply_patch(&json!({ "speechAcceleration": acc }));
                 }
             }
             json_response(StatusCode::OK, status(&state))
@@ -282,7 +290,13 @@ pub async fn http(
             let provider = p
                 .trim_start_matches("/api/voice/cloud/")
                 .trim_end_matches("/transcribe");
-            transcribe_cloud(&state, provider, query.get("model").map(String::as_str), &body).await
+            transcribe_cloud(
+                &state,
+                provider,
+                query.get("model").map(String::as_str),
+                &body,
+            )
+            .await
         }
         ("GET", p) if p.starts_with("/api/voice/synthesis/") && p.ends_with("/models") => {
             let provider = p
@@ -422,7 +436,11 @@ async fn download_asr(state: &AppState, body: &Bytes) -> Response {
 }
 
 async fn download_file(state: &AppState, model: &Value, synth: bool) -> Result<(), String> {
-    let id = model.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let id = model
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let dest = if synth {
         synth_path(state, model)
     } else {
@@ -449,7 +467,10 @@ async fn download_file(state: &AppState, model: &Value, synth: bool) -> Result<(
         format!(
             "https://huggingface.co/{}/resolve/{}/{}",
             model.get("id").and_then(Value::as_str).unwrap_or(""),
-            model.get("revision").and_then(Value::as_str).unwrap_or("main"),
+            model
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("main"),
             model.get("filename").and_then(Value::as_str).unwrap_or("")
         )
     };
@@ -457,7 +478,10 @@ async fn download_file(state: &AppState, model: &Value, synth: bool) -> Result<(
     let mut response = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         state.voice.downloads.lock().unwrap().remove(&id);
-        return Err(format!("Speech model download failed: status {}.", response.status()));
+        return Err(format!(
+            "Speech model download failed: status {}.",
+            response.status()
+        ));
     }
     let tmp = dest.with_extension("part");
     let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
@@ -562,7 +586,9 @@ fn walk_files(root: &Path, depth: usize) -> Vec<PathBuf> {
         if depth == 0 || out.len() > 5000 {
             return;
         }
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in rd.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -639,7 +665,10 @@ fn transcribe_local(state: &AppState, body: &Bytes) -> Response {
     *state.voice.transcribing.lock().unwrap() =
         state.voice.transcribing.lock().unwrap().saturating_sub(1);
     match text {
-        Ok(text) => json_response(StatusCode::OK, json!({ "text": finalize_transcript(&text, &options) })),
+        Ok(text) => json_response(
+            StatusCode::OK,
+            json!({ "text": finalize_transcript(&text, &options) }),
+        ),
         Err(_) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "error": "internal_error" }),
@@ -649,7 +678,11 @@ fn transcribe_local(state: &AppState, body: &Bytes) -> Response {
 
 fn finalize_transcript(text: &str, options: &Value) -> String {
     let mut out = text.trim().to_string();
-    if options.get("speechRemoveFillerWords").and_then(Value::as_bool) != Some(false) {
+    if options
+        .get("speechRemoveFillerWords")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
         for filler in [" um ", " uh ", " erm "] {
             out = format!(" {out} ").replace(filler, " ").trim().to_string();
         }
@@ -657,7 +690,12 @@ fn finalize_transcript(text: &str, options: &Value) -> String {
     out
 }
 
-fn transcribe_pcm(state: &AppState, model: &Value, pcm: &[u8], options: &Value) -> Result<String, String> {
+fn transcribe_pcm(
+    state: &AppState,
+    model: &Value,
+    pcm: &[u8],
+    options: &Value,
+) -> Result<String, String> {
     let wav = f32_pcm_to_wav(pcm);
     let dir = std::env::temp_dir().join(format!("rs3-speech-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -674,7 +712,13 @@ fn transcribe_pcm(state: &AppState, model: &Value, pcm: &[u8], options: &Value) 
     }
     if let Some(cli) = which_cli(&["whisper-cli", "whisper", "main"]) {
         let output = std::process::Command::new(cli)
-            .args(["-m", model_path.to_str().unwrap_or(""), "-f", wav_path.to_str().unwrap_or(""), "-nt"])
+            .args([
+                "-m",
+                model_path.to_str().unwrap_or(""),
+                "-f",
+                wav_path.to_str().unwrap_or(""),
+                "-nt",
+            ])
             .output()
             .map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&dir);
@@ -772,7 +816,11 @@ fn post_process(body: &Bytes) -> Value {
     }
     let options = input.get("options").cloned().unwrap_or(json!({}));
     let mut text = transcript.clone();
-    if options.get("speechRemoveFillerWords").and_then(Value::as_bool) != Some(false) {
+    if options
+        .get("speechRemoveFillerWords")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
         text = remove_filler_words(&text, options.get("speechLanguage").and_then(Value::as_str));
     }
     text = apply_speech_aliases(&text, options.get("speechCustomWords"));
@@ -819,7 +867,9 @@ fn apply_speech_aliases(text: &str, words: Option<&Value>) -> String {
             continue;
         };
         for alias in aliases {
-            let Some(alias) = alias.as_str() else { continue };
+            let Some(alias) = alias.as_str() else {
+                continue;
+            };
             if alias.is_empty() {
                 continue;
             }
@@ -927,7 +977,10 @@ async fn transcribe_cloud(
     let wav = f32_pcm_to_wav(&pcm);
     match cloud_transcribe_request(provider, &key, model, &wav, &options).await {
         Ok(text) => json_response(StatusCode::OK, json!({ "text": text })),
-        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "internal_error" })),
+        Err(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "internal_error" }),
+        ),
     }
 }
 
@@ -1038,7 +1091,8 @@ fn is_openrouter_callback(value: &str) -> bool {
     };
     url.path() == "/api/voice/cloud/openrouter/callback"
         && url.username().is_empty()
-        && (url.scheme() == "https" || (url.scheme() == "http" && url.host_str() == Some("localhost")))
+        && (url.scheme() == "https"
+            || (url.scheme() == "http" && url.host_str() == Some("localhost")))
 }
 
 async fn openrouter_finish(state: &AppState, body: &Bytes) -> Response {
@@ -1054,7 +1108,11 @@ async fn openrouter_finish(state: &AppState, body: &Bytes) -> Response {
     }
 }
 
-async fn exchange_openrouter(state: &AppState, state_token: &str, code: &str) -> Result<(), String> {
+async fn exchange_openrouter(
+    state: &AppState,
+    state_token: &str,
+    code: &str,
+) -> Result<(), String> {
     let entry = {
         let mut store = state.voice.openrouter.lock().unwrap();
         store.pending.remove(state_token)
@@ -1084,7 +1142,10 @@ async fn exchange_openrouter(state: &AppState, state_token: &str, code: &str) ->
         record_outcome(state, state_token, "unavailable");
         return Err("unavailable".into());
     }
-    let payload: Value = response.json().await.map_err(|_| "unavailable".to_string())?;
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|_| "unavailable".to_string())?;
     let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
     if key.is_empty() {
         record_outcome(state, state_token, "unavailable");
@@ -1147,10 +1208,7 @@ async fn openrouter_callback(state: &AppState, query: &HashMap<String, String>) 
     }
     match exchange_openrouter(state, &state_token, &code).await {
         Ok(()) => openrouter_page(true, "You can return to T3 Code."),
-        Err(_) => openrouter_page(
-            false,
-            "Return to T3 Code and sign in again.",
-        ),
+        Err(_) => openrouter_page(false, "Return to T3 Code and sign in again."),
     }
 }
 
@@ -1164,7 +1222,11 @@ fn openrouter_page(signed_in: bool, detail: &str) -> Response {
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>T3 Code</title></head><body><main><h1>{title}</h1><p>{detail}</p></main></body></html>"
     );
     let mut res = (
-        if signed_in { StatusCode::OK } else { StatusCode::BAD_REQUEST },
+        if signed_in {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        },
         html,
     )
         .into_response();
@@ -1259,7 +1321,10 @@ fn synth_dir(state: &AppState) -> PathBuf {
 }
 
 fn synth_path(state: &AppState, model: &Value) -> PathBuf {
-    let filename = model.get("filename").and_then(Value::as_str).unwrap_or("model.gguf");
+    let filename = model
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("model.gguf");
     let base = Path::new(filename)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1329,7 +1394,11 @@ async fn cloud_synth_catalog(state: &AppState, provider: &str) -> Response {
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter_map(|v| v.get("voice_id").and_then(Value::as_str).map(str::to_string))
+                        .filter_map(|v| {
+                            v.get("voice_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
                         .collect::<Vec<_>>();
                     json!({
                         "defaultModel": "grok-tts",
@@ -1376,7 +1445,11 @@ async fn cloud_synth_catalog(state: &AppState, provider: &str) -> Response {
                         .unwrap_or_default();
                     let voice_ids: Vec<String> = voices
                         .iter()
-                        .filter_map(|v| v.get("voice_id").and_then(Value::as_str).map(str::to_string))
+                        .filter_map(|v| {
+                            v.get("voice_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
                         .collect();
                     json!({
                         "defaultModel": "eleven_multilingual_v2",
@@ -1469,10 +1542,12 @@ async fn start_synthesis(state: &AppState, provider: &str, body: &Bytes) -> Resp
             Ok(bytes) => bytes,
             Err(reason) => return synthesis_error("local", &reason),
         },
-        "xai" | "openrouter" | "elevenlabs" => match synthesize_cloud(state, provider, &request).await {
-            Ok(bytes) => bytes,
-            Err(reason) => return synthesis_error(provider, &reason),
-        },
+        "xai" | "openrouter" | "elevenlabs" => {
+            match synthesize_cloud(state, provider, &request).await {
+                Ok(bytes) => bytes,
+                Err(reason) => return synthesis_error(provider, &reason),
+            }
+        }
         _ => return synthesis_error(provider, "unavailable"),
     };
     let token = uuid::Uuid::new_v4().to_string();
@@ -1504,7 +1579,11 @@ fn synthesize_local(state: &AppState, request: &Value) -> Result<Vec<u8>, String
     os_tts_mp3(text)
 }
 
-async fn synthesize_cloud(state: &AppState, provider: &str, request: &Value) -> Result<Vec<u8>, String> {
+async fn synthesize_cloud(
+    state: &AppState,
+    provider: &str,
+    request: &Value,
+) -> Result<Vec<u8>, String> {
     let key = cloud_key(state, provider).ok_or_else(|| "missing-key".to_string())?;
     let text = request.get("text").and_then(Value::as_str).unwrap_or("");
     let voice = request.get("voice").and_then(Value::as_str).unwrap_or("");
@@ -1515,7 +1594,9 @@ async fn synthesize_cloud(state: &AppState, provider: &str, request: &Value) -> 
         "xai" => client
             .post("https://api.x.ai/v1/tts")
             .bearer_auth(&key)
-            .json(&json!({ "text": text, "voice_id": if voice.is_empty() { "eve" } else { voice } }))
+            .json(
+                &json!({ "text": text, "voice_id": if voice.is_empty() { "eve" } else { voice } }),
+            )
             .send()
             .await,
         "elevenlabs" => {
@@ -1536,17 +1617,19 @@ async fn synthesize_cloud(state: &AppState, provider: &str, request: &Value) -> 
                 .send()
                 .await
         }
-        _ => client
-            .post("https://openrouter.ai/api/v1/audio/speech")
-            .bearer_auth(&key)
-            .json(&json!({
-                "model": if model.is_empty() { "qwen/qwen-audio-3.0-tts-flash" } else { model },
-                "input": text,
-                "voice": voice,
-                "speed": speed
-            }))
-            .send()
-            .await,
+        _ => {
+            client
+                .post("https://openrouter.ai/api/v1/audio/speech")
+                .bearer_auth(&key)
+                .json(&json!({
+                    "model": if model.is_empty() { "qwen/qwen-audio-3.0-tts-flash" } else { model },
+                    "input": text,
+                    "voice": voice,
+                    "speed": speed
+                }))
+                .send()
+                .await
+        }
     }
     .map_err(|_| "unavailable".to_string())?;
     if response.status() == 401 || response.status() == 403 {
@@ -1558,7 +1641,11 @@ async fn synthesize_cloud(state: &AppState, provider: &str, request: &Value) -> 
     if !response.status().is_success() {
         return Err("unavailable".into());
     }
-    Ok(response.bytes().await.map_err(|_| "unavailable".to_string())?.to_vec())
+    Ok(response
+        .bytes()
+        .await
+        .map_err(|_| "unavailable".to_string())?
+        .to_vec())
 }
 
 fn os_tts_mp3(text: &str) -> Result<Vec<u8>, String> {
@@ -1622,13 +1709,20 @@ fn estimate_words(text: &str, start: f64, duration: f64) -> Vec<Value> {
     if words.is_empty() {
         return Vec::new();
     }
-    let slice = if duration <= start { 0.2 } else { (duration - start) / words.len() as f64 };
+    let slice = if duration <= start {
+        0.2
+    } else {
+        (duration - start) / words.len() as f64
+    };
     let mut offset = 0usize;
     words
         .into_iter()
         .enumerate()
         .map(|(i, word)| {
-            let start_i = text[offset..].find(word).map(|n| offset + n).unwrap_or(offset);
+            let start_i = text[offset..]
+                .find(word)
+                .map(|n| offset + n)
+                .unwrap_or(offset);
             offset = start_i + word.len();
             json!({
                 "start": start_i,
@@ -1689,7 +1783,11 @@ pub async fn synthesis_audio(
 
 fn speak_math(body: &Bytes) -> Value {
     let v: Value = serde_json::from_slice(body).unwrap_or(json!({}));
-    let formulas = v.get("formulas").and_then(Value::as_array).cloned().unwrap_or_default();
+    let formulas = v
+        .get("formulas")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let language = v.get("language").and_then(Value::as_str).unwrap_or("en");
     if let Some(words) = speak_math_with_node(&formulas, language) {
         return json!({ "words": words });
@@ -1726,7 +1824,13 @@ const sre = req('speech-rule-engine');
     let payload = json!({ "formulas": formulas, "language": language }).to_string();
     let mut dirs = vec![std::env::current_dir().ok()];
     if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        dirs.push(Some(PathBuf::from(manifest).join("..").join("..").join("apps").join("server")));
+        dirs.push(Some(
+            PathBuf::from(manifest)
+                .join("..")
+                .join("..")
+                .join("apps")
+                .join("server"),
+        ));
     }
     dirs.push(Some(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1852,7 +1956,9 @@ async fn run_voice_socket(state: Arc<AppState>, socket: WebSocket) {
                         let text = finalize_transcript(&text, &options);
                         let _ = sink
                             .send(Message::Text(
-                                json!({ "type": "finished", "text": text }).to_string().into(),
+                                json!({ "type": "finished", "text": text })
+                                    .to_string()
+                                    .into(),
                             ))
                             .await;
                         break;

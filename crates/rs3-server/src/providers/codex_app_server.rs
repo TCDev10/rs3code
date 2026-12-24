@@ -266,7 +266,8 @@ impl Actor {
             return;
         }
         if let Some(run_id) = run["id"].as_str() {
-            let _ = crate::orchestration_checkpoints::capture(&self.state, &self.thread, run_id, true);
+            let _ =
+                crate::orchestration_checkpoints::capture(&self.state, &self.thread, run_id, true);
         }
         self.publish_current();
         let state = self.state.clone();

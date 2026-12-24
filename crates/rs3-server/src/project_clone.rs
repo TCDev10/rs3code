@@ -26,7 +26,10 @@ fn clamp(text: &str, max: usize) -> String {
     if text.len() <= max {
         text.to_string()
     } else {
-        format!("{}…", text.chars().take(max.saturating_sub(1)).collect::<String>())
+        format!(
+            "{}…",
+            text.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
     }
 }
 
@@ -60,7 +63,10 @@ pub fn parse_clone_progress(line: &str) -> Option<(String, Option<i64>, Option<S
 
 fn list_snapshots(state: &AppState) -> Value {
     let clones = state.git.clones.lock().unwrap();
-    json!(clones.values().map(|c| c.snapshot.clone()).collect::<Vec<_>>())
+    json!(clones
+        .values()
+        .map(|c| c.snapshot.clone())
+        .collect::<Vec<_>>())
 }
 
 fn publish(state: &AppState) {
@@ -68,7 +74,11 @@ fn publish(state: &AppState) {
 }
 
 fn bump(snapshot: &mut Value) {
-    let seq = snapshot.get("sequence").and_then(Value::as_u64).unwrap_or(0) + 1;
+    let seq = snapshot
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1;
     snapshot["sequence"] = json!(seq);
 }
 
@@ -77,8 +87,14 @@ pub fn snapshots(state: &AppState) -> Value {
 }
 
 pub fn start(state: &Arc<AppState>, payload: &Value) -> Result<Value, String> {
-    let project_id = payload.get("projectId").and_then(Value::as_str).ok_or("projectId is required")?;
-    let title = payload.get("title").and_then(Value::as_str).unwrap_or("Cloned project");
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .ok_or("projectId is required")?;
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Cloned project");
     let created_at = payload
         .get("createdAt")
         .and_then(Value::as_str)
@@ -142,7 +158,16 @@ pub fn start(state: &Arc<AppState>, payload: &Value) -> Result<Value, String> {
         },
     );
     publish(state);
-    launch(state.clone(), project_id.to_string(), prepared, cancel, payload.get("subdirectory").and_then(Value::as_str).map(str::to_owned));
+    launch(
+        state.clone(),
+        project_id.to_string(),
+        prepared,
+        cancel,
+        payload
+            .get("subdirectory")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    );
     Ok(json!({
         "projectId": project_id,
         "cwd": dest,
@@ -164,24 +189,29 @@ fn launch(
         let state_progress = state.clone();
         let project_progress = project_id.clone();
         let mut last_pulse = now_ms();
-        let result = source_control::clone_into_cancellable(&dest, &clone_url, Some(&mut |line| {
-            if cancel.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Some((stage, percent, detail)) = parse_clone_progress(line) {
-                last_pulse = now_ms();
-                let mut clones = state_progress.git.clones.lock().unwrap();
-                if let Some(tracked) = clones.get_mut(&project_progress) {
-                    tracked.snapshot["stage"] = json!(stage);
-                    tracked.snapshot["percent"] = json!(percent);
-                    tracked.snapshot["detail"] = json!(detail.map(|d| clamp(&d, 200)));
-                    tracked.snapshot["stalled"] = json!(false);
-                    bump(&mut tracked.snapshot);
+        let result = source_control::clone_into_cancellable(
+            &dest,
+            &clone_url,
+            Some(&mut |line| {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
                 }
-                drop(clones);
-                publish(&state_progress);
-            }
-        }), Some(cancel.as_ref()));
+                if let Some((stage, percent, detail)) = parse_clone_progress(line) {
+                    last_pulse = now_ms();
+                    let mut clones = state_progress.git.clones.lock().unwrap();
+                    if let Some(tracked) = clones.get_mut(&project_progress) {
+                        tracked.snapshot["stage"] = json!(stage);
+                        tracked.snapshot["percent"] = json!(percent);
+                        tracked.snapshot["detail"] = json!(detail.map(|d| clamp(&d, 200)));
+                        tracked.snapshot["stalled"] = json!(false);
+                        bump(&mut tracked.snapshot);
+                    }
+                    drop(clones);
+                    publish(&state_progress);
+                }
+            }),
+            Some(cancel.as_ref()),
+        );
         if cancel.load(Ordering::SeqCst) {
             let _ = source_control::discard_clone(&dest);
             finish(&state, &project_id, "cancelled", None);
@@ -248,7 +278,11 @@ pub fn retry(state: &Arc<AppState>, project_id: &str) -> Result<bool, String> {
         let Some(tracked) = clones.get(project_id) else {
             return Ok(false);
         };
-        let phase = tracked.snapshot.get("phase").and_then(Value::as_str).unwrap_or("");
+        let phase = tracked
+            .snapshot
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if phase != "failed" && phase != "cancelled" {
             return Ok(false);
         }

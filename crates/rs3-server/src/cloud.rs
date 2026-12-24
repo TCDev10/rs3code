@@ -12,9 +12,8 @@ pub fn resolve(t3_home: &Path) -> Value {
     if let Ok(override_path) = std::env::var("T3CODE_CLOUDFLARED_PATH") {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {
-            return status_for_path(Path::new(trimmed), "override").unwrap_or_else(|| {
-                json!({ "status": "missing", "version": CLOUDFLARED_VERSION })
-            });
+            return status_for_path(Path::new(trimmed), "override")
+                .unwrap_or_else(|| json!({ "status": "missing", "version": CLOUDFLARED_VERSION }));
         }
     }
     let managed = managed_path(t3_home);
@@ -37,7 +36,10 @@ pub fn resolve(t3_home: &Path) -> Value {
     json!({ "status": "missing", "version": CLOUDFLARED_VERSION })
 }
 
-pub fn install_with_progress(t3_home: &Path, mut report: impl FnMut(Value)) -> Result<Value, Value> {
+pub fn install_with_progress(
+    t3_home: &Path,
+    mut report: impl FnMut(Value),
+) -> Result<Value, Value> {
     report(json!({ "type": "progress", "stage": "checking" }));
     let current = resolve(t3_home);
     if current["status"] == "available"
@@ -70,9 +72,15 @@ pub fn install_with_progress(t3_home: &Path, mut report: impl FnMut(Value)) -> R
         .map_err(|e| install_error("download_failed", &e.to_string()))?;
     report(json!({ "type": "progress", "stage": "verifying" }));
     let digest = Sha256::digest(&bytes);
-    let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     if hex != asset.sha256 {
-        return Err(install_error("invalid_checksum", "The downloaded cloudflared checksum did not match."));
+        return Err(install_error(
+            "invalid_checksum",
+            "The downloaded cloudflared checksum did not match.",
+        ));
     }
     report(json!({ "type": "progress", "stage": "installing" }));
     let dest = managed_path(t3_home);
@@ -89,7 +97,10 @@ pub fn install_with_progress(t3_home: &Path, mut report: impl FnMut(Value)) -> R
     std::fs::rename(&tmp, &dest).map_err(|e| install_error("write_failed", &e.to_string()))?;
     report(json!({ "type": "progress", "stage": "validating" }));
     let status = status_for_path(&dest, "managed").ok_or_else(|| {
-        install_error("validation_failed", "The installed cloudflared binary could not be validated.")
+        install_error(
+            "validation_failed",
+            "The installed cloudflared binary could not be validated.",
+        )
     })?;
     report(json!({ "type": "progress", "stage": "activating" }));
     report(json!({ "type": "complete", "status": status.clone() }));
@@ -132,7 +143,11 @@ fn probe_version(path: &Path) -> Option<String> {
 fn parse_version(text: &str) -> Option<String> {
     for token in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
         let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        if parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
             return Some(token.to_string());
         }
     }
@@ -142,7 +157,11 @@ fn parse_version(text: &str) -> Option<String> {
 fn version_at_least(version: &str, min: &str) -> bool {
     let parse = |v: &str| -> Option<(u32, u32, u32)> {
         let mut p = v.split('.');
-        Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+        Some((
+            p.next()?.parse().ok()?,
+            p.next()?.parse().ok()?,
+            p.next()?.parse().ok()?,
+        ))
     };
     match (parse(version), parse(min)) {
         (Some(a), Some(b)) => a >= b,
@@ -156,11 +175,19 @@ fn managed_path(t3_home: &Path) -> PathBuf {
         .join("cloudflared")
         .join(CLOUDFLARED_VERSION)
         .join(format!("{}-{}", node_platform(), node_arch()))
-        .join(if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" })
+        .join(if cfg!(windows) {
+            "cloudflared.exe"
+        } else {
+            "cloudflared"
+        })
 }
 
 fn find_on_path() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+    let name = if cfg!(windows) {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(name);
@@ -237,13 +264,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rs3-relay-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let status = resolve(&dir);
-        assert!(status["status"] == "missing" || status["status"] == "available" || status["status"] == "unsupported");
+        assert!(
+            status["status"] == "missing"
+                || status["status"] == "available"
+                || status["status"] == "unsupported"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parses_cloudflared_version() {
-        assert_eq!(parse_version("cloudflared version 2026.10.4").as_deref(), Some("2026.10.4"));
+        assert_eq!(
+            parse_version("cloudflared version 2026.10.4").as_deref(),
+            Some("2026.10.4")
+        );
         assert!(version_at_least("2026.10.4", CLOUDFLARED_MIN_VERSION));
     }
 }

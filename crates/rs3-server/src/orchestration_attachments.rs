@@ -473,10 +473,10 @@ mod tests {
             "attachments":[{"id":"thread-1-new"}],
             "context":{"records":[{"kind":"file","attachmentId":"pending-old"}]}
         });
-        remap_context(
-            &mut input,
-            &[json!({"id":"pending-old"})],
+        remap_context(&mut input, &[json!({"id":"pending-old"})]);
+        assert_eq!(
+            input["context"]["records"][0]["attachmentId"],
+            "thread-1-new"
         );
-        assert_eq!(input["context"]["records"][0]["attachmentId"], "thread-1-new");
     }
 }

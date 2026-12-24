@@ -120,9 +120,8 @@ fn project_repo(state: &AppState, project_id: &str) -> Result<ProjectRepo, Strin
         .get("workspaceRoot")
         .and_then(Value::as_str)
         .ok_or_else(|| "project has no workspace root".to_string())?;
-    let identity = identity_for_cwd(root).ok_or_else(|| {
-        format!("{root} is not a checkout of a hosted repository.")
-    })?;
+    let identity = identity_for_cwd(root)
+        .ok_or_else(|| format!("{root} is not a checkout of a hosted repository."))?;
     Ok(ProjectRepo { project, identity })
 }
 
@@ -156,7 +155,11 @@ fn gh_pr_json(repo: &str, number: u64, fields: &str) -> Result<Value, String> {
 }
 
 fn map_state(pr: &Value) -> &'static str {
-    if pr.get("mergedAt").and_then(Value::as_str).filter(|s| !s.is_empty()).is_some()
+    if pr
+        .get("mergedAt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_some()
         || pr.get("state").and_then(Value::as_str) == Some("MERGED")
     {
         "merged"
@@ -179,7 +182,11 @@ fn map_mergeability(pr: &Value) -> &'static str {
 }
 
 fn map_review_decision(pr: &Value) -> Option<&'static str> {
-    match pr.get("reviewDecision").and_then(Value::as_str).unwrap_or("") {
+    match pr
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+    {
         "APPROVED" => Some("approved"),
         "CHANGES_REQUESTED" => Some("changes-requested"),
         "REVIEW_REQUIRED" => Some("review-required"),
@@ -201,11 +208,16 @@ fn map_checks_state(pr: &Value) -> Option<&'static str> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_uppercase();
-        if matches!(state.as_str(), "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED")
-        {
+        if matches!(
+            state.as_str(),
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
+        ) {
             return Some("failing");
         }
-        if matches!(state.as_str(), "PENDING" | "QUEUED" | "IN_PROGRESS" | "EXPECTED") {
+        if matches!(
+            state.as_str(),
+            "PENDING" | "QUEUED" | "IN_PROGRESS" | "EXPECTED"
+        ) {
             pending = true;
         }
     }
@@ -322,7 +334,10 @@ fn selected_projects(state: &AppState, payload: &Value) -> Vec<ProjectRepo> {
     if let Some(arr) = payload.get("projectIds").and_then(Value::as_array) {
         ids.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
     }
-    let host_filter = payload.get("host").and_then(Value::as_str).map(|s| s.to_lowercase());
+    let host_filter = payload
+        .get("host")
+        .and_then(Value::as_str)
+        .map(|s| s.to_lowercase());
     let projects = if ids.is_empty() {
         state.db.projects()
     } else {
@@ -344,10 +359,20 @@ fn selected_projects(state: &AppState, payload: &Value) -> Vec<ProjectRepo> {
 }
 
 fn list(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let state_filter = payload.get("state").and_then(Value::as_str).unwrap_or("open");
-    let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 500);
+    let state_filter = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open");
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 500);
     let query = payload.get("query").and_then(Value::as_str);
-    let involvement = payload.get("involvement").and_then(Value::as_str).unwrap_or("all");
+    let involvement = payload
+        .get("involvement")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
     let projects = selected_projects(state, payload);
     let mut viewers = Map::new();
     let mut providers = Vec::new();
@@ -371,7 +396,11 @@ fn list(state: &AppState, payload: &Value) -> Result<Value, String> {
                 Err(e) => (false, Some(e), None),
             }
         } else {
-            (false, Some("This host cannot be browsed here yet.".into()), None)
+            (
+                false,
+                Some("This host cannot be browsed here yet.".into()),
+                None,
+            )
         };
         if let Some(viewer) = viewer {
             viewers.insert(host.clone(), json!(viewer));
@@ -500,7 +529,10 @@ fn list_stats(state: &AppState, payload: &Value) -> Result<Value, String> {
 }
 
 fn filter_options(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("labels");
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("labels");
     let query = payload
         .get("query")
         .and_then(Value::as_str)
@@ -537,7 +569,10 @@ fn filter_options(state: &AppState, payload: &Value) -> Result<Value, String> {
             "authors" => {
                 if let Ok(Value::Array(items)) = gh_json(&[
                     "api",
-                    &format!("repos/{}/collaborators?per_page=100", project.identity.repository),
+                    &format!(
+                        "repos/{}/collaborators?per_page=100",
+                        project.identity.repository
+                    ),
                 ]) {
                     for item in items {
                         let login = item.get("login").and_then(Value::as_str).unwrap_or("");
@@ -718,7 +753,9 @@ fn detail(state: &AppState, payload: &Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .map(|a| a.iter().map(label_from_gh).collect())
         .unwrap_or_default();
-    let viewer = gh_viewer(&project.identity.host).ok().map(|(_, login)| login);
+    let viewer = gh_viewer(&project.identity.host)
+        .ok()
+        .map(|(_, login)| login);
     Ok(json!({
         "provider": project.identity.kind,
         "capabilities": capabilities(),
@@ -840,7 +877,9 @@ fn activity(state: &AppState, payload: &Value) -> Result<Value, String> {
 }
 
 fn review_threads(repo: &str, number: u64) -> Result<Vec<Value>, String> {
-    let (owner, name) = repo.split_once('/').ok_or_else(|| "repository must be owner/name".to_string())?;
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| "repository must be owner/name".to_string())?;
     let query = format!(
         "query {{ repository(owner:\"{owner}\", name:\"{name}\") {{ pullRequest(number:{number}) {{ reviewThreads(first:50) {{ nodes {{ id isResolved isOutdated path line diffSide comments(first:20) {{ nodes {{ id body createdAt url author {{ login }} }} }} }} }} }} }} }}"
     );
@@ -912,7 +951,9 @@ fn generate_review_guide(state: &AppState, payload: &Value) -> Result<Value, Str
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !enabled {
-        return Err("Review guides are off. Turn them on in Settings → Source control & issues.".into());
+        return Err(
+            "Review guides are off. Turn them on in Settings → Source control & issues.".into(),
+        );
     }
     let (project, repository, number) = require_ref(state, payload)?;
     let detail = detail(state, payload)?;
@@ -938,7 +979,10 @@ fn generate_review_guide(state: &AppState, payload: &Value) -> Result<Value, Str
     let mut stops = Vec::new();
     if let Some(items) = files.as_array() {
         for file in items.iter().take(12) {
-            let path = file.get("filename").and_then(Value::as_str).unwrap_or("file");
+            let path = file
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("file");
             let patch = file.get("patch").and_then(Value::as_str).unwrap_or("");
             let start = patch
                 .lines()
@@ -1026,7 +1070,10 @@ fn diff(state: &AppState, payload: &Value) -> Result<Value, String> {
         ])?;
         let patch = files
             .as_array()
-            .and_then(|a| a.iter().find(|f| f.get("filename").and_then(Value::as_str) == Some(path)))
+            .and_then(|a| {
+                a.iter()
+                    .find(|f| f.get("filename").and_then(Value::as_str) == Some(path))
+            })
             .and_then(|f| f.get("patch").and_then(Value::as_str))
             .unwrap_or("")
             .to_string();
@@ -1037,7 +1084,13 @@ fn diff(state: &AppState, payload: &Value) -> Result<Value, String> {
         }));
     }
     let number_s = number.to_string();
-    let args = ["pr", "diff", number_s.as_str(), "--repo", repository.as_str()];
+    let args = [
+        "pr",
+        "diff",
+        number_s.as_str(),
+        "--repo",
+        repository.as_str(),
+    ];
     let commit = payload.get("commit").and_then(Value::as_str);
     // `gh pr diff` always reads the pull request; a commit filter is applied below.
     let patch = gh(&args)?;
@@ -1058,11 +1111,17 @@ fn diff(state: &AppState, payload: &Value) -> Result<Value, String> {
 
 fn diff_file_contents(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
-    let change_type = payload.get("changeType").and_then(Value::as_str).unwrap_or("change");
+    let change_type = payload
+        .get("changeType")
+        .and_then(Value::as_str)
+        .unwrap_or("change");
     let old_path = str_field(payload, "oldPath")?;
     let new_path = str_field(payload, "newPath")?;
     let pr = gh_pr_json(&repository, number, "baseRefName,headRefOid")?;
-    let base = pr.get("baseRefName").and_then(Value::as_str).unwrap_or("main");
+    let base = pr
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
     let head = payload
         .get("commit")
         .and_then(Value::as_str)
@@ -1140,10 +1199,7 @@ fn set_files_viewed(state: &AppState, payload: &Value) -> Result<Value, String> 
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(|| "files is required".to_string())?;
-    let pr = gh_json(&[
-        "api",
-        &format!("repos/{repository}/pulls/{number}"),
-    ])?;
+    let pr = gh_json(&["api", &format!("repos/{repository}/pulls/{number}")])?;
     let node_id = pr.get("node_id").and_then(Value::as_str).unwrap_or("");
     for file in files {
         let path = file.get("path").and_then(Value::as_str).unwrap_or("");
@@ -1198,8 +1254,10 @@ fn change_breakdown(state: &AppState, payload: &Value) -> Result<Value, String> 
         let kind = classify_changed_file(path);
         let additions = file.get("additions").and_then(Value::as_u64).unwrap_or(0);
         let deletions = file.get("deletions").and_then(Value::as_u64).unwrap_or(0);
-        breakdown[kind]["additions"] = json!(breakdown[kind]["additions"].as_u64().unwrap_or(0) + additions);
-        breakdown[kind]["deletions"] = json!(breakdown[kind]["deletions"].as_u64().unwrap_or(0) + deletions);
+        breakdown[kind]["additions"] =
+            json!(breakdown[kind]["additions"].as_u64().unwrap_or(0) + additions);
+        breakdown[kind]["deletions"] =
+            json!(breakdown[kind]["deletions"].as_u64().unwrap_or(0) + deletions);
     }
     Ok(breakdown)
 }
@@ -1210,7 +1268,10 @@ fn run_action(state: &AppState, payload: &Value) -> Result<Value, String> {
     let n = number.to_string();
     match action {
         "merge" => {
-            let method = payload.get("mergeMethod").and_then(Value::as_str).unwrap_or("merge");
+            let method = payload
+                .get("mergeMethod")
+                .and_then(Value::as_str)
+                .unwrap_or("merge");
             let flag = match method {
                 "squash" => "--squash",
                 "rebase" => "--rebase",
@@ -1301,7 +1362,11 @@ fn update(state: &AppState, payload: &Value) -> Result<Value, String> {
 
 fn comment(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
-    let body = payload.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if body.is_empty() {
         return Err("A comment cannot be empty.".into());
     }
@@ -1321,11 +1386,18 @@ fn comment(state: &AppState, payload: &Value) -> Result<Value, String> {
 fn update_comment(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, _) = require_ref(state, payload)?;
     let comment_id = str_field(payload, "commentId")?;
-    let body = payload.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if body.is_empty() {
         return Err("A comment cannot be empty.".into());
     }
-    let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("issue-comment");
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("issue-comment");
     let path = if kind == "review-comment" {
         format!("repos/{repository}/pulls/comments/{comment_id}")
     } else {
@@ -1338,7 +1410,10 @@ fn update_comment(state: &AppState, payload: &Value) -> Result<Value, String> {
 
 fn submit_review(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
-    let verdict = payload.get("verdict").and_then(Value::as_str).unwrap_or("comment");
+    let verdict = payload
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("comment");
     let body = payload.get("body").and_then(Value::as_str).unwrap_or("");
     let event = match verdict {
         "approve" => "APPROVE",
@@ -1380,7 +1455,11 @@ fn submit_review(state: &AppState, payload: &Value) -> Result<Value, String> {
 
 fn reply_to_thread(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
-    let body = payload.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if body.is_empty() {
         return Err("A reply cannot be empty.".into());
     }
@@ -1407,7 +1486,10 @@ fn reply_to_thread(state: &AppState, payload: &Value) -> Result<Value, String> {
 fn set_thread_resolution(state: &AppState, payload: &Value) -> Result<Value, String> {
     let _ = require_ref(state, payload)?;
     let thread_id = str_field(payload, "threadId")?;
-    let resolved = payload.get("resolved").and_then(Value::as_bool).unwrap_or(false);
+    let resolved = payload
+        .get("resolved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mutation = if resolved {
         format!("mutation {{ resolveReviewThread(input:{{ threadId:\"{thread_id}\" }}) {{ thread {{ id }} }} }}")
     } else {
@@ -1421,7 +1503,10 @@ fn set_thread_resolution(state: &AppState, payload: &Value) -> Result<Value, Str
 fn set_reaction(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
     let content = str_field(payload, "content")?;
-    let reacted = payload.get("reacted").and_then(Value::as_bool).unwrap_or(true);
+    let reacted = payload
+        .get("reacted")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let github = match content {
         "thumbs-up" => "+1",
         "thumbs-down" => "-1",
@@ -1442,12 +1527,20 @@ fn set_reaction(state: &AppState, payload: &Value) -> Result<Value, String> {
 }
 
 fn invalidate(state: &AppState, payload: &Value) -> Result<Value, String> {
-    bump_refresh(state, "invalidate", payload.get("reference").unwrap_or(payload));
+    bump_refresh(
+        state,
+        "invalidate",
+        payload.get("reference").unwrap_or(payload),
+    );
     Ok(Value::Null)
 }
 
 fn report_state(state: &AppState, payload: &Value) -> Result<Value, String> {
-    bump_refresh(state, "mutation", payload.get("reference").unwrap_or(payload));
+    bump_refresh(
+        state,
+        "mutation",
+        payload.get("reference").unwrap_or(payload),
+    );
     Ok(Value::Null)
 }
 
@@ -1490,7 +1583,10 @@ fn reviewer_candidates(state: &AppState, payload: &Value) -> Result<Value, Strin
 
 fn request_reviewers(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
-    let requested = payload.get("requested").and_then(Value::as_bool).unwrap_or(true);
+    let requested = payload
+        .get("requested")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let reviewers = payload
         .get("reviewers")
         .and_then(Value::as_array)
@@ -1554,7 +1650,10 @@ fn label_candidates(state: &AppState, payload: &Value) -> Result<Value, String> 
 
 fn set_labels(state: &AppState, payload: &Value) -> Result<Value, String> {
     let (_, repository, number) = require_ref(state, payload)?;
-    let applied = payload.get("applied").and_then(Value::as_bool).unwrap_or(true);
+    let applied = payload
+        .get("applied")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let labels = payload
         .get("labels")
         .and_then(Value::as_array)
@@ -1568,7 +1667,14 @@ fn set_labels(state: &AppState, payload: &Value) -> Result<Value, String> {
     ];
     for label in labels {
         if let Some(name) = label.as_str() {
-            args.push(if applied { "--add-label" } else { "--remove-label" }.into());
+            args.push(
+                if applied {
+                    "--add-label"
+                } else {
+                    "--remove-label"
+                }
+                .into(),
+            );
             args.push(name.into());
         }
     }
@@ -1587,7 +1693,10 @@ mod tests {
     fn maps_merged_and_open_states() {
         assert_eq!(map_state(&json!({ "state": "OPEN" })), "open");
         assert_eq!(map_state(&json!({ "state": "CLOSED" })), "closed");
-        assert_eq!(map_state(&json!({ "mergedAt": "2026-01-01T00:00:00Z" })), "merged");
+        assert_eq!(
+            map_state(&json!({ "mergedAt": "2026-01-01T00:00:00Z" })),
+            "merged"
+        );
     }
 
     #[test]
