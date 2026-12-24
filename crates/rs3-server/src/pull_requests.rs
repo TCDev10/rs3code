@@ -1798,7 +1798,6 @@ mod tests {
     use crate::forge::parse_remote_url;
 
     #[test]
-    #[test]
     fn decodes_github_stacks_like_typescript() {
         assert!(decode_stack(&json!([])).unwrap().is_null());
         let stack = decode_stack(&json!([{
@@ -1818,6 +1817,7 @@ mod tests {
         assert!(stack["layers"][1].get("title").is_none());
     }
 
+    #[test]
     fn maps_merged_and_open_states() {
         assert_eq!(map_state(&json!({ "state": "OPEN" })), "open");
         assert_eq!(map_state(&json!({ "state": "CLOSED" })), "closed");

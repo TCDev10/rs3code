@@ -290,9 +290,12 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                 {
                     return Ok(());
                 }
-                copy_field(&mut links[position], cmd, "source");
-                links[position]["url"] = json!(canonical_pr_url(required(cmd, "url")?));
-                copy_field(&mut links[position], cmd, "repositoryWebUrl");
+                let mut link = links[position].clone();
+                copy_field(&mut link, cmd, "source");
+                link["url"] = json!(canonical_pr_url(required(cmd, "url")?));
+                copy_field(&mut link, cmd, "repositoryWebUrl");
+                links.retain(|entry| pr_key(entry) != key);
+                links.push(link);
             } else {
                 let link = new_link(cmd)?;
                 if links
@@ -324,7 +327,11 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
             let mut link = links.remove(position);
             if pr_key(&thread["branchPullRequest"]) == key
                 || link["source"] == "stack"
+                || link["source"] == "stack-dismissed"
                 || !link["stack"].is_null()
+                || links
+                    .iter()
+                    .any(|other| other["source"] == "stack-dismissed" && pr_key(other) == key)
                 || links.iter().any(|other| {
                     let other_key = pr_key(other);
                     other_key.0 == key.0
@@ -339,9 +346,6 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                     link.remove("watch");
                 }
                 links.insert(position, link);
-            }
-            if pr_key(&thread["linkedPullRequest"]) == key {
-                thread["linkedPullRequest"] = Value::Null;
             }
         }
         "thread.pull-request-link.sync" => {
@@ -402,6 +406,19 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
             }
         }
         _ => return Err("Invalid pull request command".into()),
+    }
+    if matches!(
+        kind,
+        "thread.pull-request.link" | "thread.pull-request.unlink" | "thread.pull-request-link.sync"
+    ) {
+        let linked = &thread["linkedPullRequest"];
+        if linked.is_object()
+            && !links.iter().any(|other| {
+                other["source"] != "stack-dismissed" && pr_key(other) == pr_key(linked)
+            })
+        {
+            thread["linkedPullRequest"] = Value::Null;
+        }
     }
     thread["pullRequests"] = json!(links);
     if kind != "thread.pull-request-link.sync" {
@@ -1225,7 +1242,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn pull_request_keys_keep_custom_forge_authorities() {
         let key = |host, repository, number, url| {
             pr_key(&json!({"host":host,"repository":repository,"number":number,"url":url}))
@@ -1282,6 +1298,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pull_request_links_follow_dismissed_stack_members_like_typescript() {
+        let link = |number: u64, source: &str| {
+            json!({"host":"github.com","repository":"team/repo","number":number,"source":source,
+                "url":format!("https://github.com/team/repo/pull/{number}"),
+                "linkedAt":"then","snapshot":null,"stack":null})
+        };
+        let legacy = |number: u64| {
+            json!({"projectId":"p","repository":"team/repo","number":number,
+                "url":format!("https://github.com/team/repo/pull/{number}")})
+        };
+        let command = |kind: &str, number: u64, source: &str| {
+            json!({"type":kind,"host":"github.com","repository":"team/repo","number":number,
+                "url":format!("https://github.com/team/repo/pull/{number}"),"source":source})
+        };
+        let numbers = |thread: &Value| {
+            thread["pullRequests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|link| (link["number"].as_u64().unwrap(), link["source"].clone()))
+                .collect::<Vec<_>>()
+        };
+
+        // Linking a dismissed member again moves it to the end.
+        let mut thread = json!({"pullRequests":[link(1, "stack-dismissed"), link(2, "manual")]});
+        update_pr(
+            &mut thread,
+            &command("thread.pull-request.link", 1, "manual"),
+            &json!("now"),
+        )
+        .unwrap();
+        assert_eq!(
+            numbers(&thread),
+            vec![(2, json!("manual")), (1, json!("manual"))]
+        );
+
+        // Unlinking a dismissed member keeps its tombstone.
+        let mut thread = json!({"pullRequests":[link(1, "stack-dismissed")]});
+        update_pr(
+            &mut thread,
+            &command("thread.pull-request.unlink", 1, "manual"),
+            &json!("now"),
+        )
+        .unwrap();
+        assert_eq!(numbers(&thread), vec![(1, json!("stack-dismissed"))]);
+
+        // A legacy link survives while a visible link names it, even when another link is unlinked.
+        let mut thread = json!({"pullRequests":[link(1, "manual"), link(2, "manual")],
+            "linkedPullRequest":legacy(1)});
+        update_pr(
+            &mut thread,
+            &command("thread.pull-request.unlink", 2, "manual"),
+            &json!("now"),
+        )
+        .unwrap();
+        assert_eq!(thread["linkedPullRequest"], legacy(1));
+        update_pr(
+            &mut thread,
+            &command("thread.pull-request.unlink", 1, "manual"),
+            &json!("now"),
+        )
+        .unwrap();
+        assert!(thread["linkedPullRequest"].is_null());
+
+        // A legacy link without a visible link is cleared by a sync too.
+        let mut thread =
+            json!({"pullRequests":[link(1, "stack-dismissed")], "linkedPullRequest":legacy(1)});
+        let mut sync = command("thread.pull-request-link.sync", 1, "manual");
+        sync["snapshot"] = Value::Null;
+        sync["stack"] = Value::Null;
+        update_pr(&mut thread, &sync, &json!("now")).unwrap();
+        assert!(thread["linkedPullRequest"].is_null());
+    }
+    #[test]
     fn pull_request_keys_unify_forge_aliases() {
         let key =
             |host, repository| pr_key(&json!({"host":host,"repository":repository,"number":5}));
