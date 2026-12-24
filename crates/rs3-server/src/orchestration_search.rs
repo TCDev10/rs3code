@@ -701,41 +701,352 @@ fn safe_search_text(text: &str) -> String {
         .into_owned()
 }
 
-fn snippet(text: &str, offset: usize) -> String {
-    let mut left = text[..offset]
-        .grapheme_indices(true)
-        .rev()
-        .nth(23)
-        .map_or(0, |(index, _)| index);
-    if left > 0 {
-        if let Some((index, _)) = text[left..offset]
-            .char_indices()
-            .find(|(_, point)| point.is_whitespace())
-        {
-            left += index + 1;
+const SNIPPET_LEAD: usize = 24;
+const SNIPPET_LENGTH: usize = 240;
+
+/// JavaScript whitespace, as \s and trim read it.
+fn js_space(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x09..=0x0d
+            | 0x20
+            | 0xa0
+            | 0x1680
+            | 0x2000..=0x200a
+            | 0x2028
+            | 0x2029
+            | 0x202f
+            | 0x205f
+            | 0x3000
+            | 0xfeff
+    )
+}
+
+fn unit_at(units: &[u16], index: isize) -> Option<u16> {
+    if index < 0 {
+        None
+    } else {
+        units.get(index as usize).copied()
+    }
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xdc00..=0xdfff).contains(&unit)
+}
+
+/// The code point starting at a UTF-16 index, or a lone surrogate as itself.
+fn point_at(units: &[u16], index: usize) -> Option<u32> {
+    let first = *units.get(index)?;
+    if (0xd800..=0xdbff).contains(&first) {
+        if let Some(&second) = units.get(index + 1) {
+            if is_low_surrogate(second) {
+                return Some(
+                    0x10000 + (((first as u32) - 0xd800) << 10) + ((second as u32) - 0xdc00),
+                );
+            }
         }
     }
-    let collapsed = text[left..]
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut size = 0;
-    let short: String = collapsed
-        .graphemes(true)
-        .take_while(|part| {
-            size += part.encode_utf16().count();
-            size <= 238
-        })
-        .collect();
+    Some(first as u32)
+}
+
+/// Marks, joiners, presentation selectors and skin tones draw on the character before them.
+fn attached(units: &[u16], index: usize) -> bool {
+    static ATTACHED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = ATTACHED
+        .get_or_init(|| regex::Regex::new(r"^[\p{Mark}\p{Emoji_Modifier}\x{200d}]").unwrap());
+    let Some(point) = point_at(units, index) else {
+        return false;
+    };
+    char::from_u32(point).is_some_and(|c| pattern.is_match(&c.to_string()))
+}
+
+// ASCII, the Katakana block, and basic Han break between one another, except for CRLF.
+fn is_simple_grapheme(unit: Option<u16>) -> bool {
+    unit.is_some_and(|code| {
+        code < 0x80 || (0x30a0..=0x30ff).contains(&code) || (0x4e00..=0x9fff).contains(&code)
+    })
+}
+
+fn has_simple_graphemes_around(units: &[u16], index: usize) -> bool {
+    let previous = if index == 0 {
+        None
+    } else {
+        unit_at(units, index as isize - 1)
+    };
+    is_simple_grapheme(previous) && is_simple_grapheme(unit_at(units, index as isize))
+}
+
+fn find_units(units: &[u16], pattern: &[u16], from: usize) -> Option<usize> {
+    if pattern.is_empty() || units.len() < pattern.len() || from > units.len() - pattern.len() {
+        return None;
+    }
+    (from..=units.len() - pattern.len())
+        .find(|&index| units[index..index + pattern.len()] == *pattern)
+}
+
+fn rfind_units(units: &[u16], pattern: &[u16], position: usize) -> Option<usize> {
+    if pattern.is_empty() || units.len() < pattern.len() {
+        return None;
+    }
+    let last = position.min(units.len() - pattern.len());
+    (0..=last)
+        .rev()
+        .find(|&index| units[index..index + pattern.len()] == *pattern)
+}
+
+/// A UTF-16 slice as text, with lone surrogates replaced, and the byte offset of each unit.
+fn units_to_text(units: &[u16]) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut bytes = Vec::with_capacity(units.len() + 1);
+    let mut index = 0;
+    while index < units.len() {
+        bytes.push(text.len());
+        let unit = units[index];
+        if (0xd800..=0xdbff).contains(&unit)
+            && units
+                .get(index + 1)
+                .is_some_and(|&next| is_low_surrogate(next))
+        {
+            let point = point_at(units, index).unwrap();
+            text.push(char::from_u32(point).unwrap());
+            bytes.push(text.len());
+            index += 2;
+        } else {
+            text.push(char::from_u32(unit as u32).unwrap_or('\u{fffd}'));
+            index += 1;
+        }
+    }
+    bytes.push(text.len());
+    (text, bytes)
+}
+
+/// The grapheme cluster containing UTF-16 index AT, as (start, end) in UTF-16 units.
+fn grapheme_containing(units: &[u16], at: usize) -> Option<(usize, usize)> {
+    if at >= units.len() {
+        return None;
+    }
+    let (text, bytes) = units_to_text(units);
+    let mut unit_of_byte = vec![0usize; text.len() + 1];
+    for (unit, &byte) in bytes.iter().enumerate() {
+        unit_of_byte[byte] = unit;
+    }
+    let target = bytes[at];
+    for (start, grapheme) in text.grapheme_indices(true) {
+        let end = start + grapheme.len();
+        if start <= target && target < end {
+            return Some((unit_of_byte[start], unit_of_byte[end]));
+        }
+    }
+    None
+}
+
+fn units_to_string(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
+}
+
+/// TEXT from START to END without the bold and code marks a thread hides. Stars that are
+/// not a bold pair stay: inside a code span, with a space on the wrong side, or unpaired.
+/// Marks pair over the whole paragraphs around the range, because the excerpt can hold only
+/// one end of a span.
+fn slice_without_marks(text: &[u16], start: usize, end: usize) -> Vec<u16> {
+    let lf_lf: Vec<u16> = "\n\n".encode_utf16().collect();
+    let lf_crlf: Vec<u16> = "\n\r\n".encode_utf16().collect();
+    // A missed blank line only widens the context; the scan below finds every paragraph break.
+    let from = rfind_units(text, &lf_lf, start)
+        .unwrap_or(0)
+        .max(rfind_units(text, &lf_crlf, start).unwrap_or(0));
+    let search_from = end.saturating_sub(1);
+    let nearest = [
+        find_units(text, &lf_lf, search_from),
+        find_units(text, &lf_crlf, search_from),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(text.len())
+    .min(text.len());
+    let to = end.max(nearest);
+    let from = from.min(text.len());
+    let context = &text[from..to.max(from).min(text.len())];
+
+    // Marks: backtick runs, **, or a blank line (\n, spaces other than \n, \n).
+    let mut marks: Vec<(usize, usize, u8)> = Vec::new(); // (at, len, kind) kind 0 code, 1 bold, 2 break
+    let mut index = 0;
+    while index < context.len() {
+        let unit = context[index];
+        if unit == b'`' as u16 {
+            let mut run = index;
+            while run < context.len() && context[run] == b'`' as u16 {
+                run += 1;
+            }
+            marks.push((index, run - index, 0));
+            index = run;
+        } else if unit == b'*' as u16 && context.get(index + 1) == Some(&(b'*' as u16)) {
+            marks.push((index, 2, 1));
+            index += 2;
+        } else if unit == b'\n' as u16 {
+            let mut run = index + 1;
+            while run < context.len() && js_space(context[run]) && context[run] != b'\n' as u16 {
+                run += 1;
+            }
+            if run < context.len() && context[run] == b'\n' as u16 {
+                marks.push((index, run + 1 - index, 2));
+                index = run + 1;
+            } else {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+
+    let mut code_closers: HashMap<usize, usize> = HashMap::new();
+    let mut later_runs: HashMap<usize, usize> = HashMap::new();
+    for index in (0..marks.len()).rev() {
+        let (_, len, kind) = marks[index];
+        if kind == 2 {
+            later_runs.clear();
+        } else if kind == 0 {
+            if let Some(&closer) = later_runs.get(&len) {
+                code_closers.insert(index, closer);
+            }
+            later_runs.insert(len, index);
+        }
+    }
+    let mut hidden: Vec<usize> = Vec::new();
+    let mut opener: Option<usize> = None;
+    let mut index = 0;
+    while index < marks.len() {
+        let (at, _, kind) = marks[index];
+        if kind == 2 {
+            opener = None;
+        } else if kind == 0 {
+            hidden.push(index);
+            if let Some(&closer) = code_closers.get(&index) {
+                hidden.push(closer);
+                index = closer;
+            }
+        } else if opener.is_some()
+            && unit_at(context, at as isize - 1).is_some_and(|unit| !js_space(unit))
+        {
+            hidden.push(opener.unwrap());
+            hidden.push(index);
+            opener = None;
+        } else if unit_at(context, at as isize + 2).is_some_and(|unit| !js_space(unit)) {
+            opener = Some(index);
+        }
+        index += 1;
+    }
+    hidden.sort_unstable();
+    hidden.dedup();
+
+    let last = end - from;
+    let mut cursor = start - from;
+    let mut shown = Vec::new();
+    for index in hidden {
+        let (at, len, _) = marks[index];
+        if at >= last {
+            break;
+        }
+        if at + len <= cursor {
+            continue;
+        }
+        let copy_end = cursor.max(at).min(context.len());
+        if cursor < copy_end {
+            shown.extend_from_slice(&context[cursor..copy_end]);
+        }
+        cursor = at + len;
+    }
+    if cursor < last {
+        shown.extend_from_slice(&context[cursor.min(context.len())..last.min(context.len())]);
+    }
+    shown
+}
+
+/// Up to 240 characters starting a few words before the match at OFFSET (a byte offset),
+/// whitespace collapsed, with ellipses where the text was cut, as the TypeScript snippet.
+fn snippet(text: &str, offset: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let offset = offset.min(text.len());
+    let match_start = text[..offset].encode_utf16().count();
+    let mut start = match_start.saturating_sub(SNIPPET_LEAD);
+    if start > 0 {
+        if let Some(word) = units[start..match_start]
+            .iter()
+            .position(|&unit| js_space(unit))
+        {
+            start += word + 1;
+        }
+    }
+    // Cut between characters, not inside an emoji's surrogate pair or before a detached mark.
+    while start < match_start && (is_low_surrogate(units[start]) || attached(&units, start)) {
+        start += 1;
+    }
+    if start > 0 && start < units.len() && !has_simple_graphemes_around(&units, start) {
+        // Start at a pair that resets flag pairing. Starting at LF also resets it.
+        let mut segment_start = start;
+        while segment_start > 0 && !has_simple_graphemes_around(&units, segment_start) {
+            segment_start -= 1;
+        }
+        let segment_end = units.len().min(start + SNIPPET_LENGTH * 2);
+        if let Some((index, after)) =
+            grapheme_containing(&units[segment_start..segment_end], start - segment_start)
+        {
+            if index < start - segment_start {
+                let grapheme_start = segment_start + index;
+                let after_grapheme = segment_start + after;
+                if after_grapheme <= match_start {
+                    start = after_grapheme;
+                } else if match_start - grapheme_start <= SNIPPET_LEAD {
+                    start = grapheme_start;
+                }
+            }
+        }
+    }
+    // Collapsing whitespace shortens the text, so read more of it.
+    let mut raw_end = units.len().min(start + SNIPPET_LENGTH * 2);
+    if raw_end < units.len() {
+        if raw_end > 0 && units[raw_end - 1] == b'\r' as u16 && units[raw_end] == b'\n' as u16 {
+            raw_end += 1;
+        } else if !has_simple_graphemes_around(&units, raw_end) {
+            let window_end = units.len().min(raw_end + SNIPPET_LENGTH);
+            if raw_end > start {
+                if let Some((_, end)) =
+                    grapheme_containing(&units[start..window_end], raw_end - start - 1)
+                {
+                    raw_end = start + end;
+                }
+            }
+        }
+    }
+    let stripped = slice_without_marks(&units, start, raw_end);
+    // Collapse whitespace and trim, as JavaScript does.
+    let mut shown: Vec<u16> = Vec::new();
+    let mut space = false;
+    for &unit in &stripped {
+        if js_space(unit) {
+            space = true;
+        } else {
+            if space && !shown.is_empty() {
+                shown.push(b' ' as u16);
+            }
+            space = false;
+            shown.push(unit);
+        }
+    }
+    // Stop between grapheme clusters: half a flag or a joined emoji draws as another character.
+    let mut end = shown.len().min(SNIPPET_LENGTH - 2);
+    if end < shown.len() && !has_simple_graphemes_around(&shown, end) {
+        if let Some((index, _)) = grapheme_containing(&shown, end) {
+            end = index;
+        }
+    }
+    let cut = end < shown.len() || raw_end < units.len();
     format!(
         "{}{}{}",
-        if left > 0 { "\u{2026}" } else { "" },
-        short,
-        if short.len() < collapsed.len() {
-            "\u{2026}"
-        } else {
-            ""
-        }
+        if start > 0 { "\u{2026}" } else { "" },
+        units_to_string(&shown[..end]),
+        if cut { "\u{2026}" } else { "" }
     )
 }
 
@@ -1526,6 +1837,142 @@ alpha\n## beta"
             ),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn snippets_hide_marks_and_cut_between_graphemes_like_typescript() {
+        let snip = |text: &str, word: &str| snippet(text, text.find(word).unwrap());
+        let long = format!(
+            "{}the NEEDLE sits here {}",
+            "lead ".repeat(60),
+            "tail ".repeat(60)
+        );
+        let cut = snip(&long, "NEEDLE");
+        assert!(cut.encode_utf16().count() <= 240);
+        assert!(cut.starts_with('\u{2026}'));
+        assert!(cut.ends_with('\u{2026}'));
+        assert!(snip(
+            &format!("{}un caf\u{e9}", "word\n\n  ".repeat(60)),
+            "caf\u{e9}"
+        )
+        .ends_with("un caf\u{e9}"));
+        assert_eq!(
+            snip(
+                &format!("needle{}rocket tail", " ".repeat(473)).replace("rocket", "\u{1f680}"),
+                "needle"
+            ),
+            "needle \u{1f680}\u{2026}"
+        );
+        assert_eq!(
+            snip(
+                &format!(
+                    "match{}\u{1f1fa}\u{1f1f8} \u{1f1eb}\u{1f1f7} rest",
+                    " ".repeat(474)
+                ),
+                "match"
+            ),
+            "match \u{1f1fa}\u{1f1f8}\u{2026}"
+        );
+        assert_eq!(
+            snip(
+                &format!(
+                    "match{}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} rest",
+                    " ".repeat(470)
+                ),
+                "match"
+            ),
+            "match \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{2026}"
+        );
+        assert_eq!(
+            snip(&format!("needle{}\r\n", " ".repeat(473)), "needle"),
+            "needle"
+        );
+        let thai = "\u{e20}\u{e32}\u{e29}\u{e32}\u{e44}\u{e17}\u{e22}\u{e40}\u{e02}\u{e35}\u{e22}\u{e19}\u{e15}\u{e48}\u{e2d}\u{e01}\u{e31}\u{e19}\u{e44}\u{e21}\u{e48}\u{e40}\u{e27}\u{e49}\u{e19}\u{e27}\u{e23}\u{e23}\u{e04}\u{e23}\u{e30}\u{e2b}\u{e27}\u{e48}\u{e32}\u{e07}\u{e04}\u{e33}\u{e19}\u{e30}\u{e04}\u{e49}\u{e19}\u{e2b}\u{e32}\u{e04}\u{e33}\u{e19}\u{e35}\u{e49}";
+        assert_eq!(
+            snip(thai, "\u{e04}\u{e49}\u{e19}\u{e2b}\u{e32}"),
+            "\u{2026}\u{e19}\u{e44}\u{e21}\u{e48}\u{e40}\u{e27}\u{e49}\u{e19}\u{e27}\u{e23}\u{e23}\u{e04}\u{e23}\u{e30}\u{e2b}\u{e27}\u{e48}\u{e32}\u{e07}\u{e04}\u{e33}\u{e19}\u{e30}\u{e04}\u{e49}\u{e19}\u{e2b}\u{e32}\u{e04}\u{e33}\u{e19}\u{e35}\u{e49}"
+        );
+        assert_eq!(
+            snip(
+                &format!("{}OKneedle", "\u{1f44d}\u{1f3fd}".repeat(10)),
+                "needle"
+            ),
+            format!("\u{2026}{}OKneedle", "\u{1f44d}\u{1f3fd}".repeat(5))
+        );
+        assert_eq!(
+            snip(
+                &format!("x{}--needle", "\u{1f469}\u{200d}\u{1f4bb}".repeat(6)),
+                "needle"
+            ),
+            format!("\u{2026}{}--needle", "\u{1f469}\u{200d}\u{1f4bb}".repeat(4))
+        );
+        assert_eq!(
+            snip(
+                &format!("start{}--needle", "\u{1f1e8}\u{1f1e6}".repeat(8)),
+                "needle"
+            ),
+            format!("\u{2026}{}--needle", "\u{1f1e8}\u{1f1e6}".repeat(5))
+        );
+        assert!(snip(&format!("{}needle", "\u{600}".repeat(300)), "needle").contains("needle"));
+        assert_eq!(
+            snip(
+                &format!("needle{}\u{1f1e7}\u{1f1e9} tail", "a".repeat(230)),
+                "needle"
+            ),
+            format!("needle{}\u{2026}", "a".repeat(230))
+        );
+        assert_eq!(
+            snip(
+                &format!(
+                    "needle{}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} tail",
+                    "a".repeat(228)
+                ),
+                "needle"
+            ),
+            format!("needle{}\u{2026}", "a".repeat(228))
+        );
+        assert_eq!(
+            snippet("Use **bold** and \u{60}code\u{60} here", 0),
+            "Use bold and code here"
+        );
+        assert_eq!(snippet("Call __init__ first", 0), "Call __init__ first");
+        assert_eq!(
+            snippet("Lint \u{60}src/**/*.ts\u{60} and **/*.tsx files", 0),
+            "Lint src/**/*.ts and **/*.tsx files"
+        );
+        assert_eq!(
+            snippet("Is \u{60}2**10\u{60} or 2 ** 10 slow, **really**?", 0),
+            "Is 2**10 or 2 ** 10 slow, really?"
+        );
+        assert_eq!(
+            snippet(
+                "\u{60}\u{60}\u{60}py\nf(**kwargs)\n\u{60}\u{60}\u{60}\n\n**/a and **b**",
+                0
+            ),
+            "py f(**kwargs) **/a and b"
+        );
+        let long_bold = format!("**needle {}end**", "important text ".repeat(40));
+        assert!(snip(&long_bold, "needle").starts_with("needle important text "));
+        assert_eq!(
+            snip(
+                "Remember: **always run the formatter before the needle change** ok",
+                "needle"
+            ),
+            "\u{2026}formatter before the needle change ok"
+        );
+        assert_eq!(
+            snip(
+                &format!("\u{60}f(**a, {} needle **b)\u{60} ok", "x".repeat(40)),
+                "needle"
+            ),
+            "\u{2026}needle **b) ok"
+        );
+        assert_eq!(
+            snip(&format!("{}needle", "word ".repeat(20)), "needle"),
+            "\u{2026}word word word word needle"
+        );
+        let rocket = snip(&format!("x{}needle", "\u{1f680}".repeat(200)), "needle");
+        assert!(!rocket.contains('\u{fffd}'));
     }
 
     #[test]
