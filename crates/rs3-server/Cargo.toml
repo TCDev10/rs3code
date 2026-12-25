@@ -51,6 +51,7 @@ notify = "6"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 regex = "1"
 tokio-tungstenite = "0.26"
+mp3lame-encoder = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

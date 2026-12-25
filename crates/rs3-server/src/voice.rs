@@ -457,7 +457,21 @@ pub async fn http(
         }
         ("POST", "/api/voice/synthesis/timings") => synthesis_timings(&state, &body).await,
         ("POST", "/api/voice/synthesis/math") => json_response(StatusCode::OK, speak_math(&body)),
-        ("POST", "/api/voice/synthesis/local/prepare") => StatusCode::NO_CONTENT.into_response(),
+        ("POST", "/api/voice/synthesis/local/prepare") => {
+            if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                let model_id = v
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let state_c = Arc::clone(&state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::local_synthesis::prepare(&state_c, &model_id);
+                })
+                .await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         ("POST", "/api/voice/synthesis/local/models/download") => {
             download_local_synth(&state, &body).await
         }
@@ -468,9 +482,11 @@ pub async fn http(
             if let Ok(v) = serde_json::from_slice::<Value>(&body) {
                 if let Some(id) = v.get("modelId").and_then(Value::as_str) {
                     if id == crate::local_synthesis::WORD_TIMING_MODEL_ID {
+                        crate::local_synthesis::unload_aligner();
                         let f = crate::local_synthesis::speech_aligner_file();
                         let _ = std::fs::remove_file(crate::local_synthesis::file_path(&state, &f));
                     } else if let Some(model) = local_synth_model(id) {
+                        crate::local_synthesis::unload_synthesis_model(id);
                         let _ = std::fs::remove_file(synth_path(&state, &model));
                     }
                 }

@@ -342,7 +342,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | PATCH | /api/hooks/:hookId/:token | done | scheduled-task webhook; token and optional HMAC |
 | POST | /api/pull-requests/diff | done | authenticated pull request patch |
 | GET | /api/voice/synthesis/:provider/models | done | local catalog and cloud voice lists |
-| POST | /api/voice/synthesis/:provider/stream | partial | Cloud TTS APIs; local synthesis runs native audio.cpp in an isolated `--__speech-worker` child process (no kokoro/piper CLI or OS voice fallback) with the 37-model TS catalog, eSpeak env vars, voice files/clips, peak limiter, TS 422 SpeechSynthesisError bodies, live MP3 chunk streaming (returning token on first chunk, `?at=` frame seeking, reader/idle expiry, and cancel), loudness levels, and the Meta MMS-300M forced word-timing aligner (`mms-forced-aligner-q4_k.gguf`, `word-timing`). Remaining differences vs TS: MP3 encoding pipes through streaming `ffmpeg` (`libmp3lame`, `-flush_packets 1`) instead of `lamejs`, and worker processes are spawned per request instead of cached warm for 10 minutes. |
+| POST | /api/voice/synthesis/:provider/stream | done | Cloud TTS APIs; local synthesis runs native audio.cpp in a warm isolated `--__speech-worker` child process (cached for 10 minutes idle, pre-warmed by `/local/prepare`, unloaded on model removal; no kokoro/piper CLI or OS voice fallback) with the 37-model TS catalog, eSpeak env vars, voice files/clips, peak limiter, TS 422 SpeechSynthesisError bodies, live in-process LAME MP3 chunk streaming (`mp3lame-encoder`, matching `@breezystack/lamejs`: mono CBR 48/64 kbps, input sample rate preserved, no VBR/ID3 tags, 1105-sample delay, no `ffmpeg` required; token on first chunk, `?at=` frame seeking, reader/idle expiry, cancel), loudness levels, and the cached Meta MMS-300M forced word-timing aligner (`mms-forced-aligner-q4_k.gguf`, `word-timing`). |
 | POST | /api/voice/synthesis/timings | done | long-polling (10s) with MMS-300M aligned or estimated UTF-16 word timings, `levelsAfter`, and MP3 frame `durationSeconds` |
 | POST | /api/voice/synthesis/math | done | KaTeX plus Speech Rule Engine through node, or null words if unavailable |
 | POST | /api/voice/synthesis/local/prepare | done | 204 after local synthesis prepare |
@@ -519,7 +519,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Attachments upload and persistence | done | Signed uploads, chat image persistence, pending delete and asset download |
 | Preview sessions and preview tunnel | done | sessions, events, profiles and loopback preview tunnel |
 | HTML render / html preview theme | done | subscribeHtmlPreviewTheme stores the viewer palette per thread |
-| Voice / dictation / read aloud (/ws/voice, /api/voice/*) | partial | HTTP models, cloud speech and synthesis routes; local inference, live captions and LLM cleanup remain |
+| Voice / dictation / read aloud (/ws/voice, /api/voice/*) | done | HTTP models, cloud speech and synthesis routes, live captions, LLM cleanup, native audio.cpp synthesis in a warm cached worker with in-process LAME MP3 streaming, and MMS-300M word-timing alignment |
 | MCP gateway and MCP apps | done | gateway, model context, and live Codex/Claude MCP app toolInfo/callTool/readResource bridge |
 | Peer links and thread handoff | done | peerLinks.*, link thread HTTP, and threadHandoff.* |
 | Guest shares | done | guestShare.create and /api/guest/* |

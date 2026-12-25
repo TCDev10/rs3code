@@ -14,6 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 pub const AUDIO_CPP_VERSION: &str = "t3-2026.11.30";
 pub const WORD_TIMING_MODEL_ID: &str = "word-timing";
 pub const MP3_ENCODER_DELAY_SAMPLES: i32 = 1105;
+pub const IDLE_UNLOAD_DURATION: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 pub const READ_ALOUD_LEVEL_INTERVAL_MS: f64 = 50.0;
 pub const WORKER_ARG: &str = "--__speech-worker";
 const ENCODE_SLICE_SAMPLES: usize = 1152 * 20;
@@ -1453,9 +1454,148 @@ impl AudioCppApi {
     }
 }
 
-fn synthesis_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+struct WorkerSlot<T> {
+    worker: Option<T>,
+    deadline: Option<std::time::Instant>,
+}
+
+struct WorkerCache<T: Send + 'static> {
+    permit: Mutex<()>,
+    slot: Mutex<WorkerSlot<T>>,
+    condvar: std::sync::Condvar,
+    timer_started: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> WorkerCache<T> {
+    fn new() -> Self {
+        Self {
+            permit: Mutex::new(()),
+            slot: Mutex::new(WorkerSlot {
+                worker: None,
+                deadline: None,
+            }),
+            condvar: std::sync::Condvar::new(),
+            timer_started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_timer(&'static self) {
+        if self
+            .timer_started
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            std::thread::spawn(move || {
+                loop {
+                    let deadline = {
+                        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if slot.worker.is_none() {
+                                slot.deadline = None;
+                                slot = self.condvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            let Some(deadline) = slot.deadline else {
+                                slot = self.condvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            };
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                break deadline;
+                            }
+                            let (guard, _) = self
+                                .condvar
+                                .wait_timeout(slot, deadline - now)
+                                .unwrap_or_else(|e| e.into_inner());
+                            slot = guard;
+                        }
+                    };
+                    // Lock ordering is always permit -> slot; try_lock avoids blocking or
+                    // deadlocking if a request just started as the deadline expired.
+                    let Ok(_permit) = self.permit.try_lock() else {
+                        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.deadline == Some(deadline) {
+                            slot.deadline = None;
+                        }
+                        continue;
+                    };
+                    let evicted = {
+                        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot
+                            .deadline
+                            .is_some_and(|d| std::time::Instant::now() >= d)
+                        {
+                            slot.deadline = None;
+                            slot.worker.take()
+                        } else {
+                            None
+                        }
+                    };
+                    drop(_permit);
+                    drop(evicted);
+                }
+            });
+        }
+    }
+
+    fn schedule_idle(&'static self) {
+        self.ensure_timer();
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.worker.is_some() {
+            slot.deadline = Some(std::time::Instant::now() + IDLE_UNLOAD_DURATION);
+            self.condvar.notify_one();
+        } else {
+            slot.deadline = None;
+        }
+    }
+}
+
+struct CachedSynthesisWorker {
+    model_id: String,
+    worker: WorkerProcess,
+}
+
+fn synthesis_cache() -> &'static WorkerCache<CachedSynthesisWorker> {
+    static CACHE: OnceLock<WorkerCache<CachedSynthesisWorker>> = OnceLock::new();
+    CACHE.get_or_init(WorkerCache::new)
+}
+
+fn aligner_cache() -> &'static WorkerCache<WorkerProcess> {
+    static CACHE: OnceLock<WorkerCache<WorkerProcess>> = OnceLock::new();
+    CACHE.get_or_init(WorkerCache::new)
+}
+
+/// Unloads the cached synthesis worker if it currently holds `model_id`.
+pub fn unload_synthesis_model(model_id: &str) {
+    let cache = synthesis_cache();
+    let _permit = cache.permit.lock().unwrap_or_else(|e| e.into_inner());
+    let evicted = {
+        let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.worker.as_ref().is_some_and(|w| w.model_id == model_id) {
+            slot.deadline = None;
+            slot.worker.take()
+        } else {
+            None
+        }
+    };
+    drop(evicted);
+}
+
+/// Unloads the cached aligner worker.
+pub fn unload_aligner() {
+    let cache = aligner_cache();
+    let _permit = cache.permit.lock().unwrap_or_else(|e| e.into_inner());
+    let evicted = {
+        let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.deadline = None;
+        slot.worker.take()
+    };
+    drop(evicted);
 }
 
 struct ScopedEnv {
@@ -1610,113 +1750,85 @@ fn emit_worker_msg(stdout: &Mutex<std::io::Stdout>, value: &Value) {
     let _ = out.flush();
 }
 
-/// Streaming single-process `ffmpeg` MP3 encoder: keeps one encoder across all lines so the MP3
-/// is a seamless stream, and emits encoded bytes on a reader thread as soon as they are produced.
+/// In-process LAME MP3 encoder matching `@breezystack/lamejs`: keeps one encoder across all lines
+/// so the MP3 is a seamless stream, preserves the input sample rate at CBR 48 kbps (<= 32 kHz) or
+/// 64 kbps (> 32 kHz), writes no VBR/ID3 tags, and requires no external `ffmpeg` binary.
 struct StreamingMp3Encoder {
-    stdin: Option<std::process::ChildStdin>,
-    child: std::process::Child,
-    reader: Option<std::thread::JoinHandle<()>>,
+    encoder: mp3lame_encoder::Encoder,
+    on_chunk: Box<dyn FnMut(&[u8])>,
+    buf: Vec<u8>,
 }
 
 impl StreamingMp3Encoder {
-    fn start(
-        sample_rate: i32,
-        on_chunk: impl FnMut(Vec<u8>) + Send + 'static,
-    ) -> Result<Self, String> {
-        let ffmpeg =
-            crate::voice::which_cli(&["ffmpeg"]).ok_or_else(|| "unavailable".to_string())?;
-        let kbps = mp3_kbps(sample_rate);
-        let mut child = std::process::Command::new(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "nobuffer",
-                "-f",
-                "s16le",
-                "-ar",
-                &sample_rate.to_string(),
-                "-ac",
-                "1",
-                "-i",
-                "pipe:0",
-                "-codec:a",
-                "libmp3lame",
-                "-b:a",
-                &format!("{kbps}k"),
-                "-flush_packets",
-                "1",
-                "-f",
-                "mp3",
-                "pipe:1",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+    fn start(sample_rate: i32, on_chunk: impl FnMut(&[u8]) + 'static) -> Result<Self, String> {
+        let rate = u32::try_from(sample_rate).map_err(|_| "unavailable".to_string())?;
+        let out_rate = std::num::NonZeroU32::new(rate);
+        let brate = if mp3_kbps(sample_rate) >= 64 {
+            mp3lame_encoder::Bitrate::Kbps64
+        } else {
+            mp3lame_encoder::Bitrate::Kbps48
+        };
+        let mut builder =
+            mp3lame_encoder::Builder::new().ok_or_else(|| "unavailable".to_string())?;
+        builder
+            .set_num_channels(1)
             .map_err(|_| "unavailable".to_string())?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "unavailable".to_string())?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "unavailable".to_string())?;
-        let reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut cb = on_chunk;
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = stdout.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                cb(buf[..n].to_vec());
-            }
-        });
+        builder
+            .set_sample_rate(rate)
+            .map_err(|_| "unavailable".to_string())?;
+        builder
+            .set_output_sample_rate(out_rate)
+            .map_err(|_| "unavailable".to_string())?;
+        builder
+            .set_brate(brate)
+            .map_err(|_| "unavailable".to_string())?;
+        builder
+            .set_mode(mp3lame_encoder::Mode::Mono)
+            .map_err(|_| "unavailable".to_string())?;
+        builder
+            .set_vbr_mode(mp3lame_encoder::VbrMode::Off)
+            .map_err(|_| "unavailable".to_string())?;
+        builder
+            .set_to_write_vbr_tag(false)
+            .map_err(|_| "unavailable".to_string())?;
+        let encoder = builder.build().map_err(|_| "unavailable".to_string())?;
         Ok(Self {
-            stdin: Some(stdin),
-            child,
-            reader: Some(reader),
+            encoder,
+            on_chunk: Box::new(on_chunk),
+            buf: Vec::new(),
         })
     }
 
     fn write_pcm(&mut self, pcm: &[i16]) -> Result<(), String> {
-        use std::io::Write;
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("unavailable".into());
-        };
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for &s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
+        if pcm.is_empty() {
+            return Ok(());
         }
-        stdin
-            .write_all(&bytes)
-            .map_err(|_| "unavailable".to_string())
+        self.buf.clear();
+        self.buf
+            .reserve(mp3lame_encoder::max_required_buffer_size(pcm.len()));
+        self.encoder
+            .encode_to_vec(mp3lame_encoder::MonoPcm(pcm), &mut self.buf)
+            .map_err(|_| "unavailable".to_string())?;
+        if !self.buf.is_empty() {
+            (self.on_chunk)(&self.buf);
+        }
+        Ok(())
     }
 
     fn finish(mut self) -> Result<(), String> {
-        drop(self.stdin.take());
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        self.buf.clear();
+        self.buf
+            .reserve(mp3lame_encoder::max_required_buffer_size(0));
+        self.encoder
+            .flush_to_vec::<mp3lame_encoder::FlushGap>(&mut self.buf)
+            .map_err(|_| "unavailable".to_string())?;
+        if !self.buf.is_empty() {
+            (self.on_chunk)(&self.buf);
         }
-        let status = self.child.wait().map_err(|_| "unavailable".to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("unavailable".into())
-        }
+        Ok(())
     }
 
-    fn kill(&mut self) {
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
+    fn kill(&mut self) {}
 }
 
 struct LoadedModel {
@@ -2286,7 +2398,7 @@ fn run_worker_synthesize(
                         &out_clone,
                         &json!({
                             "type": "t3-synthesis-chunk",
-                            "bytes": base64::engine::general_purpose::STANDARD.encode(&chunk)
+                            "bytes": base64::engine::general_purpose::STANDARD.encode(chunk)
                         }),
                     );
                 })?);
@@ -2666,6 +2778,10 @@ impl WorkerProcess {
             .unwrap_or_default())
     }
 
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Terminates the isolated worker immediately without invoking native dispose.
     pub fn kill(&mut self) {
         drop(self.stdin.take());
@@ -2680,8 +2796,89 @@ impl Drop for WorkerProcess {
     }
 }
 
-/// Runs local speech synthesis in an isolated child process and streams MP3 chunks and PCM slices
-/// as they are produced. Never falls back to CLI tools or operating-system voices.
+fn ensure_synthesis_worker(
+    model_id: &str,
+    lib_path: &Path,
+    backend: &str,
+    model_path: &Path,
+    espeak_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<(), String> {
+    let cache = synthesis_cache();
+    {
+        let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let reusable = slot
+            .worker
+            .as_mut()
+            .is_some_and(|w| w.model_id == model_id && w.worker.is_alive());
+        if reusable {
+            return Ok(());
+        }
+        let old = slot.worker.take();
+        slot.deadline = None;
+        drop(slot);
+        drop(old);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 8))
+        .unwrap_or(1);
+    let worker = WorkerProcess::spawn_synthesis(
+        lib_path,
+        backend,
+        model_path,
+        espeak_path,
+        cache_dir,
+        threads,
+    )?;
+    let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+    slot.worker = Some(CachedSynthesisWorker {
+        model_id: model_id.to_string(),
+        worker,
+    });
+    slot.deadline = None;
+    Ok(())
+}
+
+/// Loads an installed local synthesis model ahead of playback and schedules the 10-minute idle
+/// unload, matching `LocalSpeechSynthesis.prepare`.
+pub fn prepare(state: &AppState, model_id: &str) {
+    let Some(model) = model_by_id(model_id) else {
+        return;
+    };
+    let Ok(runtime) = current_runtime() else {
+        return;
+    };
+    if !runtime_ready(state, runtime) || !file_ready(state, &model.file) {
+        return;
+    }
+    let espeak_path = match &model.espeak_data {
+        Some(espeak) if file_ready(state, espeak) => Some(file_path(state, espeak)),
+        Some(_) => return,
+        None => None,
+    };
+    let cache = synthesis_cache();
+    let _permit = cache.permit.lock().unwrap_or_else(|e| e.into_inner());
+    let lib_path = library_path(state, runtime);
+    let model_path = file_path(state, &model.file);
+    let cache_dir = espeak_cache_dir(state);
+    let _ = ensure_synthesis_worker(
+        &model.id,
+        &lib_path,
+        runtime.backend,
+        &model_path,
+        espeak_path.as_deref(),
+        if espeak_path.is_some() {
+            Some(cache_dir.as_path())
+        } else {
+            None
+        },
+    );
+    cache.schedule_idle();
+}
+
+/// Runs local speech synthesis in a warm isolated child process (cached for 10 minutes idle) and
+/// streams MP3 chunks and PCM slices as they are produced. Never falls back to CLI tools or
+/// operating-system voices.
 pub fn stream_synthesize(
     state: &AppState,
     request: &Value,
@@ -2689,11 +2886,10 @@ pub fn stream_synthesize(
     on_part: impl FnMut(SynthesisPart),
 ) -> Result<(), String> {
     let resolved = resolve_request(state, request)?;
-    let _guard = synthesis_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).clamp(1, 8))
-        .unwrap_or(1);
-    let mut worker = WorkerProcess::spawn_synthesis(
+    let cache = synthesis_cache();
+    let _permit = cache.permit.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_synthesis_worker(
+        &resolved.model_id,
         &resolved.lib_path,
         resolved.runtime.backend,
         &resolved.model_path,
@@ -2703,11 +2899,16 @@ pub fn stream_synthesize(
         } else {
             None
         },
-        threads,
     )
     .map_err(|_| "unavailable".to_string())?;
+    let mut cached = {
+        let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.deadline = None;
+        slot.worker.take()
+    }
+    .ok_or_else(|| "unavailable".to_string())?;
     let language = if resolved.takes_language {
-        local_synthesis_language(&resolved.language_setting, &worker.languages)
+        local_synthesis_language(&resolved.language_setting, &cached.worker.languages)
     } else {
         None
     };
@@ -2726,12 +2927,22 @@ pub fn stream_synthesize(
     if let Some(vc) = &resolved.voice_clip {
         worker_req["voiceClip"] = json!(vc.to_string_lossy());
     }
-    worker
-        .synthesize_stream(&worker_req, cancelled, on_part)
-        .map_err(|_| "unavailable".to_string())
+    let res = cached
+        .worker
+        .synthesize_stream(&worker_req, cancelled, on_part);
+    if res.is_ok() && cached.worker.is_alive() {
+        let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.worker = Some(cached);
+        drop(slot);
+        cache.schedule_idle();
+    } else {
+        drop(cached);
+    }
+    res.map_err(|_| "unavailable".to_string())
 }
 
-/// Aligns a stretch of mono i16 PCM to the words in `span` using the isolated MMS-300M worker.
+/// Aligns a stretch of mono i16 PCM to the words in `span` using the warm isolated MMS-300M worker
+/// (cached for 10 minutes idle).
 pub fn align_span(
     state: &AppState,
     text: &str,
@@ -2784,9 +2995,43 @@ pub fn align_span(
         .unwrap_or(1);
     let lib_path = library_path(state, runtime);
     let model_path = file_path(state, &speech_aligner_file());
-    let aligned = WorkerProcess::spawn_aligner(&lib_path, runtime.backend, &model_path, threads)
-        .and_then(|mut worker| worker.align(pcm, rate, &transcript, align_lang))
-        .unwrap_or_default();
+    let cache = aligner_cache();
+    let aligned = {
+        let _permit = cache.permit.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = {
+            let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.deadline = None;
+            slot.worker.take()
+        };
+        let mut worker_opt = match existing {
+            Some(mut w) => {
+                if w.is_alive() {
+                    Some(w)
+                } else {
+                    drop(w);
+                    WorkerProcess::spawn_aligner(&lib_path, runtime.backend, &model_path, threads)
+                        .ok()
+                }
+            }
+            None => {
+                WorkerProcess::spawn_aligner(&lib_path, runtime.backend, &model_path, threads).ok()
+            }
+        };
+        let res = worker_opt
+            .as_mut()
+            .and_then(|w| w.align(pcm, rate, &transcript, align_lang).ok());
+        if let Some(mut w) = worker_opt {
+            if res.is_some() && w.is_alive() {
+                let mut slot = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+                slot.worker = Some(w);
+                drop(slot);
+                cache.schedule_idle();
+            } else {
+                drop(w);
+            }
+        }
+        res.unwrap_or_default()
+    };
     let expected = spelled.iter().filter(|&&b| b).count();
     let complete = aligned.len() == expected;
     if complete {
@@ -3049,5 +3294,49 @@ mod tests {
         assert_eq!(dur.seconds, 0.0);
         dur.push(&stream[200..]);
         assert!((dur.seconds - (2.0 * 1152.0 / 44100.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lame_streaming_encoder_matches_lamejs_params() {
+        for (rate, expected_kbps, expected_version_bits, expected_sr_bits) in [
+            (24_000, 48, 0b10u8, 0b01u8), // MPEG2, 24 kHz, 48 kbps
+            (44_100, 64, 0b11u8, 0b00u8), // MPEG1, 44.1 kHz, 64 kbps
+        ] {
+            assert_eq!(mp3_kbps(rate), expected_kbps);
+            let out = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+            let out_c = std::sync::Arc::clone(&out);
+            let mut enc = StreamingMp3Encoder::start(rate, move |chunk| {
+                out_c.lock().unwrap().extend_from_slice(chunk);
+            })
+            .expect("lame encoder should initialize without ffmpeg");
+            // 0.25s sine wave at 440 Hz
+            let n = (rate / 4) as usize;
+            let pcm: Vec<i16> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / rate as f32;
+                    ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0) as i16
+                })
+                .collect();
+            enc.write_pcm(&pcm).expect("encode pcm");
+            enc.finish().expect("flush encoder");
+
+            let bytes = out.lock().unwrap();
+            assert!(!bytes.is_empty());
+            assert_ne!(&bytes[..3], b"ID3", "should not write ID3v2 tag");
+            assert_eq!(bytes[0], 0xFF);
+            assert_eq!(bytes[1] & 0xE0, 0xE0);
+            let version = (bytes[1] >> 3) & 0x03;
+            let layer = (bytes[1] >> 1) & 0x03;
+            let sr_index = (bytes[2] >> 2) & 0x03;
+            let mode = (bytes[3] >> 6) & 0x03;
+            assert_eq!(version, expected_version_bits);
+            assert_eq!(layer, 0b01, "Layer III");
+            assert_eq!(sr_index, expected_sr_bits);
+            assert_eq!(mode, 0b11, "mono");
+
+            let mut dur = Mp3Duration::default();
+            dur.push(&bytes);
+            assert!(dur.seconds >= 0.25, "encoded duration={}", dur.seconds);
+        }
     }
 }
