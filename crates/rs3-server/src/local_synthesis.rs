@@ -12,7 +12,87 @@ use std::sync::{Mutex, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 pub const AUDIO_CPP_VERSION: &str = "t3-2026.11.30";
+pub const WORD_TIMING_MODEL_ID: &str = "word-timing";
+pub const MP3_ENCODER_DELAY_SAMPLES: i32 = 1105;
+pub const READ_ALOUD_LEVEL_INTERVAL_MS: f64 = 50.0;
+pub const WORKER_ARG: &str = "--__speech-worker";
+const ENCODE_SLICE_SAMPLES: usize = 1152 * 20;
 const CATALOG_JSON: &str = include_str!("../assets/local-synthesis-catalog.json");
+
+pub const SPEECH_ALIGNER_FILE: SpeechModelFileRef = SpeechModelFileRef {
+    id: "yashsingh1/mms-forced-aligner-gguf",
+    revision: "27a009eb567352da0f88adc3e4c02184dd8fe9fe",
+    filename: "mms-forced-aligner-q4_k.gguf",
+    size: 205_171_744,
+    sha256: "fe9fddf7040a98e3ed5d8792663556b1d35d58f82790917ed600367a6ec1e9c3",
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct SpeechModelFileRef {
+    pub id: &'static str,
+    pub revision: &'static str,
+    pub filename: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
+impl SpeechModelFileRef {
+    pub fn to_model_file(self) -> ModelFile {
+        ModelFile {
+            id: self.id.to_string(),
+            revision: self.revision.to_string(),
+            filename: self.filename.to_string(),
+            url: None,
+            size: self.size,
+            sha256: self.sha256.to_string(),
+        }
+    }
+}
+
+pub fn speech_aligner_file() -> ModelFile {
+    SPEECH_ALIGNER_FILE.to_model_file()
+}
+
+pub fn word_timing_ready(state: &AppState) -> bool {
+    let Ok(runtime) = current_runtime() else {
+        return false;
+    };
+    runtime_ready(state, runtime) && file_ready(state, &speech_aligner_file())
+}
+
+pub fn word_timing_install(state: &AppState) -> Option<Value> {
+    let runtime = current_runtime().ok()?;
+    let file = speech_aligner_file();
+    let rt_ready = runtime_ready(state, runtime);
+    let ready = rt_ready && file_ready(state, &file);
+    if ready {
+        Some(json!({ "state": "installed", "size": file.size }))
+    } else {
+        let missing = if file_ready(state, &file) {
+            0
+        } else {
+            file.size
+        };
+        let rt_size = if rt_ready { 0 } else { runtime.size };
+        Some(json!({ "state": "downloadable", "size": missing + rt_size }))
+    }
+}
+
+/// UTF-16 offsets of the request text that a part of the audio speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpeechSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AlignedWord {
+    pub word: String,
+    #[serde(rename = "startSeconds")]
+    pub start_seconds: f64,
+    #[serde(rename = "endSeconds")]
+    pub end_seconds: f64,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioCppRuntime {
@@ -382,6 +462,9 @@ pub fn catalog_json(state: &AppState) -> Value {
         "speedAppliedByProvider": true,
         "models": models
     });
+    if let Some(word_timing) = word_timing_install(state) {
+        out["wordTimingModel"] = word_timing;
+    }
     if let Some(err) = unavailable_err {
         out["error"] = json!(err);
     }
@@ -675,10 +758,10 @@ pub fn supertonic_text(text: &str) -> String {
         .join("\n")
 }
 
-/// Splits text into non-empty sentence spans across lines.
+/// Splits text into non-empty sentence spans across lines using UTF-16 offsets (matching JS).
 pub fn speech_sentence_spans(text: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
-    let mut offset = 0usize;
+    let mut utf16_offset = 0usize;
     for line in text.split('\n') {
         let mut start = 0usize;
         let bytes = line.as_bytes();
@@ -703,8 +786,9 @@ pub fn speech_sentence_spans(text: &str) -> Vec<(String, usize, usize)> {
                 let trimmed = seg.trim();
                 if !trimmed.is_empty() {
                     let lead = seg.len() - seg.trim_start().len();
-                    let abs_start = offset + start + lead;
-                    out.push((trimmed.to_string(), abs_start, abs_start + trimmed.len()));
+                    let u16_start = utf16_offset + line[..start + lead].encode_utf16().count();
+                    let u16_len = trimmed.encode_utf16().count();
+                    out.push((trimmed.to_string(), u16_start, u16_start + u16_len));
                 }
                 start = end;
                 i = end;
@@ -717,13 +801,349 @@ pub fn speech_sentence_spans(text: &str) -> Vec<(String, usize, usize)> {
             let trimmed = seg.trim();
             if !trimmed.is_empty() {
                 let lead = seg.len() - seg.trim_start().len();
-                let abs_start = offset + start + lead;
-                out.push((trimmed.to_string(), abs_start, abs_start + trimmed.len()));
+                let u16_start = utf16_offset + line[..start + lead].encode_utf16().count();
+                let u16_len = trimmed.encode_utf16().count();
+                out.push((trimmed.to_string(), u16_start, u16_start + u16_len));
             }
         }
-        offset += line.len() + 1;
+        utf16_offset += line.encode_utf16().count() + 1;
     }
     out
+}
+
+/// Converts a UTF-16 offset span `(start, end)` in `text` to a UTF-8 byte slice.
+pub fn slice_utf16(text: &str, start: usize, end: usize) -> &str {
+    let mut byte_start = text.len();
+    let mut byte_end = text.len();
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if u16_pos == start && byte_start == text.len() {
+            byte_start = byte_idx;
+        }
+        if u16_pos == end {
+            byte_end = byte_idx;
+            break;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    if u16_pos == start && byte_start == text.len() {
+        byte_start = text.len();
+    }
+    if byte_start > byte_end {
+        ""
+    } else {
+        &text[byte_start..byte_end]
+    }
+}
+
+/// The whitespace-separated words of `text`, as UTF-16 offsets (matching `wordAlignment.ts`).
+pub fn text_words(text: &str) -> Vec<SpeechSpan> {
+    let mut out = Vec::new();
+    let mut u16_pos = 0usize;
+    let mut word_start: Option<usize> = None;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if let Some(start) = word_start.take() {
+                out.push(SpeechSpan {
+                    start,
+                    end: u16_pos,
+                });
+            }
+        } else if word_start.is_none() {
+            word_start = Some(u16_pos);
+        }
+        u16_pos += ch.len_utf16();
+    }
+    if let Some(start) = word_start {
+        out.push(SpeechSpan {
+            start,
+            end: u16_pos,
+        });
+    }
+    out
+}
+
+/// Spreads words over `[start_seconds, end_seconds]` by length with pauses after punctuation.
+pub fn estimate_words_for_spans(
+    text: &str,
+    words: &[SpeechSpan],
+    start_seconds: f64,
+    end_seconds: f64,
+) -> Vec<Value> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|span| {
+            let word = slice_utf16(text, span.start, span.end);
+            let pause = match word.chars().last() {
+                Some('.' | '!' | '?' | '。' | '！' | '？') => 4.0,
+                Some(',' | ';' | ':' | '，' | '、' | '；' | '：') => 2.0,
+                _ => 0.0,
+            };
+            (span.end.saturating_sub(span.start) as f64) + 1.0 + pause
+        })
+        .collect();
+    let total = {
+        let s: f64 = weights.iter().sum();
+        if s == 0.0 {
+            1.0
+        } else {
+            s
+        }
+    };
+    let span_secs = (end_seconds - start_seconds).max(0.0);
+    let mut elapsed = 0.0f64;
+    words
+        .iter()
+        .zip(weights.iter())
+        .map(|(w, &weight)| {
+            let s = start_seconds + (elapsed / total) * span_secs;
+            elapsed += weight;
+            let e = start_seconds + (elapsed / total) * span_secs;
+            json!({
+                "start": w.start,
+                "end": w.end,
+                "startSeconds": s,
+                "endSeconds": e
+            })
+        })
+        .collect()
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+/// A word as the MMS-300M aligner spells it: lowercase ASCII letters and apostrophes, or `None`
+/// when it has letters outside the Latin script. Matches `SpeechAligner.ts`.
+pub fn aligner_spelling(word: &str) -> Option<String> {
+    let mut spelled = String::new();
+    for ch in word.to_lowercase().nfkd() {
+        if ch.is_ascii_lowercase() || ch == '\'' {
+            spelled.push(ch);
+        } else if let Some(rep) = match ch {
+            'ß' => Some("ss"),
+            'æ' => Some("ae"),
+            'œ' => Some("oe"),
+            'ø' => Some("o"),
+            'đ' => Some("d"),
+            'ð' => Some("d"),
+            'þ' => Some("th"),
+            'ł' => Some("l"),
+            'ı' => Some("i"),
+            'ŋ' => Some("ng"),
+            'ħ' => Some("h"),
+            _ => None,
+        } {
+            spelled.push_str(rep);
+        } else if is_combining_mark(ch) {
+            continue;
+        } else if ch.is_alphabetic() {
+            return None;
+        }
+    }
+    Some(spelled)
+}
+
+/// Times the words of `text` in `span` from `aligned`, spreading untimed words between timed
+/// neighbors. Matches `timeSpanWords` in `SpeechAligner.ts`.
+pub fn time_span_words(
+    text: &str,
+    span: SpeechSpan,
+    spelled: &[bool],
+    aligned: &[AlignedWord],
+    audio_start: f64,
+    audio_end: f64,
+) -> Vec<Value> {
+    let words: Vec<SpeechSpan> = text_words(text)
+        .into_iter()
+        .filter(|w| w.start >= span.start && w.end <= span.end)
+        .collect();
+    let mut out = Vec::new();
+    let mut next = 0usize;
+    let mut untimed: Vec<SpeechSpan> = Vec::new();
+    let mut previous_end = audio_start;
+    let flush = |out: &mut Vec<Value>, untimed: &mut Vec<SpeechSpan>, prev: f64, until: f64| {
+        if !untimed.is_empty() {
+            out.extend(estimate_words_for_spans(text, untimed, prev, until));
+            untimed.clear();
+        }
+    };
+    for (idx, word) in words.into_iter().enumerate() {
+        let timed = if spelled.get(idx).copied().unwrap_or(false) {
+            let item = aligned.get(next);
+            next += 1;
+            item
+        } else {
+            None
+        };
+        let Some(timed) = timed else {
+            untimed.push(word);
+            continue;
+        };
+        let start_seconds = audio_start + timed.start_seconds;
+        flush(&mut out, &mut untimed, previous_end, start_seconds);
+        let end_seconds = audio_start + timed.end_seconds;
+        out.push(json!({
+            "start": word.start,
+            "end": word.end,
+            "startSeconds": start_seconds,
+            "endSeconds": end_seconds
+        }));
+        previous_end = end_seconds;
+    }
+    flush(&mut out, &mut untimed, previous_end, audio_end);
+    out
+}
+
+/// Computes read-aloud loudness levels from mono i16 PCM matching `synthesisTimings.ts`.
+pub fn speech_levels(pcm: &[i16], rate: i32, start_seconds: f64) -> Vec<Value> {
+    if pcm.is_empty() || rate <= 0 {
+        return Vec::new();
+    }
+    let window = ((rate as f64 * READ_ALOUD_LEVEL_INTERVAL_MS) / 1000.0)
+        .round()
+        .max(1.0) as usize;
+    let mut levels = Vec::new();
+    let mut start = 0usize;
+    while start < pcm.len() {
+        let end = (start + window).min(pcm.len());
+        let mut sum = 0.0f64;
+        for &sample in &pcm[start..end] {
+            let norm = sample as f64 / 32768.0;
+            sum += norm * norm;
+        }
+        let mean_square = sum / (end - start) as f64;
+        let raw_level = (mean_square.sqrt() * 8.0).min(1.0);
+        let seconds =
+            ((start_seconds + (start + end) as f64 / 2.0 / rate as f64) * 1000.0).round() / 1000.0;
+        let level = (raw_level * 100.0).round() / 100.0;
+        levels.push(json!({ "seconds": seconds, "level": level }));
+        start += window;
+    }
+    levels
+}
+
+const MPEG1_LAYER3_KBPS: [u32; 15] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+const MPEG2_LAYER3_KBPS: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const MPEG1_RATES: [u32; 4] = [44100, 48000, 32000, 0];
+
+fn mp3_frame_header(bytes: &[u8], at: usize) -> Option<(usize, f64)> {
+    let sync = *bytes.get(at)?;
+    let flags = *bytes.get(at + 1)?;
+    let info = *bytes.get(at + 2)?;
+    if sync != 0xFF || (flags & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version = (flags >> 3) & 3;
+    if version == 1 || ((flags >> 1) & 3) != 1 {
+        return None;
+    }
+    let mpeg1 = version == 3;
+    let br_idx = (info >> 4) as usize;
+    let kbps = if mpeg1 {
+        *MPEG1_LAYER3_KBPS.get(br_idx)?
+    } else {
+        *MPEG2_LAYER3_KBPS.get(br_idx)?
+    };
+    let base = *MPEG1_RATES.get(((info >> 2) & 3) as usize)?;
+    if kbps == 0 || base == 0 {
+        return None;
+    }
+    let rate = if mpeg1 {
+        base
+    } else if version == 2 {
+        base / 2
+    } else {
+        base / 4
+    };
+    let samples = if mpeg1 { 1152u32 } else { 576u32 };
+    let padding = ((info >> 1) & 1) as usize;
+    let length = ((samples / 8) * kbps * 1000 / rate) as usize + padding;
+    Some((length, samples as f64 / rate as f64))
+}
+
+/// Finds the MP3 frame playing at `seconds`, returning `(byte_offset, frame_start_seconds)`.
+pub fn mp3_frame_at(bytes: &[u8], seconds: f64) -> Option<(usize, f64)> {
+    let mut at = if bytes.len() >= 10 && bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33 {
+        10 + (((bytes[6] as usize) << 21)
+            | ((bytes[7] as usize) << 14)
+            | ((bytes[8] as usize) << 7)
+            | (bytes[9] as usize))
+    } else {
+        0
+    };
+    let mut elapsed = 0.0f64;
+    while at + 4 <= bytes.len() {
+        let Some((len, secs)) = mp3_frame_header(bytes, at) else {
+            at += 1;
+            continue;
+        };
+        if len == 0 || at + len > bytes.len() {
+            return None;
+        }
+        if elapsed + secs > seconds {
+            return Some((at, elapsed));
+        }
+        elapsed += secs;
+        at += len;
+    }
+    None
+}
+
+/// Streaming MP3 frame duration counter matching `mp3Duration()` in `synthesisTimings.ts`.
+#[derive(Default)]
+pub struct Mp3Duration {
+    carry: Vec<u8>,
+    skip: usize,
+    started: bool,
+    pub seconds: f64,
+}
+
+impl Mp3Duration {
+    pub fn push(&mut self, chunk: &[u8]) {
+        let mut bytes = Vec::with_capacity(self.carry.len() + chunk.len());
+        bytes.extend_from_slice(&self.carry);
+        bytes.extend_from_slice(chunk);
+        if !self.started {
+            if bytes.len() < 10 {
+                self.carry = bytes;
+                return;
+            }
+            self.started = true;
+            if bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33 {
+                self.skip = 10
+                    + (((bytes[6] as usize) << 21)
+                        | ((bytes[7] as usize) << 14)
+                        | ((bytes[8] as usize) << 7)
+                        | (bytes[9] as usize));
+            }
+        }
+        let skipped = self.skip.min(bytes.len());
+        self.skip -= skipped;
+        let view = &bytes[skipped..];
+        let mut at = 0usize;
+        while at + 4 <= view.len() {
+            let Some((len, secs)) = mp3_frame_header(view, at) else {
+                at += 1;
+                continue;
+            };
+            if len == 0 || at + len > view.len() {
+                break;
+            }
+            self.seconds += secs;
+            at += len;
+        }
+        self.carry = view[at..].to_vec();
+    }
 }
 
 #[repr(C)]
@@ -786,8 +1206,19 @@ type FnRequestCreate = unsafe extern "C" fn() -> *mut c_void;
 type FnRequestFree = unsafe extern "C" fn(*mut c_void);
 type FnRequestSetText = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
 type FnRequestSetOption = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type FnRequestSetAudio =
+    unsafe extern "C" fn(*mut c_void, *const f32, usize, c_int, c_int) -> c_int;
 type FnRequestSetVoiceAudio =
     unsafe extern "C" fn(*mut c_void, *const f32, usize, c_int, c_int) -> c_int;
+type FnWordCount = unsafe extern "C" fn(*mut c_void) -> usize;
+type FnWord = unsafe extern "C" fn(
+    *mut c_void,
+    usize,
+    *mut *const c_char,
+    *mut i64,
+    *mut i64,
+    *mut f32,
+) -> c_int;
 
 struct DynamicLib {
     #[cfg(windows)]
@@ -888,7 +1319,10 @@ struct AudioCppApi {
     request_free: FnRequestFree,
     request_set_text: FnRequestSetText,
     request_set_option: FnRequestSetOption,
+    request_set_audio: FnRequestSetAudio,
     request_set_voice_audio: FnRequestSetVoiceAudio,
+    word_count: FnWordCount,
+    word: FnWord,
 }
 
 macro_rules! load_sym {
@@ -931,11 +1365,14 @@ impl AudioCppApi {
             request_free: load_sym!(lib, "audiocpp_request_free", FnRequestFree),
             request_set_text: load_sym!(lib, "audiocpp_request_set_text", FnRequestSetText),
             request_set_option: load_sym!(lib, "audiocpp_request_set_option", FnRequestSetOption),
+            request_set_audio: load_sym!(lib, "audiocpp_request_set_audio", FnRequestSetAudio),
             request_set_voice_audio: load_sym!(
                 lib,
                 "audiocpp_request_set_voice_audio",
                 FnRequestSetVoiceAudio
             ),
+            word_count: load_sym!(lib, "audiocpp_result_word_count", FnWordCount),
+            word: load_sym!(lib, "audiocpp_result_word", FnWord),
             _lib: lib,
         };
         if (unsafe { (api.abi_version)() } >> 16) != 0 {
@@ -1047,12 +1484,33 @@ impl Drop for ScopedEnv {
     }
 }
 
-/// Synthesizes local speech using the native `audio.cpp` library and the exact model/eSpeak/voice
-/// files used by TypeScript. Never falls back to CLI tools or operating-system voices.
-///
-/// Error strings are `SpeechSynthesisError.reason` values:
-/// `"unavailable"`, `"model-unavailable"`, or `"missing-model"`.
-pub fn synthesize(state: &AppState, request: &Value) -> Result<Vec<u8>, String> {
+/// Output part delivered live by the local synthesis worker.
+#[derive(Debug)]
+pub enum SynthesisPart {
+    Audio(Vec<u8>),
+    Pcm {
+        pcm: Vec<i16>,
+        rate: i32,
+        span: SpeechSpan,
+    },
+}
+
+/// Validates model, voice, eSpeak, and runtime files before spawning an isolated worker.
+pub struct ResolvedLocalRequest {
+    pub runtime: AudioCppRuntime,
+    pub lib_path: PathBuf,
+    pub model_path: PathBuf,
+    pub espeak_path: Option<PathBuf>,
+    pub cache_dir: PathBuf,
+    pub model_id: String,
+    pub lines: Vec<(String, SpeechSpan)>,
+    pub options: HashMap<String, String>,
+    pub takes_language: bool,
+    pub language_setting: String,
+    pub voice_clip: Option<PathBuf>,
+}
+
+pub fn resolve_request(state: &AppState, request: &Value) -> Result<ResolvedLocalRequest, String> {
     let runtime = current_runtime().map_err(|_| "unavailable".to_string())?;
     let model_id = request.get("model").and_then(Value::as_str).unwrap_or("");
     let Some(definition) = model_by_id(model_id) else {
@@ -1091,40 +1549,230 @@ pub fn synthesize(state: &AppState, request: &Value) -> Result<Vec<u8>, String> 
     let language_setting = request
         .get("language")
         .and_then(Value::as_str)
-        .unwrap_or("auto");
+        .unwrap_or("auto")
+        .to_string();
 
-    let lib_path = library_path(state, runtime);
-    let model_path = file_path(state, &definition.file);
-    let cache_dir = espeak_cache_dir(state);
-    let voice_audio = match (&voice.clip, &voice_path) {
-        (Some(_), Some(vp)) => {
-            let bytes = std::fs::read(vp).map_err(|_| "unavailable".to_string())?;
-            Some(wav_audio(&bytes).map_err(|_| "unavailable".to_string())?)
+    let mut options: HashMap<String, String> = definition.options.clone();
+    if let Some(clip) = &voice.clip {
+        if let Some(key) = &definition.clip_text {
+            options.insert(key.clone(), clip.text.clone());
         }
-        _ => None,
+    } else if let Some(vp) = &voice_path {
+        if let Some(s) = vp.to_str() {
+            options.insert("voice_embedding_file".into(), s.to_string());
+        }
+    } else if definition.voice_option != Some(false) {
+        options.insert("voice_id".into(), voice.id.clone());
+    }
+    if definition.applies_speed {
+        options.insert("speed".into(), speed.to_string());
+    }
+
+    let lines = speech_sentence_spans(text)
+        .into_iter()
+        .map(|(line, start, end)| {
+            let cleaned = if definition.speakable.as_deref() == Some("supertonic") {
+                supertonic_text(&line)
+            } else {
+                line
+            };
+            (cleaned, SpeechSpan { start, end })
+        })
+        .filter(|(l, _)| !l.trim().is_empty())
+        .collect();
+
+    Ok(ResolvedLocalRequest {
+        runtime,
+        lib_path: library_path(state, runtime),
+        model_path: file_path(state, &definition.file),
+        espeak_path,
+        cache_dir: espeak_cache_dir(state),
+        model_id: definition.id.clone(),
+        lines,
+        options,
+        takes_language: definition.takes_language != Some(false),
+        language_setting,
+        voice_clip: if voice.clip.is_some() {
+            voice_path
+        } else {
+            None
+        },
+    })
+}
+
+fn emit_worker_msg(stdout: &Mutex<std::io::Stdout>, value: &Value) {
+    use std::io::Write;
+    let Ok(mut out) = stdout.lock() else {
+        return;
     };
+    let _ = serde_json::to_writer(&mut *out, value);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
 
-    let _guard = synthesis_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _env = espeak_path.as_ref().map(|ep| {
-        ScopedEnv::set(&[
-            ("AUDIOCPP_ESPEAK_DATA", ep.clone()),
-            ("AUDIOCPP_ESPEAK_CACHE", cache_dir.clone()),
-        ])
-    });
+/// Streaming single-process `ffmpeg` MP3 encoder: keeps one encoder across all lines so the MP3
+/// is a seamless stream, and emits encoded bytes on a reader thread as soon as they are produced.
+struct StreamingMp3Encoder {
+    stdin: Option<std::process::ChildStdin>,
+    child: std::process::Child,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
 
-    let api = AudioCppApi::load(&lib_path).map_err(|_| "unavailable".to_string())?;
-    let mut registry: *mut c_void = std::ptr::null_mut();
-    api.check(
-        unsafe { (api.registry_create)(std::ptr::null(), &mut registry) },
-        "registry creation",
-    )
-    .map_err(|_| "unavailable".to_string())?;
-
-    let synth_result = (|| -> Result<(Vec<i16>, i32), String> {
-        let model_cpath = CString::new(model_path.to_str().ok_or("unavailable")?)
+impl StreamingMp3Encoder {
+    fn start(
+        sample_rate: i32,
+        on_chunk: impl FnMut(Vec<u8>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let ffmpeg =
+            crate::voice::which_cli(&["ffmpeg"]).ok_or_else(|| "unavailable".to_string())?;
+        let kbps = mp3_kbps(sample_rate);
+        let mut child = std::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-f",
+                "s16le",
+                "-ar",
+                &sample_rate.to_string(),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                &format!("{kbps}k"),
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|_| "unavailable".to_string())?;
-        let mut model: *mut c_void = std::ptr::null_mut();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "unavailable".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "unavailable".to_string())?;
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut cb = on_chunk;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                cb(buf[..n].to_vec());
+            }
+        });
+        Ok(Self {
+            stdin: Some(stdin),
+            child,
+            reader: Some(reader),
+        })
+    }
+
+    fn write_pcm(&mut self, pcm: &[i16]) -> Result<(), String> {
+        use std::io::Write;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("unavailable".into());
+        };
+        let mut bytes = Vec::with_capacity(pcm.len() * 2);
+        for &s in pcm {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        stdin
+            .write_all(&bytes)
+            .map_err(|_| "unavailable".to_string())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        drop(self.stdin.take());
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let status = self.child.wait().map_err(|_| "unavailable".to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("unavailable".into())
+        }
+    }
+
+    fn kill(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+struct LoadedModel {
+    api: AudioCppApi,
+    registry: *mut c_void,
+    model: *mut c_void,
+    session: *mut c_void,
+    streaming: bool,
+    backend: String,
+    languages: Vec<String>,
+    _env: Option<ScopedEnv>,
+}
+
+impl Drop for LoadedModel {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                (self.api.session_free)(self.session);
+            }
+            if !self.model.is_null() {
+                (self.api.model_free)(self.model);
+            }
+            if !self.registry.is_null() {
+                (self.api.registry_free)(self.registry);
+            }
+        }
+    }
+}
+
+impl LoadedModel {
+    fn load(
+        lib_path: &Path,
+        model_path: &Path,
+        preferred_backend: &str,
+        threads: c_int,
+        task: &str,
+        espeak_data: Option<PathBuf>,
+        espeak_cache: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let env = match (espeak_data, espeak_cache) {
+            (Some(data), Some(cache)) => Some(ScopedEnv::set(&[
+                ("AUDIOCPP_ESPEAK_DATA", data),
+                ("AUDIOCPP_ESPEAK_CACHE", cache),
+            ])),
+            _ => None,
+        };
+        let api = AudioCppApi::load(lib_path)?;
+        let mut registry: *mut c_void = std::ptr::null_mut();
         api.check(
+            unsafe { (api.registry_create)(std::ptr::null(), &mut registry) },
+            "registry creation",
+        )?;
+        let model_cpath = CString::new(model_path.to_str().ok_or("Invalid model path.")?)
+            .map_err(|e| e.to_string())?;
+        let mut model: *mut c_void = std::ptr::null_mut();
+        if let Err(err) = api.check(
             unsafe {
                 (api.model_load)(
                     registry,
@@ -1135,338 +1783,1033 @@ pub fn synthesize(state: &AppState, request: &Value) -> Result<Vec<u8>, String> 
                 )
             },
             "model load",
-        )
-        .map_err(|_| "unavailable".to_string())?;
+        ) {
+            unsafe { (api.registry_free)(registry) };
+            return Err(err);
+        }
 
-        let session_result = (|| -> Result<(Vec<i16>, i32), String> {
-            let c_tts = CString::new("tts").unwrap();
-            let c_streaming = CString::new("streaming").unwrap();
-            let c_offline = CString::new("offline").unwrap();
-            let streaming =
-                unsafe { (api.model_supports)(model, c_tts.as_ptr(), c_streaming.as_ptr()) } == 1;
-            let mode = if streaming { &c_streaming } else { &c_offline };
-            if !streaming
-                && unsafe { (api.model_supports)(model, c_tts.as_ptr(), c_offline.as_ptr()) } == 0
-            {
-                return Err("unavailable".into());
+        let c_task = CString::new(task).unwrap();
+        let c_streaming = CString::new("streaming").unwrap();
+        let c_offline = CString::new("offline").unwrap();
+        let streaming = task == "tts"
+            && unsafe { (api.model_supports)(model, c_task.as_ptr(), c_streaming.as_ptr()) } == 1;
+        let mode = if streaming { &c_streaming } else { &c_offline };
+        if !streaming
+            && unsafe { (api.model_supports)(model, c_task.as_ptr(), c_offline.as_ptr()) } == 0
+        {
+            unsafe {
+                (api.model_free)(model);
+                (api.registry_free)(registry);
             }
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().saturating_sub(1).clamp(1, 8) as c_int)
-                .unwrap_or(1);
+            return Err(format!("This model does not support {task}."));
+        }
 
-            let open_session = |backend: &str| -> Result<*mut c_void, String> {
-                let c_backend = CString::new(backend).map_err(|_| "unavailable".to_string())?;
-                let cfg = BackendConfig {
-                    backend: c_backend.as_ptr(),
-                    device: 0,
-                    threads,
-                };
-                let mut session: *mut c_void = std::ptr::null_mut();
-                api.check(
+        let open_session = |backend: &str| -> Result<*mut c_void, String> {
+            let c_backend = CString::new(backend).map_err(|e| e.to_string())?;
+            let cfg = BackendConfig {
+                backend: c_backend.as_ptr(),
+                device: 0,
+                threads,
+            };
+            let mut session: *mut c_void = std::ptr::null_mut();
+            api.check(
+                unsafe {
+                    (api.session_create)(
+                        model,
+                        c_task.as_ptr(),
+                        mode.as_ptr(),
+                        &cfg,
+                        std::ptr::null_mut(),
+                        &mut session,
+                    )
+                },
+                "session creation",
+            )?;
+            Ok(session)
+        };
+
+        let mut backend = preferred_backend.to_string();
+        let session = match open_session(preferred_backend) {
+            Ok(s) => s,
+            Err(err) => {
+                if preferred_backend == "cpu" {
                     unsafe {
-                        (api.session_create)(
-                            model,
-                            c_tts.as_ptr(),
-                            mode.as_ptr(),
-                            &cfg,
-                            std::ptr::null_mut(),
-                            &mut session,
+                        (api.model_free)(model);
+                        (api.registry_free)(registry);
+                    }
+                    return Err(err);
+                }
+                backend = "cpu".to_string();
+                match open_session("cpu") {
+                    Ok(s) => s,
+                    Err(cpu_err) => {
+                        unsafe {
+                            (api.model_free)(model);
+                            (api.registry_free)(registry);
+                        }
+                        return Err(cpu_err);
+                    }
+                }
+            }
+        };
+
+        let lang_count = unsafe { (api.language_count)(model) };
+        let mut languages = Vec::with_capacity(lang_count);
+        for idx in 0..lang_count {
+            let mut ptr: *const c_char = std::ptr::null();
+            if unsafe { (api.language)(model, idx, &mut ptr) } == 0 && !ptr.is_null() {
+                if let Ok(s) = unsafe { CStr::from_ptr(ptr) }.to_str() {
+                    if !s.is_empty() {
+                        languages.push(s.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            api,
+            registry,
+            model,
+            session,
+            streaming,
+            backend,
+            languages,
+            _env: env,
+        })
+    }
+
+    fn align(
+        &self,
+        samples: &[f32],
+        sample_rate: i32,
+        channels: i32,
+        text: &str,
+        language: &str,
+        options: &HashMap<String, String>,
+    ) -> Result<Vec<AlignedWord>, String> {
+        let req = unsafe { (self.api.request_create)() };
+        if req.is_null() {
+            return Err("audio.cpp could not allocate a request.".into());
+        }
+        let mut result_ptr: *mut c_void = std::ptr::null_mut();
+        let res = (|| -> Result<Vec<AlignedWord>, String> {
+            let c_text = CString::new(text).map_err(|e| e.to_string())?;
+            let c_lang = CString::new(language).map_err(|e| e.to_string())?;
+            self.api.check(
+                unsafe { (self.api.request_set_text)(req, c_text.as_ptr(), c_lang.as_ptr()) },
+                "request text",
+            )?;
+            let ch = channels.max(1) as usize;
+            let frames = samples.len() / ch;
+            self.api.check(
+                unsafe {
+                    (self.api.request_set_audio)(
+                        req,
+                        samples.as_ptr(),
+                        frames,
+                        sample_rate,
+                        channels,
+                    )
+                },
+                "request audio",
+            )?;
+            for (k, v) in options {
+                let ck = CString::new(k.as_str()).map_err(|e| e.to_string())?;
+                let cv = CString::new(v.as_str()).map_err(|e| e.to_string())?;
+                self.api.check(
+                    unsafe { (self.api.request_set_option)(req, ck.as_ptr(), cv.as_ptr()) },
+                    "request option",
+                )?;
+            }
+            self.api.check(
+                unsafe { (self.api.session_run)(self.session, req, &mut result_ptr) },
+                "alignment",
+            )?;
+            let count = unsafe { (self.api.word_count)(result_ptr) };
+            let mut words = Vec::with_capacity(count);
+            for idx in 0..count {
+                let mut word_ptr: *const c_char = std::ptr::null();
+                let mut start: i64 = 0;
+                let mut end: i64 = 0;
+                let mut score: f32 = 0.0;
+                self.api.check(
+                    unsafe {
+                        (self.api.word)(
+                            result_ptr,
+                            idx,
+                            &mut word_ptr,
+                            &mut start,
+                            &mut end,
+                            &mut score,
                         )
                     },
-                    "session creation",
+                    "word read",
                 )?;
-                Ok(session)
-            };
-
-            let session = open_session(runtime.backend)
-                .or_else(|_| {
-                    if runtime.backend == "cpu" {
-                        Err("unavailable".into())
-                    } else {
-                        open_session("cpu")
-                    }
-                })
-                .map_err(|_| "unavailable".to_string())?;
-
-            let run_result = (|| -> Result<(Vec<i16>, i32), String> {
-                let lang_count = unsafe { (api.language_count)(model) };
-                let mut model_languages = Vec::with_capacity(lang_count);
-                for idx in 0..lang_count {
-                    let mut ptr: *const c_char = std::ptr::null();
-                    if unsafe { (api.language)(model, idx, &mut ptr) } == 0 && !ptr.is_null() {
-                        if let Ok(s) = unsafe { CStr::from_ptr(ptr) }.to_str() {
-                            if !s.is_empty() {
-                                model_languages.push(s.to_string());
-                            }
-                        }
-                    }
-                }
-                let language = if definition.takes_language == Some(false) {
-                    None
+                let word = if word_ptr.is_null() {
+                    String::new()
                 } else {
-                    local_synthesis_language(language_setting, &model_languages)
+                    unsafe { CStr::from_ptr(word_ptr) }
+                        .to_string_lossy()
+                        .into_owned()
                 };
-
-                let mut options: Vec<(String, String)> = definition
-                    .options
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                if let Some(clip) = &voice.clip {
-                    if let Some(key) = &definition.clip_text {
-                        options.push((key.clone(), clip.text.clone()));
-                    }
-                } else if let Some(vp) = &voice_path {
-                    if let Some(s) = vp.to_str() {
-                        options.push(("voice_embedding_file".into(), s.to_string()));
-                    }
-                } else if definition.voice_option != Some(false) {
-                    options.push(("voice_id".into(), voice.id.clone()));
-                }
-                if definition.applies_speed {
-                    options.push(("speed".into(), speed.to_string()));
-                }
-
-                let mut pending: Vec<String> = speech_sentence_spans(text)
-                    .into_iter()
-                    .map(|(line, _, _)| {
-                        if definition.speakable.as_deref() == Some("supertonic") {
-                            supertonic_text(&line)
-                        } else {
-                            line
-                        }
-                    })
-                    .filter(|l| !l.trim().is_empty())
-                    .collect();
-
-                let unknown_re = Regex::new(r"no entry for codepoint (\d+)").unwrap();
-                let too_long_re = Regex::new(r"exceeds \d+ symbols").unwrap();
-
-                let mut pcm = Vec::new();
-                let mut limiter: Option<PeakLimiter> = None;
-                let mut sample_rate = 0i32;
-                let mut channels = 1usize;
-
-                while let Some(line) = pending.first().cloned() {
-                    pending.remove(0);
-                    let mut spoke = false;
-                    let req = unsafe { (api.request_create)() };
-                    if req.is_null() {
-                        return Err("unavailable".into());
-                    }
-                    let build_req = || -> Result<(), String> {
-                        let c_text =
-                            CString::new(line.as_str()).map_err(|_| "unavailable".to_string())?;
-                        let c_lang = language
-                            .map(CString::new)
-                            .transpose()
-                            .map_err(|_| "unavailable".to_string())?;
-                        let lang_ptr = c_lang
-                            .as_ref()
-                            .map(|c| c.as_ptr())
-                            .unwrap_or(std::ptr::null());
-                        api.check(
-                            unsafe { (api.request_set_text)(req, c_text.as_ptr(), lang_ptr) },
-                            "request text",
-                        )?;
-                        for (k, v) in &options {
-                            let ck =
-                                CString::new(k.as_str()).map_err(|_| "unavailable".to_string())?;
-                            let cv =
-                                CString::new(v.as_str()).map_err(|_| "unavailable".to_string())?;
-                            api.check(
-                                unsafe { (api.request_set_option)(req, ck.as_ptr(), cv.as_ptr()) },
-                                "request option",
-                            )?;
-                        }
-                        if let Some(va) = &voice_audio {
-                            let frames = va.samples.len() / va.channels.max(1) as usize;
-                            api.check(
-                                unsafe {
-                                    (api.request_set_voice_audio)(
-                                        req,
-                                        va.samples.as_ptr(),
-                                        frames,
-                                        va.sample_rate,
-                                        va.channels,
-                                    )
-                                },
-                                "voice audio",
-                            )?;
-                        }
-                        Ok(())
-                    };
-
-                    let mut emit_audio = |audio: AudioCppAudio| {
-                        spoke = true;
-                        if sample_rate == 0 {
-                            sample_rate = audio.sample_rate;
-                            channels = audio.channels.max(1) as usize;
-                            limiter = Some(PeakLimiter::new(sample_rate, channels, 0.89));
-                        }
-                        if let Some(lim) = limiter.as_mut() {
-                            let limited = lim.limit(&audio.samples);
-                            pcm.extend(pcm16_mono(&limited, channels));
-                        }
-                    };
-
-                    let line_res: Result<(), String> = if !streaming {
-                        let mut result_ptr: *mut c_void = std::ptr::null_mut();
-                        let r = build_req().and_then(|()| {
-                            api.check(
-                                unsafe { (api.session_run)(session, req, &mut result_ptr) },
-                                "synthesis",
-                            )?;
-                            let audio = api.read_audio(result_ptr)?;
-                            emit_audio(audio);
-                            Ok(())
-                        });
-                        if !result_ptr.is_null() {
-                            unsafe { (api.result_free)(result_ptr) };
-                        }
-                        unsafe { (api.request_free)(req) };
-                        r
-                    } else {
-                        let start_res = build_req().and_then(|()| {
-                            api.check(unsafe { (api.stream_start)(session, req) }, "stream start")
-                        });
-                        unsafe { (api.request_free)(req) };
-                        match start_res {
-                            Err(e) => Err(e),
-                            Ok(()) => {
-                                let mut r = Ok(());
-                                loop {
-                                    let mut event: *mut c_void = std::ptr::null_mut();
-                                    if let Err(e) = api.check(
-                                        unsafe { (api.stream_next_event)(session, &mut event) },
-                                        "synthesis",
-                                    ) {
-                                        r = Err(e);
-                                        break;
-                                    }
-                                    if event.is_null() {
-                                        break;
-                                    }
-                                    let res_ptr = unsafe { (api.event_as_result)(event) };
-                                    let audio = api.read_audio(res_ptr);
-                                    unsafe { (api.event_free)(event) };
-                                    match audio {
-                                        Ok(a) => emit_audio(a),
-                                        Err(e) => {
-                                            r = Err(e);
-                                            break;
-                                        }
-                                    }
-                                }
-                                unsafe { (api.stream_reset)(session) };
-                                r
-                            }
-                        }
-                    };
-
-                    if let Err(err) = line_res {
-                        if spoke {
-                            return Err("unavailable".into());
-                        }
-                        if let Some(caps) = unknown_re.captures(&err) {
-                            if let Some(ch) = caps
-                                .get(1)
-                                .and_then(|m| m.as_str().parse::<u32>().ok())
-                                .and_then(char::from_u32)
-                            {
-                                let skipped = line.replace(ch, " ");
-                                if skipped != line {
-                                    if !skipped.trim().is_empty() {
-                                        pending.insert(0, skipped);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        if too_long_re.is_match(&err) {
-                            if let Some((a, b)) = split_at_punctuation(&line) {
-                                pending.insert(0, b);
-                                pending.insert(0, a);
-                                continue;
-                            }
-                        }
-                        return Err("unavailable".into());
-                    }
-                }
-
-                if let Some(lim) = limiter.as_mut() {
-                    let tail = lim.flush();
-                    pcm.extend(pcm16_mono(&tail, channels));
-                }
-                if pcm.is_empty() || sample_rate <= 0 {
-                    return Err("unavailable".into());
-                }
-                Ok((pcm, sample_rate))
-            })();
-
-            unsafe { (api.session_free)(session) };
-            run_result
+                words.push(AlignedWord {
+                    word,
+                    start_seconds: start as f64 / sample_rate as f64,
+                    end_seconds: end as f64 / sample_rate as f64,
+                });
+            }
+            Ok(words)
         })();
-
-        unsafe { (api.model_free)(model) };
-        session_result
-    })();
-
-    unsafe { (api.registry_free)(registry) };
-    let (pcm, sample_rate) = synth_result?;
-    encode_mp3_pcm16(&pcm, sample_rate)
+        if !result_ptr.is_null() {
+            unsafe { (self.api.result_free)(result_ptr) };
+        }
+        unsafe { (self.api.request_free)(req) };
+        res
+    }
 }
 
-fn encode_mp3_pcm16(pcm: &[i16], sample_rate: i32) -> Result<Vec<u8>, String> {
-    let ffmpeg = crate::voice::which_cli(&["ffmpeg"]).ok_or_else(|| "unavailable".to_string())?;
-    let kbps = mp3_kbps(sample_rate);
-    let mut child = std::process::Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "s16le",
-            "-ar",
-            &sample_rate.to_string(),
-            "-ac",
-            "1",
-            "-i",
-            "pipe:0",
-            "-codec:a",
-            "libmp3lame",
-            "-b:a",
-            &format!("{kbps}k"),
-            "-f",
-            "mp3",
-            "pipe:1",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| "unavailable".to_string())?;
-    {
-        use std::io::Write;
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "unavailable".to_string())?;
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for s in pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
+/// Entry point for the isolated child-process speech worker (`--__speech-worker <synthesis|align>`).
+/// Matches `localSynthesisWorker.ts`: kills itself immediately when stdin closes (parent gone).
+pub fn run_worker_cli(_kind: &str) -> ! {
+    use base64::Engine;
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_rx = Arc::clone(&cancelled);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
+
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg.get("kind").and_then(Value::as_str) == Some("cancel") {
+                cancelled_rx.store(true, Ordering::SeqCst);
+                continue;
+            }
+            if cmd_tx.send(msg).is_err() {
+                break;
+            }
         }
-        stdin
-            .write_all(&bytes)
-            .map_err(|_| "unavailable".to_string())?;
+        // Exit teardown under in-flight native inference can crash, so terminate immediately.
+        std::process::exit(0);
+    });
+
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let mut loaded: Option<LoadedModel> = None;
+    let mut clips: HashMap<String, AudioCppAudio> = HashMap::new();
+
+    while let Ok(msg) = cmd_rx.recv() {
+        let kind = msg.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "load" | "loadAligner" => {
+                let lib_path =
+                    PathBuf::from(msg.get("libraryPath").and_then(Value::as_str).unwrap_or(""));
+                let model_path =
+                    PathBuf::from(msg.get("modelPath").and_then(Value::as_str).unwrap_or(""));
+                let backend = msg.get("backend").and_then(Value::as_str).unwrap_or("cpu");
+                let threads = msg.get("threads").and_then(Value::as_i64).unwrap_or(1) as c_int;
+                let espeak_data = msg
+                    .get("espeakData")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                let espeak_cache = msg
+                    .get("espeakCache")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                let task = if kind == "loadAligner" {
+                    "align"
+                } else {
+                    "tts"
+                };
+                match LoadedModel::load(
+                    &lib_path,
+                    &model_path,
+                    backend,
+                    threads,
+                    task,
+                    espeak_data,
+                    espeak_cache,
+                ) {
+                    Ok(m) => {
+                        let reply = if kind == "loadAligner" {
+                            json!({
+                                "type": "t3-synthesis-reply",
+                                "ok": true,
+                                "backend": m.backend
+                            })
+                        } else {
+                            json!({
+                                "type": "t3-synthesis-reply",
+                                "ok": true,
+                                "backend": m.backend,
+                                "languages": m.languages
+                            })
+                        };
+                        loaded = Some(m);
+                        emit_worker_msg(&stdout, &reply);
+                    }
+                    Err(err) => {
+                        emit_worker_msg(
+                            &stdout,
+                            &json!({ "type": "t3-synthesis-reply", "ok": false, "error": err }),
+                        );
+                    }
+                }
+            }
+            "align" => {
+                let Some(model) = loaded.as_ref() else {
+                    emit_worker_msg(
+                        &stdout,
+                        &json!({ "type": "t3-synthesis-reply", "ok": false, "error": "Aligner not loaded." }),
+                    );
+                    continue;
+                };
+                let req = msg.get("request").cloned().unwrap_or(json!({}));
+                let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+                let language = req.get("language").and_then(Value::as_str).unwrap_or("und");
+                let sample_rate = req
+                    .pointer("/audio/sampleRate")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(24000) as i32;
+                let channels = req
+                    .pointer("/audio/channels")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1) as i32;
+                let samples_b64 = req
+                    .pointer("/audio/samples")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(samples_b64)
+                    .unwrap_or_default();
+                let samples: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let options: HashMap<String, String> = req
+                    .get("options")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                match model.align(&samples, sample_rate, channels, text, language, &options) {
+                    Ok(words) => emit_worker_msg(
+                        &stdout,
+                        &json!({ "type": "t3-synthesis-reply", "ok": true, "words": words }),
+                    ),
+                    Err(err) => emit_worker_msg(
+                        &stdout,
+                        &json!({ "type": "t3-synthesis-reply", "ok": false, "error": err }),
+                    ),
+                }
+            }
+            "synthesize" => {
+                cancelled.store(false, Ordering::SeqCst);
+                let Some(model) = loaded.as_ref() else {
+                    emit_worker_msg(
+                        &stdout,
+                        &json!({ "type": "t3-synthesis-reply", "ok": false, "error": "Model not loaded." }),
+                    );
+                    continue;
+                };
+                let req_val = msg.get("request").cloned().unwrap_or(json!({}));
+                let res = run_worker_synthesize(model, &mut clips, &req_val, &cancelled, &stdout);
+                match res {
+                    Ok(()) => emit_worker_msg(
+                        &stdout,
+                        &json!({ "type": "t3-synthesis-reply", "ok": true }),
+                    ),
+                    Err(err) => emit_worker_msg(
+                        &stdout,
+                        &json!({ "type": "t3-synthesis-reply", "ok": false, "error": err }),
+                    ),
+                }
+            }
+            _ => {}
+        }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|_| "unavailable".to_string())?;
-    if !output.status.success() || output.stdout.is_empty() {
+    std::process::exit(0);
+}
+
+fn run_worker_synthesize(
+    model: &LoadedModel,
+    clips: &mut HashMap<String, AudioCppAudio>,
+    request: &Value,
+    cancelled: &std::sync::atomic::AtomicBool,
+    stdout: &std::sync::Arc<Mutex<std::io::Stdout>>,
+) -> Result<(), String> {
+    use base64::Engine;
+    use std::sync::atomic::Ordering;
+
+    if let Some(vc) = request.get("voiceClip").and_then(Value::as_str) {
+        if !vc.is_empty() && !clips.contains_key(vc) {
+            let bytes = std::fs::read(vc).map_err(|e| e.to_string())?;
+            let audio = wav_audio(&bytes)?;
+            clips.insert(vc.to_string(), audio);
+        }
+    }
+    let voice_audio = request
+        .get("voiceClip")
+        .and_then(Value::as_str)
+        .and_then(|vc| clips.get(vc));
+    let language = request.get("language").and_then(Value::as_str);
+    let options: HashMap<String, String> = request
+        .get("options")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    let mut pending: Vec<(String, SpeechSpan)> = request
+        .get("lines")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let start = item.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let end = item.get("end").and_then(Value::as_u64).unwrap_or(0) as usize;
+            (text, SpeechSpan { start, end })
+        })
+        .collect();
+
+    let unknown_re = Regex::new(r"no entry for codepoint (\d+)").unwrap();
+    let too_long_re = Regex::new(r"exceeds \d+ symbols").unwrap();
+
+    let mut encoder: Option<StreamingMp3Encoder> = None;
+    let mut limiter: Option<PeakLimiter> = None;
+    let mut sample_rate = 0i32;
+    let mut channels = 1usize;
+
+    let emit_pcm_and_encode = |samples: &[f32],
+                               span: SpeechSpan,
+                               sample_rate: i32,
+                               channels: usize,
+                               encoder: &mut Option<StreamingMp3Encoder>,
+                               cancelled: &std::sync::atomic::AtomicBool|
+     -> Result<(), String> {
+        let pcm = pcm16_mono(samples, channels);
+        if !pcm.is_empty() {
+            let mut pcm_bytes = Vec::with_capacity(pcm.len() * 2);
+            for &s in &pcm {
+                pcm_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            emit_worker_msg(
+                stdout,
+                &json!({
+                    "type": "t3-synthesis-pcm",
+                    "pcm": base64::engine::general_purpose::STANDARD.encode(&pcm_bytes),
+                    "rate": sample_rate,
+                    "span": span
+                }),
+            );
+        }
+        if let Some(enc) = encoder.as_mut() {
+            let mut start = 0usize;
+            while start < pcm.len() && !cancelled.load(Ordering::SeqCst) {
+                let end = (start + ENCODE_SLICE_SAMPLES).min(pcm.len());
+                enc.write_pcm(&pcm[start..end])?;
+                start = end;
+            }
+        }
+        Ok(())
+    };
+
+    while !pending.is_empty() && !cancelled.load(Ordering::SeqCst) {
+        let (line, span) = pending.remove(0);
+        let mut spoke = false;
+        let req = unsafe { (model.api.request_create)() };
+        if req.is_null() {
+            if let Some(mut enc) = encoder.take() {
+                enc.kill();
+            }
+            return Err("audio.cpp could not allocate a request.".into());
+        }
+        let build_req = || -> Result<(), String> {
+            let c_text = CString::new(line.as_str()).map_err(|e| e.to_string())?;
+            let c_lang = language
+                .map(CString::new)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let lang_ptr = c_lang
+                .as_ref()
+                .map(|c| c.as_ptr())
+                .unwrap_or(std::ptr::null());
+            model.api.check(
+                unsafe { (model.api.request_set_text)(req, c_text.as_ptr(), lang_ptr) },
+                "request text",
+            )?;
+            for (k, v) in &options {
+                let ck = CString::new(k.as_str()).map_err(|e| e.to_string())?;
+                let cv = CString::new(v.as_str()).map_err(|e| e.to_string())?;
+                model.api.check(
+                    unsafe { (model.api.request_set_option)(req, ck.as_ptr(), cv.as_ptr()) },
+                    "request option",
+                )?;
+            }
+            if let Some(va) = voice_audio {
+                let frames = va.samples.len() / va.channels.max(1) as usize;
+                model.api.check(
+                    unsafe {
+                        (model.api.request_set_voice_audio)(
+                            req,
+                            va.samples.as_ptr(),
+                            frames,
+                            va.sample_rate,
+                            va.channels,
+                        )
+                    },
+                    "voice audio",
+                )?;
+            }
+            Ok(())
+        };
+
+        let mut handle_audio = |audio: AudioCppAudio| -> Result<(), String> {
+            spoke = true;
+            if sample_rate == 0 {
+                sample_rate = audio.sample_rate;
+                channels = audio.channels.max(1) as usize;
+                limiter = Some(PeakLimiter::new(sample_rate, channels, 0.89));
+                let out_clone = std::sync::Arc::clone(stdout);
+                encoder = Some(StreamingMp3Encoder::start(sample_rate, move |chunk| {
+                    emit_worker_msg(
+                        &out_clone,
+                        &json!({
+                            "type": "t3-synthesis-chunk",
+                            "bytes": base64::engine::general_purpose::STANDARD.encode(&chunk)
+                        }),
+                    );
+                })?);
+            }
+            if let Some(lim) = limiter.as_mut() {
+                let limited = lim.limit(&audio.samples);
+                emit_pcm_and_encode(
+                    &limited,
+                    span,
+                    sample_rate,
+                    channels,
+                    &mut encoder,
+                    cancelled,
+                )?;
+            }
+            Ok(())
+        };
+
+        let line_res: Result<(), String> = if !model.streaming {
+            let mut result_ptr: *mut c_void = std::ptr::null_mut();
+            let r = build_req().and_then(|()| {
+                model.api.check(
+                    unsafe { (model.api.session_run)(model.session, req, &mut result_ptr) },
+                    "synthesis",
+                )?;
+                let audio = model.api.read_audio(result_ptr)?;
+                handle_audio(audio)
+            });
+            if !result_ptr.is_null() {
+                unsafe { (model.api.result_free)(result_ptr) };
+            }
+            unsafe { (model.api.request_free)(req) };
+            r
+        } else {
+            let start_res = build_req().and_then(|()| {
+                model.api.check(
+                    unsafe { (model.api.stream_start)(model.session, req) },
+                    "stream start",
+                )
+            });
+            unsafe { (model.api.request_free)(req) };
+            match start_res {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let mut r = Ok(());
+                    while !cancelled.load(Ordering::SeqCst) {
+                        let mut event: *mut c_void = std::ptr::null_mut();
+                        if let Err(e) = model.api.check(
+                            unsafe { (model.api.stream_next_event)(model.session, &mut event) },
+                            "synthesis",
+                        ) {
+                            r = Err(e);
+                            break;
+                        }
+                        if event.is_null() {
+                            break;
+                        }
+                        let res_ptr = unsafe { (model.api.event_as_result)(event) };
+                        let audio = model.api.read_audio(res_ptr);
+                        unsafe { (model.api.event_free)(event) };
+                        match audio {
+                            Ok(a) => {
+                                if let Err(e) = handle_audio(a) {
+                                    r = Err(e);
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                r = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    unsafe { (model.api.stream_reset)(model.session) };
+                    r
+                }
+            }
+        };
+
+        if let Err(err) = line_res {
+            if spoke {
+                if let Some(mut enc) = encoder.take() {
+                    enc.kill();
+                }
+                return Err(err);
+            }
+            if let Some(caps) = unknown_re.captures(&err) {
+                if let Some(ch) = caps
+                    .get(1)
+                    .and_then(|m| m.as_str().parse::<u32>().ok())
+                    .and_then(char::from_u32)
+                {
+                    let skipped = line.replace(ch, " ");
+                    if skipped != line {
+                        if !skipped.trim().is_empty() {
+                            pending.insert(0, (skipped, span));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if too_long_re.is_match(&err) {
+                if let Some((a, b)) = split_at_punctuation(&line) {
+                    pending.insert(0, (b, span));
+                    pending.insert(0, (a, span));
+                    continue;
+                }
+            }
+            if let Some(mut enc) = encoder.take() {
+                enc.kill();
+            }
+            return Err(err);
+        }
+    }
+
+    if let Some(enc) = encoder.take() {
+        if cancelled.load(Ordering::SeqCst) {
+            let mut enc = enc;
+            enc.kill();
+        } else {
+            let mut enc = Some(enc);
+            if let Some(lim) = limiter.as_mut() {
+                let tail = lim.flush();
+                let last_span = SpeechSpan { start: 0, end: 0 };
+                let _ = emit_pcm_and_encode(
+                    &tail,
+                    last_span,
+                    sample_rate,
+                    channels,
+                    &mut enc,
+                    cancelled,
+                );
+            }
+            if let Some(enc) = enc.take() {
+                enc.finish()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Handle to a running isolated speech worker child process.
+pub struct WorkerProcess {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::io::BufReader<std::process::ChildStdout>>,
+    pub backend: String,
+    pub languages: Vec<String>,
+}
+
+impl WorkerProcess {
+    pub fn spawn_synthesis(
+        lib_path: &Path,
+        backend: &str,
+        model_path: &Path,
+        espeak_data: Option<&Path>,
+        espeak_cache: Option<&Path>,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let mut msg = json!({
+            "kind": "load",
+            "libraryPath": lib_path.to_string_lossy(),
+            "backend": backend,
+            "modelPath": model_path.to_string_lossy(),
+            "threads": threads
+        });
+        if let Some(ep) = espeak_data {
+            msg["espeakData"] = json!(ep.to_string_lossy());
+        }
+        if let Some(ec) = espeak_cache {
+            msg["espeakCache"] = json!(ec.to_string_lossy());
+        }
+        Self::spawn("synthesis", msg)
+    }
+
+    pub fn spawn_aligner(
+        lib_path: &Path,
+        backend: &str,
+        model_path: &Path,
+        threads: usize,
+    ) -> Result<Self, String> {
+        Self::spawn(
+            "align",
+            json!({
+                "kind": "loadAligner",
+                "libraryPath": lib_path.to_string_lossy(),
+                "backend": backend,
+                "modelPath": model_path.to_string_lossy(),
+                "threads": threads
+            }),
+        )
+    }
+
+    fn spawn(kind: &str, load_msg: Value) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = std::process::Command::new(exe)
+            .args([WORKER_ARG, kind])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take().ok_or("Missing worker stdin.")?;
+        let stdout = std::io::BufReader::new(child.stdout.take().ok_or("Missing worker stdout.")?);
+        let mut proc = Self {
+            child,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            backend: String::new(),
+            languages: Vec::new(),
+        };
+        if let Err(err) = proc.send_json(&load_msg) {
+            proc.kill();
+            return Err(err);
+        }
+        match proc.read_json() {
+            Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                proc.backend = reply
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                proc.languages = reply
+                    .get("languages")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(proc)
+            }
+            Ok(reply) => {
+                let err = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The speech process failed.")
+                    .to_string();
+                proc.kill();
+                Err(err)
+            }
+            Err(err) => {
+                proc.kill();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn send_json(&mut self, msg: &Value) -> Result<(), String> {
+        use std::io::Write;
+        let stdin = self.stdin.as_mut().ok_or("Speech process stopped.")?;
+        serde_json::to_writer(&mut *stdin, msg).map_err(|e| e.to_string())?;
+        stdin.write_all(b"\n").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn read_json(&mut self) -> Result<Value, String> {
+        use std::io::BufRead;
+        let stdout = self.stdout.as_mut().ok_or("Speech process stopped.")?;
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("Speech process exited.".into());
+        }
+        serde_json::from_str(&line).map_err(|e| e.to_string())
+    }
+
+    /// Streams one synthesis request, invoking `on_part` for each MP3 chunk and PCM slice as it
+    /// arrives from the isolated worker process.
+    pub fn synthesize_stream(
+        &mut self,
+        request: &Value,
+        cancelled: &std::sync::atomic::AtomicBool,
+        mut on_part: impl FnMut(SynthesisPart),
+    ) -> Result<(), String> {
+        use base64::Engine;
+        use std::sync::atomic::Ordering;
+
+        self.send_json(&json!({ "kind": "synthesize", "request": request }))?;
+        let mut sent_cancel = false;
+        loop {
+            if !sent_cancel && cancelled.load(Ordering::SeqCst) {
+                sent_cancel = true;
+                let _ = self.send_json(&json!({ "kind": "cancel" }));
+            }
+            let msg = self.read_json()?;
+            match msg.get("type").and_then(Value::as_str) {
+                Some("t3-synthesis-chunk") => {
+                    if let Some(b64) = msg.get("bytes").and_then(Value::as_str) {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if !bytes.is_empty() {
+                                on_part(SynthesisPart::Audio(bytes));
+                            }
+                        }
+                    }
+                }
+                Some("t3-synthesis-pcm") => {
+                    if let (Some(b64), Some(rate), Some(span)) = (
+                        msg.get("pcm").and_then(Value::as_str),
+                        msg.get("rate").and_then(Value::as_i64),
+                        msg.get("span")
+                            .and_then(|s| serde_json::from_value::<SpeechSpan>(s.clone()).ok()),
+                    ) {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            let pcm: Vec<i16> = raw
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            if !pcm.is_empty() && rate > 0 {
+                                on_part(SynthesisPart::Pcm {
+                                    pcm,
+                                    rate: rate as i32,
+                                    span,
+                                });
+                            }
+                        }
+                    }
+                }
+                Some("t3-synthesis-reply") => {
+                    return if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                        Ok(())
+                    } else {
+                        Err(msg
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("The speech process failed.")
+                            .to_string())
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn align(
+        &mut self,
+        pcm: &[i16],
+        sample_rate: i32,
+        text: &str,
+        language: &str,
+    ) -> Result<Vec<AlignedWord>, String> {
+        use base64::Engine;
+        let mut bytes = Vec::with_capacity(pcm.len() * 4);
+        for &s in pcm {
+            let f = s as f32 / 32768.0;
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        self.send_json(&json!({
+            "kind": "align",
+            "request": {
+                "audio": {
+                    "samples": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "sampleRate": sample_rate,
+                    "channels": 1
+                },
+                "text": text,
+                "language": language,
+                "options": {
+                    "text_normalization": "pre_romanized",
+                    "star_frequency": "segment"
+                }
+            }
+        }))?;
+        let reply = self.read_json()?;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Alignment failed.")
+                .to_string());
+        }
+        Ok(reply
+            .get("words")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default())
+    }
+
+    /// Terminates the isolated worker immediately without invoking native dispose.
+    pub fn kill(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Runs local speech synthesis in an isolated child process and streams MP3 chunks and PCM slices
+/// as they are produced. Never falls back to CLI tools or operating-system voices.
+pub fn stream_synthesize(
+    state: &AppState,
+    request: &Value,
+    cancelled: &std::sync::atomic::AtomicBool,
+    on_part: impl FnMut(SynthesisPart),
+) -> Result<(), String> {
+    let resolved = resolve_request(state, request)?;
+    let _guard = synthesis_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 8))
+        .unwrap_or(1);
+    let mut worker = WorkerProcess::spawn_synthesis(
+        &resolved.lib_path,
+        resolved.runtime.backend,
+        &resolved.model_path,
+        resolved.espeak_path.as_deref(),
+        if resolved.espeak_path.is_some() {
+            Some(resolved.cache_dir.as_path())
+        } else {
+            None
+        },
+        threads,
+    )
+    .map_err(|_| "unavailable".to_string())?;
+    let language = if resolved.takes_language {
+        local_synthesis_language(&resolved.language_setting, &worker.languages)
+    } else {
+        None
+    };
+    let lines: Vec<Value> = resolved
+        .lines
+        .iter()
+        .map(|(text, span)| json!({ "text": text, "start": span.start, "end": span.end }))
+        .collect();
+    let mut worker_req = json!({
+        "lines": lines,
+        "options": resolved.options
+    });
+    if let Some(lang) = language {
+        worker_req["language"] = json!(lang);
+    }
+    if let Some(vc) = &resolved.voice_clip {
+        worker_req["voiceClip"] = json!(vc.to_string_lossy());
+    }
+    worker
+        .synthesize_stream(&worker_req, cancelled, on_part)
+        .map_err(|_| "unavailable".to_string())
+}
+
+/// Aligns a stretch of mono i16 PCM to the words in `span` using the isolated MMS-300M worker.
+pub fn align_span(
+    state: &AppState,
+    text: &str,
+    language: &str,
+    span: SpeechSpan,
+    pcm: &[i16],
+    rate: i32,
+    start_seconds: f64,
+) -> Vec<Value> {
+    let start_secs = start_seconds + MP3_ENCODER_DELAY_SAMPLES as f64 / rate as f64;
+    let end_secs = start_secs + pcm.len() as f64 / rate as f64;
+    let words: Vec<SpeechSpan> = text_words(text)
+        .into_iter()
+        .filter(|w| w.start >= span.start && w.end <= span.end)
+        .collect();
+    if words.is_empty() || pcm.is_empty() || rate <= 0 {
+        return Vec::new();
+    }
+    if !word_timing_ready(state) {
+        return estimate_words_for_spans(text, &words, start_secs, end_secs);
+    }
+    let spellings: Vec<Option<String>> = words
+        .iter()
+        .map(|w| aligner_spelling(slice_utf16(text, w.start, w.end)))
+        .collect();
+    let spelled: Vec<bool> = spellings
+        .iter()
+        .map(|s| s.as_ref().is_some_and(|v| !v.is_empty()))
+        .collect();
+    let transcript = spellings
+        .iter()
+        .filter_map(|s| s.as_deref().filter(|v| !v.is_empty()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if transcript.is_empty() {
+        return estimate_words_for_spans(text, &words, start_secs, end_secs);
+    }
+    let Ok(runtime) = current_runtime() else {
+        return estimate_words_for_spans(text, &words, start_secs, end_secs);
+    };
+    let code = language
+        .to_lowercase()
+        .split('-')
+        .next()
+        .unwrap_or("und")
+        .to_string();
+    let align_lang = if code == "auto" { "und" } else { &code };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 8))
+        .unwrap_or(1);
+    let lib_path = library_path(state, runtime);
+    let model_path = file_path(state, &speech_aligner_file());
+    let aligned = WorkerProcess::spawn_aligner(&lib_path, runtime.backend, &model_path, threads)
+        .and_then(|mut worker| worker.align(pcm, rate, &transcript, align_lang))
+        .unwrap_or_default();
+    let expected = spelled.iter().filter(|&&b| b).count();
+    let complete = aligned.len() == expected;
+    if complete {
+        time_span_words(text, span, &spelled, &aligned, start_secs, end_secs)
+    } else {
+        estimate_words_for_spans(text, &words, start_secs, end_secs)
+    }
+}
+
+/// Convenience helper returning the full MP3 bytes (used by tests).
+#[cfg(test)]
+pub fn synthesize(state: &AppState, request: &Value) -> Result<Vec<u8>, String> {
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let mut audio = Vec::new();
+    stream_synthesize(state, request, &cancelled, |part| {
+        if let SynthesisPart::Audio(bytes) = part {
+            audio.extend_from_slice(&bytes);
+        }
+    })?;
+    if audio.is_empty() {
         return Err("unavailable".into());
     }
-    Ok(output.stdout)
+    Ok(audio)
 }
 
 #[cfg(test)]
@@ -1616,5 +2959,95 @@ mod tests {
             synthesize(&state, &unknown_model).unwrap_err(),
             "model-unavailable"
         );
+    }
+
+    #[test]
+    fn word_timing_model_matches_typescript() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path().to_path_buf());
+        let catalog = catalog_json(&state);
+        assert_eq!(SPEECH_ALIGNER_FILE.filename, "mms-forced-aligner-q4_k.gguf");
+        assert_eq!(SPEECH_ALIGNER_FILE.size, 205_171_744);
+        assert_eq!(WORD_TIMING_MODEL_ID, "word-timing");
+        if current_runtime().is_ok() {
+            let wt = catalog.get("wordTimingModel").unwrap();
+            assert_eq!(wt["state"], "downloadable");
+            assert!(wt["size"].as_u64().unwrap() >= SPEECH_ALIGNER_FILE.size);
+        }
+    }
+
+    #[test]
+    fn aligner_spelling_and_time_span_words_match_typescript() {
+        assert_eq!(aligner_spelling("café!"), Some("cafe".into()));
+        assert_eq!(aligner_spelling("Straße"), Some("strasse".into()));
+        assert_eq!(aligner_spelling("don't"), Some("don't".into()));
+        assert_eq!(aligner_spelling("42"), Some("".into()));
+        assert_eq!(aligner_spelling("привет"), None);
+
+        let text = "Hello 42 world.";
+        let span = SpeechSpan {
+            start: 0,
+            end: text.encode_utf16().count(),
+        };
+        let aligned = vec![
+            AlignedWord {
+                word: "hello".into(),
+                start_seconds: 0.1,
+                end_seconds: 0.5,
+            },
+            AlignedWord {
+                word: "world".into(),
+                start_seconds: 0.9,
+                end_seconds: 1.4,
+            },
+        ];
+        let words = time_span_words(text, span, &[true, false, true], &aligned, 1.0, 2.5);
+        assert_eq!(words.len(), 3);
+        assert!((words[0]["startSeconds"].as_f64().unwrap() - 1.1).abs() < 1e-6);
+        assert!((words[0]["endSeconds"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+        assert!((words[1]["startSeconds"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+        assert!((words[1]["endSeconds"].as_f64().unwrap() - 1.9).abs() < 1e-6);
+        assert!((words[2]["startSeconds"].as_f64().unwrap() - 1.9).abs() < 1e-6);
+        assert!((words[2]["endSeconds"].as_f64().unwrap() - 2.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn utf16_offsets_and_speech_levels_match_typescript() {
+        let text = "😀 hi. bye.";
+        let spans = speech_sentence_spans(text);
+        assert_eq!(spans[0].0, "😀 hi.");
+        assert_eq!(spans[0].1, 0);
+        assert_eq!(spans[0].2, 6);
+        assert_eq!(spans[1].0, "bye.");
+        assert_eq!(spans[1].1, 7);
+        assert_eq!(spans[1].2, 11);
+
+        let pcm = vec![4096i16; 1200];
+        let levels = speech_levels(&pcm, 24_000, 0.0);
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0]["seconds"], 0.025);
+        assert_eq!(levels[0]["level"], 1.0);
+    }
+
+    #[test]
+    fn mp3_frame_parser_and_duration_match_typescript() {
+        // MPEG1 Layer III, 128 kbps, 44100 Hz, mono: frame length = floor(144 * 128000 / 44100) = 417 bytes
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame);
+        stream.extend_from_slice(&frame);
+
+        let (offset, start) = mp3_frame_at(&stream, 0.03).unwrap();
+        assert_eq!(offset, 417);
+        assert!((start - 1152.0 / 44100.0).abs() < 1e-6);
+
+        let mut dur = Mp3Duration::default();
+        dur.push(&stream[..200]);
+        assert_eq!(dur.seconds, 0.0);
+        dur.push(&stream[200..]);
+        assert!((dur.seconds - (2.0 * 1152.0 / 44100.0)).abs() < 1e-6);
     }
 }

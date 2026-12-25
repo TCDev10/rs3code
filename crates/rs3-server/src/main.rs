@@ -111,6 +111,12 @@ fn parse_bootstrap_fd() -> Option<i32> {
 }
 
 fn main() {
+    let mut raw_args = std::env::args().skip(1);
+    if raw_args.next().as_deref() == Some(local_synthesis::WORKER_ARG) {
+        let kind = raw_args.next().unwrap_or_default();
+        local_synthesis::run_worker_cli(&kind);
+    }
+
     let bootstrap = match parse_bootstrap_fd() {
         Some(fd) => match bootstrap::read_bootstrap(fd) {
             Ok(b) => b,

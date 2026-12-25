@@ -22,7 +22,7 @@ const PCM16_FLAG: u32 = 0x8000_0000;
 
 pub struct Voice {
     downloads: Mutex<HashMap<String, Download>>,
-    synthesis: Mutex<HashMap<String, SynthJob>>,
+    synthesis: Mutex<HashMap<String, Arc<SynthJob>>>,
     openrouter: Mutex<OpenRouterState>,
     loaded: Mutex<bool>,
     transcribing: Mutex<u32>,
@@ -35,10 +35,155 @@ struct Download {
 }
 
 struct SynthJob {
-    audio: Vec<u8>,
+    inner: Mutex<SynthJobState>,
+    notify: tokio::sync::Notify,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct SynthJobState {
+    chunks: Vec<Vec<u8>>,
     words: Vec<Value>,
+    levels: Vec<Value>,
+    duration: crate::local_synthesis::Mp3Duration,
     done: bool,
-    duration: f64,
+    timed: bool,
+    failed: bool,
+    readers: usize,
+    ever_read: bool,
+    idle_gen: u64,
+    audio_fallback_duration: f64,
+}
+
+impl SynthJob {
+    fn new(cancel: Arc<std::sync::atomic::AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(SynthJobState {
+                chunks: Vec::new(),
+                words: Vec::new(),
+                levels: Vec::new(),
+                duration: crate::local_synthesis::Mp3Duration::default(),
+                done: false,
+                timed: false,
+                failed: false,
+                readers: 0,
+                ever_read: false,
+                idle_gen: 0,
+                audio_fallback_duration: 0.0,
+            }),
+            notify: tokio::sync::Notify::new(),
+            cancel,
+        })
+    }
+
+    fn push_chunk(&self, chunk: Vec<u8>) {
+        if chunk.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.duration.push(&chunk);
+            st.chunks.push(chunk);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn push_words(&self, words: Vec<Value>) {
+        if words.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.words.extend(words);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn push_levels(&self, levels: Vec<Value>) {
+        if levels.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.levels.extend(levels);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn finish_audio(&self, failed: bool) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.done = true;
+            if failed {
+                st.failed = true;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn finish_timings(&self) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.timed = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn joined_bytes(&self) -> Vec<u8> {
+        let st = self.inner.lock().unwrap();
+        let total: usize = st.chunks.iter().map(|c| c.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for c in &st.chunks {
+            out.extend_from_slice(c);
+        }
+        out
+    }
+}
+
+struct SynthJobGuard {
+    state: Arc<AppState>,
+    token: String,
+    job: Arc<SynthJob>,
+}
+
+impl Drop for SynthJobGuard {
+    fn drop(&mut self) {
+        let should_expire = {
+            let mut st = self.job.inner.lock().unwrap();
+            st.readers = st.readers.saturating_sub(1);
+            st.readers == 0
+        };
+        if should_expire {
+            spawn_idle_expiry(self.state.clone(), self.token.clone(), self.job.clone());
+        }
+    }
+}
+
+fn spawn_idle_expiry(state: Arc<AppState>, token: String, job: Arc<SynthJob>) {
+    let (generation, delay) = {
+        let mut st = job.inner.lock().unwrap();
+        st.idle_gen += 1;
+        let delay = if st.done {
+            std::time::Duration::from_secs(120)
+        } else if st.ever_read {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_secs(30)
+        };
+        (st.idle_gen, delay)
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let expire = {
+            let st = job.inner.lock().unwrap();
+            st.idle_gen == generation && st.readers == 0
+        };
+        if !expire {
+            return;
+        }
+        state.voice.synthesis.lock().unwrap().remove(&token);
+        job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        job.notify.notify_waiters();
+    });
 }
 
 struct OpenRouterState {
@@ -310,7 +455,7 @@ pub async fn http(
                 .trim_end_matches("/stream");
             start_synthesis(&state, provider, &body).await
         }
-        ("POST", "/api/voice/synthesis/timings") => synthesis_timings(&state, &body),
+        ("POST", "/api/voice/synthesis/timings") => synthesis_timings(&state, &body).await,
         ("POST", "/api/voice/synthesis/math") => json_response(StatusCode::OK, speak_math(&body)),
         ("POST", "/api/voice/synthesis/local/prepare") => StatusCode::NO_CONTENT.into_response(),
         ("POST", "/api/voice/synthesis/local/models/download") => {
@@ -322,7 +467,10 @@ pub async fn http(
         ("POST", "/api/voice/synthesis/local/models/remove") => {
             if let Ok(v) = serde_json::from_slice::<Value>(&body) {
                 if let Some(id) = v.get("modelId").and_then(Value::as_str) {
-                    if let Some(model) = local_synth_model(id) {
+                    if id == crate::local_synthesis::WORD_TIMING_MODEL_ID {
+                        let f = crate::local_synthesis::speech_aligner_file();
+                        let _ = std::fs::remove_file(crate::local_synthesis::file_path(&state, &f));
+                    } else if let Some(model) = local_synth_model(id) {
                         let _ = std::fs::remove_file(synth_path(&state, &model));
                     }
                 }
@@ -1646,16 +1794,27 @@ async fn download_local_synth(state: &AppState, body: &Bytes) -> Response {
     let Some(id) = id else {
         return invalid("invalid_command");
     };
-    let Some(model) = local_synth_model(&id) else {
-        return invalid("invalid_command");
+    let file = if id == crate::local_synthesis::WORD_TIMING_MODEL_ID {
+        let f = crate::local_synthesis::speech_aligner_file();
+        json!({
+            "id": f.id,
+            "revision": f.revision,
+            "filename": f.filename,
+            "size": f.size,
+            "sha256": f.sha256
+        })
+    } else {
+        let Some(model) = local_synth_model(&id) else {
+            return invalid("invalid_command");
+        };
+        json!({
+            "id": model["repo"],
+            "revision": model["revision"],
+            "filename": model["filename"],
+            "size": model["size"],
+            "sha256": model["sha256"]
+        })
     };
-    let file = json!({
-        "id": model["repo"],
-        "revision": model["revision"],
-        "filename": model["filename"],
-        "size": model["size"],
-        "sha256": model["sha256"]
-    });
     if let Err(e) = download_file(state, &file, true).await {
         return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e }));
     }
@@ -1714,42 +1873,206 @@ async fn start_synthesis(state: &Arc<AppState>, provider: &str, body: &Bytes) ->
     if !valid_synthesis_request(&request) {
         return invalid("invalid_command");
     }
-    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-    let audio = match provider {
+    let text = request
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let language = request
+        .get("language")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_string();
+    match provider {
         "local" => {
+            if let Err(reason) = crate::local_synthesis::resolve_request(state, &request) {
+                return synthesis_error("local", &reason);
+            }
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let job = SynthJob::new(cancel.clone());
+            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+            let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                Vec<i16>,
+                i32,
+                f64,
+                crate::local_synthesis::SpeechSpan,
+            )>();
+
+            // Dedicated alignment task: runs off the audio path so word timings never stall audio.
+            let align_state = Arc::clone(state);
+            let align_job = job.clone();
+            let align_text = text.clone();
+            let align_lang = language.clone();
+            tokio::spawn(async move {
+                let mut current_span: Option<crate::local_synthesis::SpeechSpan> = None;
+                let mut pending_pcm: Vec<i16> = Vec::new();
+                let mut pending_rate: i32 = 24000;
+                let mut pending_start: f64 = 0.0;
+
+                let flush_span = |state: Arc<AppState>,
+                                  job: Arc<SynthJob>,
+                                  text: String,
+                                  lang: String,
+                                  span: crate::local_synthesis::SpeechSpan,
+                                  pcm: Vec<i16>,
+                                  rate: i32,
+                                  start_secs: f64| async move {
+                    if span.start == 0 && span.end == 0 {
+                        return;
+                    }
+                    let words = tokio::task::spawn_blocking(move || {
+                        crate::local_synthesis::align_span(
+                            &state, &text, &lang, span, &pcm, rate, start_secs,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                    job.push_words(words);
+                };
+
+                while let Some((pcm, rate, start_secs, span)) = pcm_rx.recv().await {
+                    if span.start == 0 && span.end == 0 {
+                        continue;
+                    }
+                    if let Some(prev) = current_span {
+                        if prev != span && !pending_pcm.is_empty() {
+                            let done_pcm = std::mem::take(&mut pending_pcm);
+                            flush_span(
+                                align_state.clone(),
+                                align_job.clone(),
+                                align_text.clone(),
+                                align_lang.clone(),
+                                prev,
+                                done_pcm,
+                                pending_rate,
+                                pending_start,
+                            )
+                            .await;
+                            pending_start = start_secs;
+                            pending_rate = rate;
+                            current_span = Some(span);
+                        }
+                    } else {
+                        current_span = Some(span);
+                        pending_rate = rate;
+                        pending_start = start_secs;
+                    }
+                    pending_pcm.extend_from_slice(&pcm);
+                }
+                if let Some(last) = current_span {
+                    if !pending_pcm.is_empty() {
+                        flush_span(
+                            align_state,
+                            align_job.clone(),
+                            align_text,
+                            align_lang,
+                            last,
+                            pending_pcm,
+                            pending_rate,
+                            pending_start,
+                        )
+                        .await;
+                    }
+                }
+                align_job.finish_timings();
+            });
+
             let state_c = Arc::clone(state);
             let req_c = request.clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::local_synthesis::synthesize(&state_c, &req_c)
-            })
-            .await
-            {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(reason)) => return synthesis_error("local", &reason),
-                Err(_) => return synthesis_error("local", "unavailable"),
+            let job_c = job.clone();
+            let cancel_c = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut first_tx = Some(first_tx);
+                let mut spoken_seconds = 0.0f64;
+                let res = crate::local_synthesis::stream_synthesize(
+                    &state_c,
+                    &req_c,
+                    &cancel_c,
+                    |part| match part {
+                        crate::local_synthesis::SynthesisPart::Audio(bytes) => {
+                            job_c.push_chunk(bytes);
+                            if let Some(tx) = first_tx.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        crate::local_synthesis::SynthesisPart::Pcm { pcm, rate, span } => {
+                            let level_start = spoken_seconds
+                                + crate::local_synthesis::MP3_ENCODER_DELAY_SAMPLES as f64
+                                    / rate as f64;
+                            let levels =
+                                crate::local_synthesis::speech_levels(&pcm, rate, level_start);
+                            job_c.push_levels(levels);
+                            let _ = pcm_tx.send((pcm.clone(), rate, spoken_seconds, span));
+                            spoken_seconds += pcm.len() as f64 / rate as f64;
+                        }
+                    },
+                );
+                drop(pcm_tx);
+                match res {
+                    Ok(()) => {
+                        let has_audio = !job_c.inner.lock().unwrap().chunks.is_empty();
+                        if !has_audio {
+                            job_c.finish_audio(true);
+                            if let Some(tx) = first_tx.take() {
+                                let _ = tx.send(Err("unavailable".into()));
+                            }
+                        } else {
+                            job_c.finish_audio(false);
+                        }
+                    }
+                    Err(reason) => {
+                        job_c.finish_audio(true);
+                        if let Some(tx) = first_tx.take() {
+                            let _ = tx.send(Err(reason));
+                        }
+                    }
+                }
+            });
+
+            match first_rx.await {
+                Ok(Ok(())) => {
+                    let token = uuid::Uuid::new_v4().to_string();
+                    state
+                        .voice
+                        .synthesis
+                        .lock()
+                        .unwrap()
+                        .insert(token.clone(), job.clone());
+                    spawn_idle_expiry(state.clone(), token.clone(), job);
+                    json_response(StatusCode::OK, json!({ "token": token }))
+                }
+                Ok(Err(reason)) => synthesis_error("local", &reason),
+                Err(_) => synthesis_error("local", "unavailable"),
             }
         }
         "xai" | "openrouter" | "elevenlabs" => {
-            match synthesize_cloud(state, provider, &request).await {
+            let audio = match synthesize_cloud(state, provider, &request).await {
                 Ok(bytes) => bytes,
                 Err(reason) => return synthesis_error(provider, &reason),
+            };
+            let token = uuid::Uuid::new_v4().to_string();
+            let duration = audio_duration_guess(&audio);
+            let words = estimate_words(&text, 0.0, duration);
+            let job = SynthJob::new(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            {
+                let mut st = job.inner.lock().unwrap();
+                st.audio_fallback_duration = duration;
             }
+            job.push_chunk(audio);
+            job.push_words(words);
+            job.finish_audio(false);
+            job.finish_timings();
+            state
+                .voice
+                .synthesis
+                .lock()
+                .unwrap()
+                .insert(token.clone(), job.clone());
+            spawn_idle_expiry(state.clone(), token.clone(), job);
+            json_response(StatusCode::OK, json!({ "token": token }))
         }
-        _ => return synthesis_error(provider, "unavailable"),
-    };
-    let token = uuid::Uuid::new_v4().to_string();
-    let duration = audio_duration_guess(&audio);
-    let words = estimate_words(text, 0.0, duration);
-    state.voice.synthesis.lock().unwrap().insert(
-        token.clone(),
-        SynthJob {
-            audio,
-            words,
-            done: true,
-            duration,
-        },
-    );
-    json_response(StatusCode::OK, json!({ "token": token }))
+        _ => synthesis_error(provider, "unavailable"),
+    }
 }
 
 async fn synthesize_cloud(
@@ -1855,38 +2178,150 @@ fn audio_duration_guess(audio: &[u8]) -> f64 {
     (audio.len() as f64 / 16000.0).max(0.2)
 }
 
-fn synthesis_timings(state: &AppState, body: &Bytes) -> Response {
+async fn synthesis_timings(state: &AppState, body: &Bytes) -> Response {
     let v: Value = serde_json::from_slice(body).unwrap_or(json!({}));
     let token = v.get("token").and_then(Value::as_str).unwrap_or("");
     let after = v.get("after").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let jobs = state.voice.synthesis.lock().unwrap();
-    let Some(job) = jobs.get(token) else {
+    let levels_after = v
+        .get("levelsAfter")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let job = state.voice.synthesis.lock().unwrap().get(token).cloned();
+    let Some(job) = job else {
         return json_response(StatusCode::OK, json!({ "words": [], "done": true }));
     };
-    let words = job.words.get(after..).unwrap_or(&[]).to_vec();
-    json_response(
-        StatusCode::OK,
-        json!({
-            "words": words,
-            "done": job.done,
-            "durationSeconds": job.duration
-        }),
-    )
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let notified = job.notify.notified();
+        let ready = {
+            let st = job.inner.lock().unwrap();
+            st.timed
+                || st.words.len() > after
+                || levels_after.is_some_and(|la| st.levels.len() > la)
+        };
+        if ready || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let _ = tokio::time::timeout_at(deadline, notified).await;
+    }
+
+    let st = job.inner.lock().unwrap();
+    let words = st.words.get(after..).unwrap_or(&[]).to_vec();
+    let mut out = json!({
+        "words": words,
+        "done": st.timed
+    });
+    if let Some(la) = levels_after {
+        out["levels"] = json!(st.levels.get(la..).unwrap_or(&[]).to_vec());
+    }
+    if st.timed && !st.failed {
+        let duration = if st.duration.seconds > 0.0 {
+            st.duration.seconds
+        } else {
+            st.audio_fallback_duration
+        };
+        out["durationSeconds"] = json!(duration);
+    }
+    json_response(StatusCode::OK, out)
 }
 
 pub async fn synthesis_audio(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(token) = query.get("token") else {
+    let Some(token) = query.get("token").cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let jobs = state.voice.synthesis.lock().unwrap();
-    let Some(job) = jobs.get(token) else {
+    let at = query
+        .get("at")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0);
+    let job = state.voice.synthesis.lock().unwrap().get(&token).cloned();
+    let Some(job) = job else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut res = Response::new(axum::body::Body::from(job.audio.clone()));
-    let mpeg = job.audio.starts_with(&[0xFF]) || job.audio.windows(3).any(|w| w == b"ID3");
+
+    let (head, initial_sent, mpeg) = {
+        let bytes = job.joined_bytes();
+        let mpeg =
+            bytes.is_empty() || bytes.starts_with(&[0xFF]) || bytes.windows(3).any(|w| w == b"ID3");
+        let st = job.inner.lock().unwrap();
+        if let Some(seconds) = at {
+            let Some((offset, _)) = crate::local_synthesis::mp3_frame_at(&bytes, seconds) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            (Some(bytes[offset..].to_vec()), st.chunks.len(), mpeg)
+        } else {
+            (None, 0usize, mpeg)
+        }
+    };
+
+    {
+        let mut st = job.inner.lock().unwrap();
+        st.readers += 1;
+        st.ever_read = true;
+        st.idle_gen += 1;
+    }
+
+    let guard = SynthJobGuard {
+        state: state.clone(),
+        token,
+        job: job.clone(),
+    };
+    let stream = futures_util::stream::unfold(
+        (job, guard, head, initial_sent, false),
+        |(job, guard, mut head, mut sent, finished)| async move {
+            if finished {
+                return None;
+            }
+            if let Some(bytes) = head.take() {
+                if !bytes.is_empty() {
+                    return Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(bytes)),
+                        (job, guard, None, sent, false),
+                    ));
+                }
+            }
+            loop {
+                let notified = job.notify.notified();
+                let next_chunk = {
+                    let st = job.inner.lock().unwrap();
+                    if sent < st.chunks.len() {
+                        let chunk = st.chunks[sent].clone();
+                        sent += 1;
+                        Some(Ok(Bytes::from(chunk)))
+                    } else if st.done {
+                        if st.failed {
+                            Some(Err(std::io::Error::other("Speech synthesis failed.")))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(Ok(Bytes::new()))
+                    }
+                };
+                match next_chunk {
+                    Some(Ok(bytes)) if bytes.is_empty() => {
+                        notified.await;
+                    }
+                    Some(Ok(bytes)) => {
+                        drop(notified);
+                        return Some((Ok(bytes), (job, guard, None, sent, false)));
+                    }
+                    Some(Err(err)) => {
+                        drop(notified);
+                        return Some((Err(err), (job, guard, None, sent, true)));
+                    }
+                    None => {
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+
+    let mut res = Response::new(axum::body::Body::from_stream(stream));
     res.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(if mpeg { "audio/mpeg" } else { "audio/wav" }),

@@ -342,8 +342,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | PATCH | /api/hooks/:hookId/:token | done | scheduled-task webhook; token and optional HMAC |
 | POST | /api/pull-requests/diff | done | authenticated pull request patch |
 | GET | /api/voice/synthesis/:provider/models | done | local catalog and cloud voice lists |
-| POST | /api/voice/synthesis/:provider/stream | partial | Cloud TTS APIs; local synthesis loads native audio.cpp (no kokoro/piper CLI or OS voice fallback) with the 37-model TS catalog, eSpeak env vars, voice files/clips, peak limiter, and TS 422 SpeechSynthesisError bodies. Still waits for full MP3 (via ffmpeg instead of lamejs) rather than live chunk streaming, runs in-process instead of an isolated worker, and omits the forced word-timing aligner. |
-| POST | /api/voice/synthesis/timings | done | estimated word timings for a synthesis token |
+| POST | /api/voice/synthesis/:provider/stream | partial | Cloud TTS APIs; local synthesis runs native audio.cpp in an isolated `--__speech-worker` child process (no kokoro/piper CLI or OS voice fallback) with the 37-model TS catalog, eSpeak env vars, voice files/clips, peak limiter, TS 422 SpeechSynthesisError bodies, live MP3 chunk streaming (returning token on first chunk, `?at=` frame seeking, reader/idle expiry, and cancel), loudness levels, and the Meta MMS-300M forced word-timing aligner (`mms-forced-aligner-q4_k.gguf`, `word-timing`). Remaining differences vs TS: MP3 encoding pipes through streaming `ffmpeg` (`libmp3lame`, `-flush_packets 1`) instead of `lamejs`, and worker processes are spawned per request instead of cached warm for 10 minutes. |
+| POST | /api/voice/synthesis/timings | done | long-polling (10s) with MMS-300M aligned or estimated UTF-16 word timings, `levelsAfter`, and MP3 frame `durationSeconds` |
 | POST | /api/voice/synthesis/math | done | KaTeX plus Speech Rule Engine through node, or null words if unavailable |
 | POST | /api/voice/synthesis/local/prepare | done | 204 after local synthesis prepare |
 | POST | /api/voice/synthesis/local/models/download | done | downloads the local synthesis GGUF |
@@ -387,7 +387,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /api/attachments/upload/* | done | stores a signed attachment upload |
 | GET | /ws | done | Effect RPC over WebSocket |
 | GET | /ws/voice | done | auth, PCM validation, throttled live caption updates (committed/tentative) during recording, and final transcript on finish |
-| GET | /api/voice/synthesis/audio | done | serves synthesis bytes for a token |
+| GET | /api/voice/synthesis/audio | done | streams MP3/WAV chunks live with `audio/mpeg`, `no-store, no-transform`, `?at=` frame seeking, reader tracking, and error propagation |
 | GET | /api/preview/tunnel | done | WebSocket to loopback TCP, refuses the server port and disabled setting |
 | * | /mcp/up/* | done | origin 403; missing bearer 401; unrouted 404; relays a signed-in upstream |
 | * | /api/device-hub/* | done | allowlisted proxy to the local expo-device-hub, including WebSocket |
