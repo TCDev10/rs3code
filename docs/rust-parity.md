@@ -19,9 +19,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 6    | 4       | 0          | 0       |
+| Providers                                              | 10    | 7    | 3       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 424  | 50      | 0          | 0       |
+| **Total**                                              | 474   | 425  | 49      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -496,7 +496,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | OpenCode            | OpenCodeDriver    | partial     | probes the CLI or configured server and runs OpenCode HTTP sessions; no permission prompts, questions or live event projection                                                                                                                             |
 | Antigravity | AntigravityDriver | done | Runs agy ACP with instance authentication and permission modes. Streams native tool items, resolves approvals and choice prompts, and reads model quota buckets and reset times. |
 | Kiro | KiroDriver | done | Runs Kiro ACP v3 with model, effort and permission modes. Streams native tools, resolves approvals, handles steering and projects subagent child threads. |
-| Pi                  | PiDriver          | partial     | probes `pi --mode rpc` and sends prompts over Pi RPC; no MCP injection, rollback or streaming tool items                                                                                                                                                   |
+| Pi | PiDriver | done | Streams Pi RPC tool items and extension requests, injects scoped HTTP MCP tools, resumes native sessions and rolls back by forking at the stored prompt boundary. |
 | Muse                | MuseDriver        | partial     | probes `muse --version` and runs `muse serve` session/turn commands; no streaming tool items or approvals                                                                                                                                                  |
 | ACP registry agents | AcpRegistryDriver | done | Prepares registry agents and runs ACP sessions with live tools, native approvals, typed questions and URL-auth acceptance. Passes scoped MCP connections to agents that advertise HTTP support. |
 
