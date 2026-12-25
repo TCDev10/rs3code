@@ -587,6 +587,29 @@ fn spawn(
     });
 }
 
+fn is_t3_mcp_server(settings: &Value, name: &str) -> bool {
+    if settings
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| servers.contains_key(name))
+    {
+        return true;
+    }
+    settings
+        .get("projectSettingsOverrides")
+        .and_then(Value::as_object)
+        .is_some_and(|projects| {
+            projects.values().any(|project| {
+                project
+                    .get("mcpServers")
+                    .and_then(Value::as_object)
+                    .and_then(|servers| servers.get(name))
+                    .and_then(|entry| entry.get("transport"))
+                    .is_some_and(|transport| !transport.is_null())
+            })
+        })
+}
+
 fn claude_tool_switch_settings(settings: &Value, thread: &Value) -> serde_json::Map<String, Value> {
     let project_id = thread["projectId"].as_str().unwrap_or_default();
     let mut disabled_skills = std::collections::BTreeMap::<String, String>::new();
@@ -629,6 +652,7 @@ fn claude_tool_switch_settings(settings: &Value, thread: &Value) -> serde_json::
         .map(|list| {
             list.iter()
                 .filter_map(Value::as_str)
+                .filter(|server_name| !is_t3_mcp_server(settings, server_name))
                 .map(|server_name| json!({ "serverName": server_name }))
                 .collect()
         })
@@ -2004,10 +2028,15 @@ mod tests {
     fn builds_claude_tool_switch_settings_for_skills_and_denied_mcp_servers() {
         let settings = json!({
             "disabledSkills": ["grill-me", "Plan"],
-            "disabledAgentMcpServers": ["linear"],
+            "mcpServers": { "t3-global": { "enabled": true } },
+            "disabledAgentMcpServers": ["linear", "t3-global", "t3-project", "agent-only"],
             "projectSettingsOverrides": {
                 "p1": {
-                    "disabledSkills": { "plan": false, "fmt": true }
+                    "disabledSkills": { "plan": false, "fmt": true },
+                    "mcpServers": {
+                        "t3-project": { "transport": { "type": "http", "url": "https://example.com" } },
+                        "agent-only": { "enabled": false }
+                    }
                 }
             }
         });
@@ -2024,7 +2053,7 @@ mod tests {
         );
         assert_eq!(
             result["deniedMcpServers"],
-            json!([{ "serverName": "linear" }])
+            json!([{ "serverName": "linear" }, { "serverName": "agent-only" }])
         );
         assert!(claude_tool_switch_settings(&json!({}), &json!({})).is_empty());
     }

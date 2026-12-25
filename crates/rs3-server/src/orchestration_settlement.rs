@@ -71,7 +71,104 @@ fn is_delegated_app_thread(thread: &Value) -> bool {
         || thread.get("delegatedFrom").is_some_and(Value::is_object)
 }
 
-fn delegated_settlement_at(thread: &Value, all_threads: &[Value], now: i64) -> Option<i64> {
+struct SubagentSettlementState {
+    latest_run_id: Option<String>,
+    latest_run_status: Option<String>,
+    has_task: bool,
+    has_blocking_task: bool,
+}
+
+fn subagent_ready_to_settle(
+    thread: &Value,
+    parent: Option<&Value>,
+    subagent_state: &SubagentSettlementState,
+) -> bool {
+    let is_subagent = thread
+        .pointer("/lineage/relationshipToParent")
+        .and_then(Value::as_str)
+        == Some("subagent");
+    if !is_subagent {
+        return true;
+    }
+    let parent_open = parent.is_some_and(|parent| {
+        parent["deletedAt"].is_null()
+            && parent["archivedAt"].is_null()
+            && parent["settledOverride"].as_str() != Some("settled")
+    });
+    if !parent_open {
+        return true;
+    }
+    let run_ended = matches!(
+        subagent_state.latest_run_status.as_deref(),
+        Some("completed" | "interrupted" | "failed" | "cancelled" | "rolled_back")
+    );
+    let child_done =
+        run_ended || (subagent_state.latest_run_id.is_none() && subagent_state.has_task);
+    child_done && !subagent_state.has_blocking_task
+}
+
+fn load_subagent_settlement_state(
+    state: &AppState,
+    child_thread_id: &str,
+) -> SubagentSettlementState {
+    let conn = state.db.conn.lock().unwrap();
+    let latest_run: Option<(String, String)> = conn
+        .query_row(
+            "SELECT run_id, status FROM orchestration_v2_projection_runs
+             WHERE thread_id = ?1
+             ORDER BY ordinal DESC, run_id DESC
+             LIMIT 1",
+            rusqlite::params![child_thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok();
+    let (latest_run_id, latest_run_status) = match latest_run {
+        Some((id, status)) => (Some(id), Some(status)),
+        None => (None, None),
+    };
+    let has_task = conn
+        .query_row(
+            "SELECT 1 FROM orchestration_v2_projection_subagents WHERE child_thread_id = ?1 LIMIT 1",
+            rusqlite::params![child_thread_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    let has_blocking_task = conn
+        .query_row(
+            "SELECT 1 FROM orchestration_v2_projection_subagents
+             WHERE child_thread_id = ?1
+               AND (
+                 status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+                 OR completion_delivery_state IN ('pending', 'claimed')
+               )
+             LIMIT 1",
+            rusqlite::params![child_thread_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    SubagentSettlementState {
+        latest_run_id,
+        latest_run_status,
+        has_task,
+        has_blocking_task,
+    }
+}
+
+fn delegated_settlement_command(thread: &Value) -> Value {
+    json!({
+        "type": "thread.auto-settle",
+        "threadId": thread["id"],
+        "commandId": format!("rs3:settle:{}", uuid::Uuid::new_v4()),
+        "snapshotAt": thread["updatedAt"],
+    })
+}
+
+fn delegated_can_settle(
+    thread: &Value,
+    open_threads: &[Value],
+    subagent_state: &SubagentSettlementState,
+    now: i64,
+) -> bool {
     if !is_delegated_app_thread(thread)
         || !thread["archivedAt"].is_null()
         || !thread["settledOverride"].is_null()
@@ -84,40 +181,17 @@ fn delegated_settlement_at(thread: &Value, all_threads: &[Value], now: i64) -> O
         || has_queued_turn_start(thread, now)
         || epoch(&thread["snoozedUntil"]).is_some_and(|until| until > now)
     {
-        return None;
+        return false;
     }
-    let is_subagent = thread
-        .pointer("/lineage/relationshipToParent")
+    let parent = thread
+        .pointer("/lineage/parentThreadId")
         .and_then(Value::as_str)
-        == Some("subagent");
-    if is_subagent {
-        if let Some(parent_id) = thread
-            .pointer("/lineage/parentThreadId")
-            .and_then(Value::as_str)
-        {
-            if let Some(parent) = all_threads
+        .and_then(|parent_id| {
+            open_threads
                 .iter()
                 .find(|candidate| candidate["id"].as_str() == Some(parent_id))
-            {
-                if !parent["activityRunStatus"].is_null()
-                    || !list(parent, "pendingBackgroundTasks").is_empty()
-                {
-                    return None;
-                }
-            }
-        }
-    }
-    [
-        "latestRunCompletedAt",
-        "latestRunStartedAt",
-        "latestRunRequestedAt",
-        "latestUserMessageAt",
-        "updatedAt",
-        "createdAt",
-    ]
-    .into_iter()
-    .filter_map(|field| epoch(&thread[field]))
-    .max()
+        });
+    subagent_ready_to_settle(thread, parent, subagent_state)
 }
 
 fn settlement_at_with_pr(
@@ -465,12 +539,11 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
             continue;
         };
         if is_delegated_app_thread(thread) {
-            let Some(activity) = delegated_settlement_at(thread, &all_threads, now) else {
+            let subagent_state = load_subagent_settlement_state(state, id);
+            if !delegated_can_settle(thread, &threads, &subagent_state, now) {
                 continue;
-            };
-            let command = json!({"type":"thread.auto-settle","threadId":id,
-                "commandId":format!("rs3:settle:{}",uuid::Uuid::new_v4()),
-                "snapshotAt":thread["updatedAt"],"settledAt":crate::auth::iso(activity)});
+            }
+            let command = delegated_settlement_command(thread);
             let _ = tokio::runtime::Handle::current()
                 .block_on(crate::threads::dispatch_command(state, &command));
             continue;
@@ -643,24 +716,35 @@ mod tests {
     }
 
     #[test]
-    fn delegated_app_thread_settles_without_auto_settle_days_and_waits_for_active_parent() {
+    fn delegated_app_thread_matches_ts_store_rule_and_omits_settled_at() {
         let now = epoch(&json!("2026-01-05T10:00:00Z")).unwrap();
+        let no_subagent = SubagentSettlementState {
+            latest_run_id: None,
+            latest_run_status: None,
+            has_task: false,
+            has_blocking_task: false,
+        };
         let delegated = json!({
             "id": "del-1",
             "projectId": "p",
+            "updatedAt": "2026-01-05T09:30:00Z",
             "delegatedFrom": { "environmentId": "env-a", "threadId": "t-a", "title": "Parent" },
             "createdAt": "2026-01-05T09:00:00Z",
             "latestRunCompletedAt": "2026-01-05T09:30:00Z"
         });
         assert!(is_delegated_app_thread(&delegated));
-        assert_eq!(
-            delegated_settlement_at(&delegated, &[], now),
-            epoch(&json!("2026-01-05T09:30:00Z"))
-        );
+        assert!(delegated_can_settle(&delegated, &[], &no_subagent, now));
+        let cmd = delegated_settlement_command(&delegated);
+        assert!(cmd.get("settledAt").is_none());
+        assert_eq!(cmd["snapshotAt"], json!("2026-01-05T09:30:00Z"));
 
         let mut snoozed = delegated.clone();
         snoozed["snoozedUntil"] = json!("2026-01-05T11:00:00Z");
-        assert_eq!(delegated_settlement_at(&snoozed, &[], now), None);
+        assert!(!delegated_can_settle(&snoozed, &[], &no_subagent, now));
+
+        let mut pr_watch = delegated.clone();
+        pr_watch["pendingBackgroundTasks"] = json!([{ "kind": "pull_request_watch" }]);
+        assert!(!delegated_can_settle(&pr_watch, &[], &no_subagent, now));
 
         let subagent = json!({
             "id": "sub-1",
@@ -669,18 +753,80 @@ mod tests {
             "createdAt": "2026-01-05T09:00:00Z",
             "latestRunCompletedAt": "2026-01-05T09:30:00Z"
         });
-        let active_parent = json!({
-            "id": "parent-1",
-            "activityRunStatus": "running"
-        });
-        assert_eq!(
-            delegated_settlement_at(&subagent, std::slice::from_ref(&active_parent), now),
-            None
-        );
-        let done_parent = json!({ "id": "parent-1", "activityRunStatus": null });
-        assert_eq!(
-            delegated_settlement_at(&subagent, &[done_parent], now),
-            epoch(&json!("2026-01-05T09:30:00Z"))
-        );
+        let open_parent = json!({ "id": "parent-1", "archivedAt": null, "settledOverride": null });
+        let settled_parent =
+            json!({ "id": "parent-1", "archivedAt": null, "settledOverride": "settled" });
+        let archived_parent = json!({ "id": "parent-1", "archivedAt": "2026-01-05T09:00:00Z" });
+        let ended_run = SubagentSettlementState {
+            latest_run_id: Some("r1".into()),
+            latest_run_status: Some("completed".into()),
+            has_task: true,
+            has_blocking_task: false,
+        };
+        let running_run = SubagentSettlementState {
+            latest_run_id: Some("r1".into()),
+            latest_run_status: Some("running".into()),
+            has_task: true,
+            has_blocking_task: false,
+        };
+        let task_only_done = SubagentSettlementState {
+            latest_run_id: None,
+            latest_run_status: None,
+            has_task: true,
+            has_blocking_task: false,
+        };
+        let blocked_delivery = SubagentSettlementState {
+            latest_run_id: Some("r1".into()),
+            latest_run_status: Some("completed".into()),
+            has_task: true,
+            has_blocking_task: true,
+        };
+
+        // Missing, settled, or archived parent allows settling even without child run info.
+        assert!(delegated_can_settle(&subagent, &[], &no_subagent, now));
+        assert!(delegated_can_settle(
+            &subagent,
+            &[settled_parent],
+            &running_run,
+            now
+        ));
+        assert!(delegated_can_settle(
+            &subagent,
+            &[archived_parent],
+            &running_run,
+            now
+        ));
+
+        // Open parent requires child run ended (or task-only) and no blocking subagent task.
+        assert!(delegated_can_settle(
+            &subagent,
+            std::slice::from_ref(&open_parent),
+            &ended_run,
+            now
+        ));
+        assert!(delegated_can_settle(
+            &subagent,
+            std::slice::from_ref(&open_parent),
+            &task_only_done,
+            now
+        ));
+        assert!(!delegated_can_settle(
+            &subagent,
+            std::slice::from_ref(&open_parent),
+            &running_run,
+            now
+        ));
+        assert!(!delegated_can_settle(
+            &subagent,
+            std::slice::from_ref(&open_parent),
+            &no_subagent,
+            now
+        ));
+        assert!(!delegated_can_settle(
+            &subagent,
+            &[open_parent],
+            &blocked_delivery,
+            now
+        ));
     }
 }

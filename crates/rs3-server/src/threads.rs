@@ -531,12 +531,13 @@ impl ProviderTurn {
         let instance = run["providerInstanceId"].as_str().unwrap_or("codex");
         let settings = state.settings.current();
         let project = thread["projectId"].as_str().unwrap_or_default();
-        let mut disabled_skills: std::collections::BTreeSet<_> =
-            crate::orchestration::list(&settings, "disabledSkills")
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
+        let mut disabled_skills = std::collections::BTreeMap::<String, String>::new();
+        for name in crate::orchestration::list(&settings, "disabledSkills")
+            .iter()
+            .filter_map(Value::as_str)
+        {
+            disabled_skills.insert(name.to_lowercase(), name.to_owned());
+        }
         for (rules, enabled) in [
             (
                 &settings["projectSettingsOverrides"][project]["disabledSkills"],
@@ -545,13 +546,18 @@ impl ProviderTurn {
             (&thread["toolOverrides"]["skills"], true),
         ] {
             for (name, rule) in rules.as_object().into_iter().flatten() {
+                let key = name.to_lowercase();
                 if rule.as_bool() == Some(enabled) {
-                    disabled_skills.remove(name);
+                    disabled_skills.remove(&key);
                 } else if rule.as_bool() == Some(!enabled) {
-                    disabled_skills.insert(name.to_owned());
+                    disabled_skills
+                        .entry(key)
+                        .or_insert_with(|| name.to_owned());
                 }
             }
         }
+        let mut disabled_skills: Vec<String> = disabled_skills.into_values().collect();
+        disabled_skills.sort();
         let cwd = thread_cwd(state, thread);
         let history = if run["freshContext"] == true {
             None
@@ -580,7 +586,7 @@ impl ProviderTurn {
             cwd,
             model: selection["model"].as_str().map(str::to_owned),
             effort: effort.map(str::to_owned),
-            disabled_skills: disabled_skills.into_iter().collect(),
+            disabled_skills,
             runtime_mode: thread["runtimeMode"]
                 .as_str()
                 .unwrap_or("full-access")
