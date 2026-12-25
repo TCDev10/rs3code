@@ -19,9 +19,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 5    | 5       | 0          | 0       |
+| Providers                                              | 10    | 6    | 4       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 423  | 51      | 0          | 0       |
+| **Total**                                              | 474   | 424  | 50      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -494,7 +494,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Cursor              | CursorDriver      | partial     | probes api.cursor.com with CURSOR_API_KEY and runs cursor-agent or the Cursor agents API; no SDK session streaming, approvals or usage limits                                                                                                              |
 | Fx | FxDriver | done | Probes CLI status and models, runs ACP sessions, streams tools and reasoning, resolves native approvals, and projects subagent tasks and results into child threads. |
 | OpenCode            | OpenCodeDriver    | partial     | probes the CLI or configured server and runs OpenCode HTTP sessions; no permission prompts, questions or live event projection                                                                                                                             |
-| Antigravity         | AntigravityDriver | partial     | probes `agy` and runs `agy acp`; no streaming tool items, approvals or usage limits                                                                                                                                                                        |
+| Antigravity | AntigravityDriver | done | Runs agy ACP with instance authentication and permission modes. Streams native tool items, resolves approvals and choice prompts, and reads model quota buckets and reset times. |
 | Kiro | KiroDriver | done | Runs Kiro ACP v3 with model, effort and permission modes. Streams native tools, resolves approvals, handles steering and projects subagent child threads. |
 | Pi                  | PiDriver          | partial     | probes `pi --mode rpc` and sends prompts over Pi RPC; no MCP injection, rollback or streaming tool items                                                                                                                                                   |
 | Muse                | MuseDriver        | partial     | probes `muse --version` and runs `muse serve` session/turn commands; no streaming tool items or approvals                                                                                                                                                  |
