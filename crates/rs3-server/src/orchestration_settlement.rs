@@ -63,6 +63,63 @@ fn pr_state_settles(
         && (!merged || setting(settings, thread, "sidebarAutoSettleOnMerge") == true)
 }
 
+fn is_delegated_app_thread(thread: &Value) -> bool {
+    thread
+        .pointer("/lineage/relationshipToParent")
+        .and_then(Value::as_str)
+        == Some("subagent")
+        || thread.get("delegatedFrom").is_some_and(Value::is_object)
+}
+
+fn delegated_settlement_at(thread: &Value, all_threads: &[Value], now: i64) -> Option<i64> {
+    if !is_delegated_app_thread(thread)
+        || !thread["archivedAt"].is_null()
+        || !thread["settledOverride"].is_null()
+        || !thread["pinnedAt"].is_null()
+        || !thread["autoSettleDisabledAt"].is_null()
+        || !thread["pendingRuntimeRequest"].is_null()
+        || pending_guest(thread)
+        || !thread["activityRunStatus"].is_null()
+        || !list(thread, "pendingBackgroundTasks").is_empty()
+        || has_queued_turn_start(thread, now)
+        || epoch(&thread["snoozedUntil"]).is_some_and(|until| until > now)
+    {
+        return None;
+    }
+    let is_subagent = thread
+        .pointer("/lineage/relationshipToParent")
+        .and_then(Value::as_str)
+        == Some("subagent");
+    if is_subagent {
+        if let Some(parent_id) = thread
+            .pointer("/lineage/parentThreadId")
+            .and_then(Value::as_str)
+        {
+            if let Some(parent) = all_threads
+                .iter()
+                .find(|candidate| candidate["id"].as_str() == Some(parent_id))
+            {
+                if !parent["activityRunStatus"].is_null()
+                    || !list(parent, "pendingBackgroundTasks").is_empty()
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    [
+        "latestRunCompletedAt",
+        "latestRunStartedAt",
+        "latestRunRequestedAt",
+        "latestUserMessageAt",
+        "updatedAt",
+        "createdAt",
+    ]
+    .into_iter()
+    .filter_map(|field| epoch(&thread[field]))
+    .max()
+}
+
 fn settlement_at_with_pr(
     thread: &Value,
     settings: &Value,
@@ -394,13 +451,10 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
         settings["sidebarAutoSettleAfterDays"].is_number()
             || settings["sidebarAutoSettleOnMerge"] == true
     };
-    if !enabled(&settings)
-        && !settings["projectSettingsOverrides"]
+    let auto_enabled = enabled(&settings)
+        || settings["projectSettingsOverrides"]
             .as_object()
-            .is_some_and(|entries| entries.values().any(enabled))
-    {
-        return MAX_SWEEP_SLEEP_MS;
-    }
+            .is_some_and(|entries| entries.values().any(enabled));
     let now = crate::auth::now_ms();
     quiet_open.retain(|_, read_at| now.saturating_sub(*read_at) < QUIET_SYNC_INTERVAL_MS);
     let all_threads = state.db.threads(true);
@@ -410,6 +464,20 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
         let Some(id) = thread["id"].as_str() else {
             continue;
         };
+        if is_delegated_app_thread(thread) {
+            let Some(activity) = delegated_settlement_at(thread, &all_threads, now) else {
+                continue;
+            };
+            let command = json!({"type":"thread.auto-settle","threadId":id,
+                "commandId":format!("rs3:settle:{}",uuid::Uuid::new_v4()),
+                "snapshotAt":thread["updatedAt"],"settledAt":crate::auth::iso(activity)});
+            let _ = tokio::runtime::Handle::current()
+                .block_on(crate::threads::dispatch_command(state, &command));
+            continue;
+        }
+        if !auto_enabled {
+            continue;
+        }
         let has_stored_links = list(thread, "pullRequests")
             .iter()
             .any(|link| link["linkStatus"] != "unlinked" && link["status"] != "unlinked");
@@ -572,5 +640,47 @@ mod tests {
         let keys = explicitly_linked_keys(&threads);
         assert!(keys.contains(&("org/repo".to_string(), 7)));
         assert!(!keys.contains(&("org/repo".to_string(), 8)));
+    }
+
+    #[test]
+    fn delegated_app_thread_settles_without_auto_settle_days_and_waits_for_active_parent() {
+        let now = epoch(&json!("2026-01-05T10:00:00Z")).unwrap();
+        let delegated = json!({
+            "id": "del-1",
+            "projectId": "p",
+            "delegatedFrom": { "environmentId": "env-a", "threadId": "t-a", "title": "Parent" },
+            "createdAt": "2026-01-05T09:00:00Z",
+            "latestRunCompletedAt": "2026-01-05T09:30:00Z"
+        });
+        assert!(is_delegated_app_thread(&delegated));
+        assert_eq!(
+            delegated_settlement_at(&delegated, &[], now),
+            epoch(&json!("2026-01-05T09:30:00Z"))
+        );
+
+        let mut snoozed = delegated.clone();
+        snoozed["snoozedUntil"] = json!("2026-01-05T11:00:00Z");
+        assert_eq!(delegated_settlement_at(&snoozed, &[], now), None);
+
+        let subagent = json!({
+            "id": "sub-1",
+            "projectId": "p",
+            "lineage": { "parentThreadId": "parent-1", "relationshipToParent": "subagent" },
+            "createdAt": "2026-01-05T09:00:00Z",
+            "latestRunCompletedAt": "2026-01-05T09:30:00Z"
+        });
+        let active_parent = json!({
+            "id": "parent-1",
+            "activityRunStatus": "running"
+        });
+        assert_eq!(
+            delegated_settlement_at(&subagent, std::slice::from_ref(&active_parent), now),
+            None
+        );
+        let done_parent = json!({ "id": "parent-1", "activityRunStatus": null });
+        assert_eq!(
+            delegated_settlement_at(&subagent, &[done_parent], now),
+            epoch(&json!("2026-01-05T09:30:00Z"))
+        );
     }
 }

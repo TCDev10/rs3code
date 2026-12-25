@@ -314,6 +314,7 @@ pub(super) async fn run(
         turn.runtime_mode.as_str(),
         host.v2,
         turn.interaction_mode == "plan",
+        &turn.disabled_skills,
     );
     let model = turn
         .model
@@ -421,7 +422,7 @@ fn message_id() -> String {
     )
 }
 
-fn permission_rules(mode: &str, v2: bool, plan: bool) -> Value {
+fn permission_rules(mode: &str, v2: bool, plan: bool, disabled_skills: &[String]) -> Value {
     let mut rows = Vec::new();
     if v2 {
         let mut rules = vec![("*", "allow")];
@@ -448,6 +449,11 @@ fn permission_rules(mode: &str, v2: bool, plan: bool) -> Value {
             rules
                 .into_iter()
                 .map(|(action, effect)| json!({"action":action,"resource":"*","effect":effect})),
+        );
+        rows.extend(
+            disabled_skills
+                .iter()
+                .map(|name| json!({"action":"skill","resource":name,"effect":"deny"})),
         );
     } else {
         let effect = if mode == "full-access" {
@@ -485,6 +491,11 @@ fn permission_rules(mode: &str, v2: bool, plan: bool) -> Value {
                 json!({"permission":"edit","pattern":"*","action":if plan{"deny"}else{"allow"}}),
             );
         }
+        rows.extend(
+            disabled_skills
+                .iter()
+                .map(|name| json!({"permission":"skill","pattern":name,"action":"deny"})),
+        );
     }
     Value::Array(rows)
 }
@@ -1090,5 +1101,20 @@ mod tests {
         let bytes = b"data: {}\r\n\r\ndata: {}\n\n";
         assert_eq!(boundary(bytes), Some((8, 4)));
         assert_eq!(boundary(&bytes[..11]), None);
+    }
+
+    #[test]
+    fn permission_rules_deny_disabled_skills_for_v1_and_v2() {
+        let disabled = vec!["grill-me".to_owned(), "deploy".to_owned()];
+        let v2 = permission_rules("full-access", true, false, &disabled);
+        let v2_rows = v2.as_array().unwrap();
+        assert!(v2_rows.contains(&json!({"action":"skill","resource":"grill-me","effect":"deny"})));
+        assert!(v2_rows.contains(&json!({"action":"skill","resource":"deploy","effect":"deny"})));
+        let v1 = permission_rules("auto", false, false, &disabled);
+        let v1_rows = v1.as_array().unwrap();
+        assert!(
+            v1_rows.contains(&json!({"permission":"skill","pattern":"grill-me","action":"deny"}))
+        );
+        assert!(v1_rows.contains(&json!({"permission":"skill","pattern":"deploy","action":"deny"})));
     }
 }

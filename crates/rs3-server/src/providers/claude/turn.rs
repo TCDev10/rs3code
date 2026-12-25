@@ -587,6 +587,66 @@ fn spawn(
     });
 }
 
+fn claude_tool_switch_settings(settings: &Value, thread: &Value) -> serde_json::Map<String, Value> {
+    let project_id = thread["projectId"].as_str().unwrap_or_default();
+    let mut disabled_skills = std::collections::BTreeMap::<String, String>::new();
+    if let Some(list) = settings.get("disabledSkills").and_then(Value::as_array) {
+        for name in list.iter().filter_map(Value::as_str) {
+            disabled_skills.insert(name.to_lowercase(), name.to_owned());
+        }
+    }
+    if let Some(overrides) = settings
+        .pointer(&format!(
+            "/projectSettingsOverrides/{project_id}/disabledSkills"
+        ))
+        .and_then(Value::as_object)
+    {
+        for (name, off) in overrides {
+            let key = name.to_lowercase();
+            if off.as_bool() == Some(true) {
+                disabled_skills.entry(key).or_insert_with(|| name.clone());
+            } else if off.as_bool() == Some(false) {
+                disabled_skills.remove(&key);
+            }
+        }
+    }
+    if let Some(overrides) = thread
+        .pointer("/toolOverrides/skills")
+        .and_then(Value::as_object)
+    {
+        for (name, on) in overrides {
+            let key = name.to_lowercase();
+            if on.as_bool() == Some(false) {
+                disabled_skills.entry(key).or_insert_with(|| name.clone());
+            } else if on.as_bool() == Some(true) {
+                disabled_skills.remove(&key);
+            }
+        }
+    }
+    let denied_servers: Vec<Value> = settings
+        .get("disabledAgentMcpServers")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(|server_name| json!({ "serverName": server_name }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = serde_json::Map::new();
+    if !disabled_skills.is_empty() {
+        let overrides: serde_json::Map<String, Value> = disabled_skills
+            .into_values()
+            .map(|name| (name, json!("off")))
+            .collect();
+        out.insert("skillOverrides".to_owned(), Value::Object(overrides));
+    }
+    if !denied_servers.is_empty() {
+        out.insert("deniedMcpServers".to_owned(), Value::Array(denied_servers));
+    }
+    out
+}
+
 fn permission_mode(thread: &Value, auto_disabled: bool) -> &'static str {
     if thread["interactionMode"] == "plan" {
         return "plan";
@@ -751,7 +811,7 @@ async fn run_turn(
     let fast = model_option(thread, "fastMode").and_then(Value::as_bool);
     let ultracode = model_option(thread, "ultracode").and_then(Value::as_bool);
     let thinking = model_option(thread, "thinking").and_then(Value::as_bool);
-    let mut model_settings = serde_json::Map::new();
+    let mut model_settings = claude_tool_switch_settings(&state.settings.current(), thread);
     if let Some(fast) = fast {
         command.env("CLAUDE_CODE_SDK_ENABLE_FAST_MODE", "1");
         model_settings.insert("fastMode".to_owned(), json!(fast));
@@ -1938,5 +1998,34 @@ mod tests {
             permission_mode(&json!({"runtimeMode":"read-only"}), false),
             "dontAsk"
         );
+    }
+
+    #[test]
+    fn builds_claude_tool_switch_settings_for_skills_and_denied_mcp_servers() {
+        let settings = json!({
+            "disabledSkills": ["grill-me", "Plan"],
+            "disabledAgentMcpServers": ["linear"],
+            "projectSettingsOverrides": {
+                "p1": {
+                    "disabledSkills": { "plan": false, "fmt": true }
+                }
+            }
+        });
+        let thread = json!({
+            "projectId": "p1",
+            "toolOverrides": {
+                "skills": { "GRILL-ME": true, "deploy": false }
+            }
+        });
+        let result = claude_tool_switch_settings(&settings, &thread);
+        assert_eq!(
+            result["skillOverrides"],
+            json!({ "deploy": "off", "fmt": "off" })
+        );
+        assert_eq!(
+            result["deniedMcpServers"],
+            json!([{ "serverName": "linear" }])
+        );
+        assert!(claude_tool_switch_settings(&json!({}), &json!({})).is_empty());
     }
 }

@@ -499,7 +499,13 @@ pub fn app_update_context(state: &AppState, input: &Value) -> Result<Value, RpcE
 
 fn configured_servers(state: &AppState) -> Vec<(String, Value)> {
     let settings = state.settings.current();
-    effective_servers_for_thread(&settings, None)
+    let mut out: Vec<(String, Value)> = settings
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn effective_servers_for_thread(settings: &Value, thread: Option<&Value>) -> Vec<(String, Value)> {
@@ -676,7 +682,9 @@ pub async fn servers(state: &AppState) -> Result<Value, RpcError> {
         let url = transport.get("url").and_then(Value::as_str).unwrap_or("");
         let unavailable = if !http {
             Some("runs-locally")
-        } else if disabled.iter().any(|d| d == &name) {
+        } else if cfg.get("enabled").and_then(Value::as_bool) == Some(false)
+            || disabled.iter().any(|d| d == &name)
+        {
             Some("turned-off")
         } else if !credential_ok(url) {
             Some("insecure-address")
@@ -1166,26 +1174,27 @@ mod tests {
             "mcpGatewayEnabled": true,
             "mcpServers": {
                 "docs": { "transport": { "type": "http", "url": "https://example.test/mcp" } },
+                "disabled": { "enabled": false, "transport": { "type": "http", "url": "https://disabled.example.test/mcp" } },
                 "local": { "transport": { "type": "stdio", "command": "npx", "args": ["server"] } }
             }
         }));
         let listed = servers(&state).await.unwrap();
         assert_eq!(listed["enabled"], true);
-        let names: Vec<_> = listed["servers"]
-            .as_array()
-            .unwrap()
+        let rows = listed["servers"].as_array().unwrap();
+        let names: Vec<_> = rows
             .iter()
             .map(|s| s["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"docs".to_string()));
+        assert!(names.contains(&"disabled".to_string()));
         assert!(names.contains(&"local".to_string()));
-        let local = listed["servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["name"] == "local")
-            .unwrap();
+        let disabled = rows.iter().find(|s| s["name"] == "disabled").unwrap();
+        assert_eq!(disabled["unavailable"], "turned-off");
+        let local = rows.iter().find(|s| s["name"] == "local").unwrap();
         assert_eq!(local["unavailable"], "runs-locally");
+        let (found_name, found_url) = find_server(&state, "disabled").unwrap();
+        assert_eq!(found_name, "disabled");
+        assert_eq!(found_url, "https://disabled.example.test/mcp");
     }
 
     #[tokio::test]

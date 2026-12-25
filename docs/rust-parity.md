@@ -17,11 +17,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 269  | 5       | 0          | 0       |
 | HTTP endpoints                                         | 98    | 96   | 2       | 0          | 0       |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 54   | 11      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 55   | 10      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
-| **Total**                                              | 474   | 454  | 20      | 0          | 0       |
+| **Total**                                              | 474   | 455  | 19      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -440,7 +440,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | subagent.stop | done | Interrupts an app-owned child thread via `thread.stop` or requests stop for a native Claude task; TS `Orchestrator.ts` likewise only supports `claudeAgent` with `nativeTaskRef.strength === "strong"` for native task stops. |
 | thread.active.reorder | done | Sets the active order key and timestamp without changing thread activity |
 | thread.archive | done | applied to the projection |
-| thread.auto-settle | partial | Runs an inactivity (ignoring lastVisitedAt, tracking latestRunStartedAt), stored pull request, and live GitHub pull request settlement sweep (`linkedPullRequest`, `branchPullRequest`, and branch lookup via `gh` with quiet-open caching and `explicitlyLinked` guard) with event-driven deadline waking, watermark, `latestResumingMessageAt`/`createdAt` anchor, and queued-turn-start grace window guards. Non-GitHub forge transports, delegated-app-thread settlement, and settle scripts remain. |
+| thread.auto-settle | partial | Runs an inactivity (ignoring lastVisitedAt, tracking latestRunStartedAt), delegated-app-thread (waiting for active subagent parents and snoozes without PR lookups), stored pull request, and live GitHub pull request settlement sweep (`linkedPullRequest`, `branchPullRequest`, and branch lookup via `gh` with quiet-open caching and `explicitlyLinked` guard) with event-driven deadline waking, watermark, `latestResumingMessageAt`/`createdAt` anchor, and queued-turn-start grace window guards. Non-GitHub forge transports and settle scripts remain. |
 | thread.auto-settle.set | done | Persists the per-thread auto-settlement opt-out timestamp |
 | thread.create | done | Atomically creates the thread, command receipt and optional initial queued turn. |
 | thread.created.record | done | Validates parent and target linkage and projects a thread-created turn item with a receipt |
@@ -469,7 +469,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.stop | done | Holds the queue, interrupts the owned provider process, closes output and can cascade to app-owned child threads. Interrupts the active Codex turn and retires an unresponsive provider process. Shared-session and other provider teardown remain. |
 | thread.tag.set | done | Adds or removes a tag idempotently without changing activity |
 | thread.title.regeneration.complete | done | Accepts matching regeneration results and stores their outcome and completion time |
-| thread.tool-overrides.set | partial | Persists overrides, guards unfinished work (allowing normalized no-op updates while busy, matching TS `threadToolOverridesEqual`), applies Codex skill switches on the next session, and applies project/thread managed MCP overrides and case-insensitive skill overrides in `mcp_gateway` (`provider_servers` / `issue_provider_credential`) and `tools::list_tools`. Other provider skill filters remain. |
+| thread.tool-overrides.set | done | Persists overrides, guards unfinished work (allowing normalized no-op updates while busy, matching TS `threadToolOverridesEqual`), applies Codex skill switches, Claude `skillOverrides`/`deniedMcpServers` via `--settings`, and OpenCode v1/v2 `skill` deny permission rules, and applies project/thread managed MCP overrides and case-insensitive skill overrides in `mcp_gateway` (`provider_servers` / `issue_provider_credential`) and `tools::list_tools`, matching TS. |
 | thread.unarchive | done | applied to the projection |
 | thread.unpin | done | applied to the projection |
 | thread.unsettle | done | applied to the projection |
