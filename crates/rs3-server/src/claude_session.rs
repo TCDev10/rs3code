@@ -6,8 +6,230 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+
+const CLAUDE_CODE_MODEL_ALIASES: &[&str] = &["opus", "sonnet", "haiku", "fable"];
+const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompiledClaudeModelSelection {
+    pub(crate) api_model_id: String,
+    pub(crate) effort: Option<String>,
+    pub(crate) always_thinking_enabled: Option<bool>,
+    pub(crate) fast_mode: Option<bool>,
+    pub(crate) ultracode: Option<bool>,
+    pub(crate) pinned_alias: Option<String>,
+    pub(crate) query_identity: String,
+}
+
+fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a Value> {
+    selection["options"]
+        .as_array()?
+        .iter()
+        .find(|option| option["id"].as_str() == Some(id))
+        .and_then(|option| option.get("value"))
+}
+
+pub(crate) fn compile_claude_model_selection(selection: &Value) -> CompiledClaudeModelSelection {
+    let api_model_id = selection["model"].as_str().unwrap_or("default").to_owned();
+    let effort = model_option(selection, "effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && CLAUDE_EFFORT_LEVELS.contains(value))
+        .map(str::to_owned);
+    let always_thinking_enabled = model_option(selection, "thinking").and_then(Value::as_bool);
+    let fast_mode = model_option(selection, "fastMode").and_then(Value::as_bool);
+    let ultracode = model_option(selection, "ultracode").and_then(Value::as_bool);
+    let pinned_alias = CLAUDE_CODE_MODEL_ALIASES
+        .contains(&api_model_id.as_str())
+        .then(|| api_model_id.clone());
+    let mut settings = serde_json::Map::new();
+    if let Some(value) = always_thinking_enabled {
+        settings.insert("alwaysThinkingEnabled".to_owned(), json!(value));
+    }
+    if let Some(value) = fast_mode {
+        settings.insert("fastMode".to_owned(), json!(value));
+    }
+    if let Some(value) = ultracode {
+        settings.insert("ultracode".to_owned(), json!(value));
+    }
+    let query_identity = json!({
+        "apiModelId": api_model_id,
+        "effort": effort,
+        "settings": Value::Object(settings),
+        "pinnedAlias": pinned_alias,
+    })
+    .to_string();
+    CompiledClaudeModelSelection {
+        api_model_id,
+        effort,
+        always_thinking_enabled,
+        fast_mode,
+        ultracode,
+        pinned_alias,
+        query_identity,
+    }
+}
+
+/// Thinking requires a new process. Clearing effort also requires one to reload user settings
+/// instead of model defaults. Matches TS `canApplyClaudeSelectionLive`.
+pub(crate) fn can_apply_claude_selection_live(
+    live: &CompiledClaudeModelSelection,
+    next: &CompiledClaudeModelSelection,
+) -> bool {
+    live.always_thinking_enabled == next.always_thinking_enabled
+        && (next.effort.is_some() || live.effort.is_none())
+        && live.pinned_alias == next.pinned_alias
+}
+
+pub(crate) fn claude_live_selection_flag_settings(
+    selection: &CompiledClaudeModelSelection,
+) -> Value {
+    let mut settings = serde_json::Map::new();
+    if let Some(effort) = &selection.effort {
+        settings.insert("effortLevel".to_owned(), json!(effort));
+    }
+    settings.insert(
+        "fastMode".to_owned(),
+        selection.fast_mode.map_or(Value::Null, Value::Bool),
+    );
+    settings.insert(
+        "ultracode".to_owned(),
+        selection.ultracode.map_or(Value::Null, Value::Bool),
+    );
+    Value::Object(settings)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LiveSelectionState {
+    pub(crate) selection: CompiledClaudeModelSelection,
+    pub(crate) pending_selection: Option<CompiledClaudeModelSelection>,
+    pub(crate) opened_permission_mode: String,
+    pub(crate) query_policy_permission_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiveSelectionAction {
+    NoOp,
+    PendingUpdated,
+    ApplyLive {
+        send_set_model: bool,
+        selection: CompiledClaudeModelSelection,
+    },
+}
+
+impl LiveSelectionState {
+    pub(crate) fn new(
+        selection: CompiledClaudeModelSelection,
+        permission_mode: impl Into<String>,
+    ) -> Self {
+        let mode = permission_mode.into();
+        Self {
+            selection,
+            pending_selection: None,
+            opened_permission_mode: mode.clone(),
+            query_policy_permission_mode: mode,
+        }
+    }
+
+    pub(crate) fn plan_apply(&mut self, next: CompiledClaudeModelSelection) -> LiveSelectionAction {
+        if self.selection.query_identity == next.query_identity
+            || !can_apply_claude_selection_live(&self.selection, &next)
+        {
+            self.pending_selection = None;
+            return LiveSelectionAction::NoOp;
+        }
+        // A model change waits for the running turn to settle, so its run keeps one model.
+        if self.selection.api_model_id != next.api_model_id {
+            self.pending_selection =
+                (self.opened_permission_mode == self.query_policy_permission_mode).then_some(next);
+            return LiveSelectionAction::PendingUpdated;
+        }
+        self.pending_selection = None;
+        let send_set_model = self.selection.query_identity.is_empty()
+            || self.selection.api_model_id != next.api_model_id;
+        LiveSelectionAction::ApplyLive {
+            send_set_model,
+            selection: next,
+        }
+    }
+
+    pub(crate) fn mark_failed(&mut self) {
+        self.selection.query_identity.clear();
+    }
+
+    pub(crate) fn mark_succeeded(&mut self, selection: CompiledClaudeModelSelection) {
+        self.selection = selection;
+    }
+}
+
+pub(crate) struct LiveSelectionUpdate {
+    pub(crate) send_set_model: bool,
+    pub(crate) selection: CompiledClaudeModelSelection,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveQueryHandle {
+    state: Arc<Mutex<LiveSelectionState>>,
+    tx: mpsc::UnboundedSender<LiveSelectionUpdate>,
+}
+
+struct LiveQueryGuard<'a> {
+    state: &'a AppState,
+    thread_id: String,
+}
+
+impl Drop for LiveQueryGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .claude
+            .live_queries
+            .lock()
+            .unwrap()
+            .remove(&self.thread_id);
+    }
+}
+
+/// Applies a Claude model selection change to an active live query if one exists.
+/// Mirrors TypeScript `ClaudeAdapterV2.applyModelSelection`. Never returns a command error.
+pub(crate) fn apply_model_selection(state: &AppState, thread_id: &str, model_selection: &Value) {
+    let handle = state
+        .claude
+        .live_queries
+        .lock()
+        .unwrap()
+        .get(thread_id)
+        .cloned();
+    let Some(handle) = handle else {
+        return;
+    };
+    let next = compile_claude_model_selection(model_selection);
+    let action = {
+        let mut live = handle.state.lock().unwrap();
+        live.plan_apply(next)
+    };
+    if let LiveSelectionAction::ApplyLive {
+        send_set_model,
+        selection,
+    } = action
+    {
+        if handle
+            .tx
+            .send(LiveSelectionUpdate {
+                send_set_model,
+                selection,
+            })
+            .is_err()
+        {
+            handle.state.lock().unwrap().mark_failed();
+            eprintln!(
+                "orchestration-v2.claude-live-selection-failed: live Claude query channel closed"
+            );
+        }
+    }
+}
 
 fn binary() -> PathBuf {
     #[cfg(windows)]
@@ -181,13 +403,12 @@ async fn execute(
         "stdio",
         "--permission-mode",
     ]);
-    command.arg(
-        match (turn.runtime_mode.as_str(), turn.interaction_mode.as_str()) {
-            ("read-only", _) | (_, "plan") => "plan",
-            ("full-access", _) => "bypassPermissions",
-            _ => "default",
-        },
-    );
+    let permission_mode = match (turn.runtime_mode.as_str(), turn.interaction_mode.as_str()) {
+        ("read-only", _) | (_, "plan") => "plan",
+        ("full-access", _) => "bypassPermissions",
+        _ => "default",
+    };
+    command.arg(permission_mode);
     if let Some(model) = &turn.model {
         command.args(["--model", model]);
     }
@@ -239,6 +460,33 @@ async fn execute(
         }
     }
     crate::orchestration_runtime::session_started(state, thread, &turn)?;
+    let initial_model_selection = state
+        .db
+        .thread_payload(thread)
+        .map(|payload| payload["modelSelection"].clone())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| {
+            json!({
+                "instanceId": turn.instance,
+                "model": turn.model.clone().unwrap_or_else(|| "default".to_owned()),
+            })
+        });
+    let live_selection_state = Arc::new(Mutex::new(LiveSelectionState::new(
+        compile_claude_model_selection(&initial_model_selection),
+        permission_mode,
+    )));
+    let (live_tx, mut live_rx) = mpsc::unbounded_channel();
+    state.claude.live_queries.lock().unwrap().insert(
+        thread.to_owned(),
+        LiveQueryHandle {
+            state: Arc::clone(&live_selection_state),
+            tx: live_tx,
+        },
+    );
+    let _live_guard = LiveQueryGuard {
+        state,
+        thread_id: thread.to_owned(),
+    };
     let mut session = turn.native.clone();
     send(
         &mut output,
@@ -248,6 +496,7 @@ async fn execute(
     let result = async {
         let mut pending = HashMap::<String,(String,Value)>::new();
         let mut stops = HashMap::<String,oneshot::Sender<bool>>::new();
+        let mut live_selection_requests = HashMap::<String, (bool, CompiledClaudeModelSelection)>::new();
         let mut mcp_requests = HashMap::<String,(&'static str, String, oneshot::Sender<Result<Value, String>>)>::new();
         let mut bridge_keys = vec![thread.to_owned()];
         if let Some(s) = &session { bridge_keys.push(s.clone()); }
@@ -263,6 +512,23 @@ async fn execute(
                     let (_,frame) = control(json!({"subtype":"interrupt"}));
                     let _ = send(&mut output,frame).await;
                     return Ok(None);
+                }
+                Some(update) = live_rx.recv() => {
+                    let request = if update.send_set_model {
+                        control(json!({"subtype":"set_model","model":update.selection.api_model_id}))
+                    } else {
+                        control(json!({
+                            "subtype":"apply_flag_settings",
+                            "settings":claude_live_selection_flag_settings(&update.selection),
+                        }))
+                    };
+                    let (id, frame) = request;
+                    if let Err(error) = send(&mut output, frame).await {
+                        live_selection_state.lock().unwrap().mark_failed();
+                        eprintln!("orchestration-v2.claude-live-selection-failed: {error}");
+                    } else {
+                        live_selection_requests.insert(id, (update.send_set_model, update.selection));
+                    }
                 }
                 Some(mcp_req) = mcp_rx.recv() => match mcp_req {
                     crate::mcp_gateway::McpBridgeRequest::ListTools { server, reply: reply_tx } => {
@@ -371,6 +637,25 @@ async fn execute(
                             if let Some(id) = frame["response"]["request_id"].as_str() {
                                 if let Some(confirm) = stops.remove(id) {
                                     let _ = confirm.send(frame["response"]["subtype"] == "success");
+                                } else if let Some((was_set_model, selection)) = live_selection_requests.remove(id) {
+                                    if frame["response"]["subtype"] != "success" {
+                                        live_selection_state.lock().unwrap().mark_failed();
+                                        let detail = frame["response"]["error"].as_str().unwrap_or("request rejected");
+                                        eprintln!("orchestration-v2.claude-live-selection-failed: {detail}");
+                                    } else if was_set_model {
+                                        let (next_id, next_frame) = control(json!({
+                                            "subtype":"apply_flag_settings",
+                                            "settings":claude_live_selection_flag_settings(&selection),
+                                        }));
+                                        if let Err(error) = send(&mut output, next_frame).await {
+                                            live_selection_state.lock().unwrap().mark_failed();
+                                            eprintln!("orchestration-v2.claude-live-selection-failed: {error}");
+                                        } else {
+                                            live_selection_requests.insert(next_id, (false, selection));
+                                        }
+                                    } else {
+                                        live_selection_state.lock().unwrap().mark_succeeded(selection);
+                                    }
                                 } else if let Some((kind, server, reply_tx)) = mcp_requests.remove(id) {
                                     if frame["response"]["subtype"] != "success" {
                                         let msg = frame["response"]["error"].as_str().unwrap_or("Claude MCP request failed");
@@ -560,5 +845,120 @@ mod tests {
         assert_eq!(frame["request"]["task_id"], "task");
         assert_eq!(frame["request_id"], id);
         assert_eq!(frame["type"], "control_request");
+    }
+
+    #[test]
+    fn compile_and_can_apply_live_match_typescript_rules() {
+        let base = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-5",
+            "options": [
+                {"id": "effort", "value": "high"},
+                {"id": "fastMode", "value": false},
+                {"id": "thinking", "value": true}
+            ]
+        }));
+        assert_eq!(base.api_model_id, "claude-sonnet-4-5");
+        assert_eq!(base.effort.as_deref(), Some("high"));
+        assert_eq!(base.always_thinking_enabled, Some(true));
+        assert_eq!(base.fast_mode, Some(false));
+        assert_eq!(base.pinned_alias, None);
+
+        let flag_change = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-5",
+            "options": [
+                {"id": "effort", "value": "max"},
+                {"id": "fastMode", "value": true},
+                {"id": "thinking", "value": true}
+            ]
+        }));
+        assert!(can_apply_claude_selection_live(&base, &flag_change));
+        assert_eq!(
+            claude_live_selection_flag_settings(&flag_change),
+            json!({"effortLevel": "max", "fastMode": true, "ultracode": null})
+        );
+
+        let thinking_change = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-5",
+            "options": [
+                {"id": "effort", "value": "high"},
+                {"id": "thinking", "value": false}
+            ]
+        }));
+        assert!(!can_apply_claude_selection_live(&base, &thinking_change));
+
+        let cleared_effort = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-5",
+            "options": [{"id": "thinking", "value": true}]
+        }));
+        assert!(!can_apply_claude_selection_live(&base, &cleared_effort));
+
+        let aliased = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "opus",
+            "options": [{"id": "thinking", "value": true}]
+        }));
+        assert_eq!(aliased.pinned_alias.as_deref(), Some("opus"));
+        assert!(!can_apply_claude_selection_live(&base, &aliased));
+    }
+
+    #[test]
+    fn live_selection_state_handles_pending_and_failure_reset() {
+        let base = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-5",
+            "options": [{"id": "effort", "value": "medium"}]
+        }));
+        let mut state = LiveSelectionState::new(base.clone(), "default");
+
+        // Unchanged identity clears any pending selection.
+        let model_change = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-4-6",
+            "options": [{"id": "effort", "value": "medium"}]
+        }));
+        assert_eq!(
+            state.plan_apply(model_change.clone()),
+            LiveSelectionAction::PendingUpdated
+        );
+        assert_eq!(state.pending_selection, Some(model_change.clone()));
+        assert_eq!(state.plan_apply(base.clone()), LiveSelectionAction::NoOp);
+        assert_eq!(state.pending_selection, None);
+
+        // Mismatched permission modes clear pending selection on model change.
+        state.opened_permission_mode = "plan".to_owned();
+        assert_eq!(
+            state.plan_apply(model_change),
+            LiveSelectionAction::PendingUpdated
+        );
+        assert_eq!(state.pending_selection, None);
+
+        // Flag-only change skips setModel when query identity is non-empty.
+        let flag_only = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-5",
+            "options": [{"id": "effort", "value": "high"}, {"id": "fastMode", "value": true}]
+        }));
+        assert_eq!(
+            state.plan_apply(flag_only.clone()),
+            LiveSelectionAction::ApplyLive {
+                send_set_model: false,
+                selection: flag_only.clone(),
+            }
+        );
+
+        // Failed update clears query identity so next apply sends setModel.
+        state.mark_failed();
+        assert!(state.selection.query_identity.is_empty());
+        assert_eq!(
+            state.plan_apply(flag_only.clone()),
+            LiveSelectionAction::ApplyLive {
+                send_set_model: true,
+                selection: flag_only,
+            }
+        );
     }
 }

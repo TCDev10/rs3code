@@ -463,6 +463,9 @@ fn dispatch_claimed(state: &Arc<AppState>, cmd: &Value) -> Result<Value, String>
         .thread_payload(&thread_id)
         .is_some_and(|thread| !thread["archivedAt"].is_null());
     let sequence = state.db.thread_command(cmd, &now)?;
+    if kind == "thread.model-selection.set" {
+        crate::claude_session::apply_model_selection(state, &thread_id, &cmd["modelSelection"]);
+    }
     if kind == "thread.metadata.update" {
         if cmd["continuation"].is_object() {
             crate::orchestration_runs::activate_queued(state, &thread_id)?;

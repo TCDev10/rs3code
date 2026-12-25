@@ -35,6 +35,7 @@ use tokio::sync::broadcast;
 pub(crate) struct Claude {
     turns: Mutex<HashMap<String, turn::ActiveTurn>>,
     queues: Mutex<HashMap<String, turn::Queue>>,
+    pub(crate) live_queries: Mutex<HashMap<String, crate::claude_session::LiveQueryHandle>>,
     auth: auth::AuthFlows,
     claims: credits::Claims,
     snapshots: Mutex<HashMap<String, status::Snapshot>>,
@@ -48,6 +49,7 @@ impl Claude {
         Self {
             turns: Mutex::default(),
             queues: Mutex::default(),
+            live_queries: Mutex::default(),
             auth: auth::AuthFlows::new(),
             claims: credits::Claims::default(),
             snapshots: Mutex::default(),
