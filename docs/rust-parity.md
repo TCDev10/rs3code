@@ -19,9 +19,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 3    | 7       | 0          | 0       |
+| Providers                                              | 10    | 4    | 6       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 421  | 53      | 0          | 0       |
+| **Total**                                              | 474   | 422  | 52      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -495,7 +495,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Fx | FxDriver | done | Probes CLI status and models, runs ACP sessions, streams tools and reasoning, resolves native approvals, and projects subagent tasks and results into child threads. |
 | OpenCode            | OpenCodeDriver    | partial     | probes the CLI or configured server and runs OpenCode HTTP sessions; no permission prompts, questions or live event projection                                                                                                                             |
 | Antigravity         | AntigravityDriver | partial     | probes `agy` and runs `agy acp`; no streaming tool items, approvals or usage limits                                                                                                                                                                        |
-| Kiro                | KiroDriver        | partial     | probes `kiro-cli` whoami/models and runs Kiro ACP v3; no streaming tool items or approvals                                                                                                                                                                 |
+| Kiro | KiroDriver | done | Runs Kiro ACP v3 with model, effort and permission modes. Streams native tools, resolves approvals, handles steering and projects subagent child threads. |
 | Pi                  | PiDriver          | partial     | probes `pi --mode rpc` and sends prompts over Pi RPC; no MCP injection, rollback or streaming tool items                                                                                                                                                   |
 | Muse                | MuseDriver        | partial     | probes `muse --version` and runs `muse serve` session/turn commands; no streaming tool items or approvals                                                                                                                                                  |
 | ACP registry agents | AcpRegistryDriver | partial     | searches/prepares registry agents and runs ACP initialize/session/prompt; no streaming tool items, URL-auth UI or approvals                                                                                                                                 |
