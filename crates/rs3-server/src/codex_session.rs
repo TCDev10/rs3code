@@ -286,6 +286,73 @@ pub(crate) async fn title(cwd: &str, model: &str, prompt: &str) -> Result<String
     result.map_err(|_| "Title generation timed out".to_owned())?
 }
 
+const INVESTIGATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Runs a read-only investigation turn in `cwd` using Codex app-server and returns the reply text.
+pub(crate) async fn investigate(cwd: &str, model: &str, prompt: &str) -> Result<String, String> {
+    let (mut child, tree, mut channel) = spawn(cwd)?;
+    let result = tokio::time::timeout(INVESTIGATION_TIMEOUT, async {
+        initialize(&mut channel).await?;
+        let opened = channel
+            .handshake(
+                "thread/start",
+                json!({
+                    "cwd": cwd,
+                    "model": model,
+                    "ephemeral": true,
+                    "sandbox": "read-only",
+                    "approvalPolicy": "never",
+                }),
+            )
+            .await?;
+        let thread = required(&opened["thread"], "id")?;
+        let start = channel
+            .request(
+                "turn/start",
+                json!({"threadId": thread, "input": input(&Value::Null, prompt)}),
+            )
+            .await?;
+        let mut text = String::new();
+        loop {
+            let frame = channel.frame().await?;
+            match frame["method"].as_str() {
+                Some("item/completed")
+                    if frame["params"]["threadId"] == thread
+                        && frame["params"]["item"]["type"] == "agentMessage" =>
+                {
+                    if let Some(chunk) = frame["params"]["item"]["text"].as_str() {
+                        text.push_str(chunk);
+                    }
+                }
+                Some("turn/completed") if frame["params"]["threadId"] == thread => {
+                    if frame["params"]["turn"]["status"] != "completed" {
+                        return Err("Codex review guide generation failed.".into());
+                    }
+                    return Ok(text);
+                }
+                Some(_) if frame.get("id").is_some() => {
+                    let id = &frame["id"];
+                    channel
+                        .send(&json!({
+                            "id": id,
+                            "error": {"code": -32601, "message": "Review guide investigation is read-only"}
+                        }))
+                        .await?;
+                }
+                None if frame["id"] == start && !frame["error"].is_null() => {
+                    return Err("Codex review guide generation failed.".into());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    drop(channel);
+    drop(tree);
+    let _ = child.kill().await;
+    result.map_err(|_| "Review guide investigation timed out.".to_owned())?
+}
+
 pub(crate) async fn rewind(
     cwd: &str,
     native: &str,

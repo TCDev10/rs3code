@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 262  | 11      | 0          | 1       |
+| RPC methods and streams                                | 274   | 263  | 10      | 0          | 1       |
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
-| Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 419  | 54      | 0          | 1       |
+| Feature areas                                          | 24    | 19   | 5       | 0          | 0       |
+| **Total**                                              | 474   | 421  | 52      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -118,7 +118,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | pullRequests.checks | request | done | status check rollup for the pull request |
 | pullRequests.activity | request | done | comments, reviews, commits and review threads |
 | pullRequests.reviewGuide | request | done | stored review guide and current head |
-| pullRequests.generateReviewGuide | request | partial | writes a guide from the pull request diff when review guides are enabled; does not run a text-generation model |
+| pullRequests.generateReviewGuide | request | done | checks reviewGuidesEnabled and own checkout, fetches PR head into an isolated temp worktree, runs Codex or Claude read-only with the TypeScript prompt, stack context and maintainer instructions, and normalizes excerpts, notes and uncovered files against the diff hunks |
 | pullRequests.threadComments | request | done | comments for one review thread |
 | pullRequests.diffFileContents | request | done | old and new file contents from the host |
 | pullRequests.filesViewed | request | done | GitHub viewed-file state, with the local store as fallback |
@@ -515,7 +515,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Discovered local servers | done | terminal- and agent-owned web servers, configured URLs, and preview.stopLocalServer |
 | Device state / simulators / device hub | partial | local/SSH discovery, sessions, Android actions and hub proxy; Expo/Simlock inventories not yet |
 | Git actions (pull, refs, switch, create ref, init, stacked actions) | done | pull, refs, switch, create ref, init and stacked actions |
-| Pull requests and issues | partial | GitHub pull requests and issues, Linear bindings, and local review diffs; stacks and model-written review guides remain partial |
+| Pull requests and issues | done | GitHub pull requests and issues, stacks, Linear bindings, local review diffs, and model-written review guides |
 | Attachments upload and persistence | done | Signed uploads, chat image persistence, pending delete and asset download |
 | Preview sessions and preview tunnel | done | sessions, events, profiles and loopback preview tunnel |
 | HTML render / html preview theme | done | subscribeHtmlPreviewTheme stores the viewer palette per thread |

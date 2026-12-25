@@ -402,6 +402,81 @@ pub(crate) async fn title(cwd: &str, model: &str, prompt: &str) -> Result<String
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+const INVESTIGATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const CLAUDE_INVESTIGATION_TOOLS: &str = "Read,Grep,Glob,Bash";
+const CLAUDE_INVESTIGATION_ALLOWED: &str = "Read,Grep,Glob,Bash(git:*)";
+const CLAUDE_INVESTIGATION_DENIED: &str =
+    "Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Bash(rm:*),Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git reset:*)";
+
+/// Runs a read-only investigation prompt in `cwd` using the Claude CLI and returns stdout.
+pub(crate) async fn investigate(
+    cwd: &str,
+    model: &str,
+    prompt: &str,
+    json_schema: &str,
+) -> Result<String, String> {
+    std::fs::create_dir_all(cwd).map_err(|error| error.to_string())?;
+    let mut command = tokio::process::Command::new(binary());
+    command.args([
+        "-p",
+        "--output-format",
+        "json",
+        "--json-schema",
+        json_schema,
+        "--model",
+        model,
+        "--tools",
+        CLAUDE_INVESTIGATION_TOOLS,
+        "--allowedTools",
+        CLAUDE_INVESTIGATION_ALLOWED,
+        "--disallowedTools",
+        CLAUDE_INVESTIGATION_DENIED,
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--permission-mode",
+        "dontAsk",
+    ]);
+    command
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let output = tokio::time::timeout(INVESTIGATION_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "Review guide investigation timed out.".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "Claude review guide generation failed.".into()
+        } else {
+            format!(
+                "Claude review guide generation failed: {}",
+                detail.chars().take(300).collect::<String>()
+            )
+        });
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+        if let Some(structured) = parsed.get("structured_output").filter(|v| !v.is_null()) {
+            return Ok(structured.to_string());
+        }
+        if let Some(result) = parsed.get("result").and_then(Value::as_str) {
+            return Ok(result.to_owned());
+        }
+    }
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
