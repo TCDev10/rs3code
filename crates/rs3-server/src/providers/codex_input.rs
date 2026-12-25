@@ -455,6 +455,26 @@ pub(super) fn load_params(thread: &Value, run: &Value, cwd: &str, native: Option
     params
 }
 
+pub(super) fn service_tier(selection: &Value) -> Option<&str> {
+    let options = selection["options"].as_array().into_iter().flatten();
+    if let Some(value) = options
+        .clone()
+        .find(|option| field(option, "id") == "serviceTier")
+        .and_then(|option| option["value"].as_str())
+    {
+        return Some(value);
+    }
+    if options
+        .clone()
+        .find(|option| field(option, "id") == "fastMode")
+        .and_then(|option| option["value"].as_bool())
+        == Some(true)
+    {
+        return Some("fast");
+    }
+    None
+}
+
 pub(super) fn turn_params(
     thread: &Value,
     run: &Value,
@@ -471,12 +491,7 @@ pub(super) fn turn_params(
     if let Some(model) = model {
         params["model"] = json!(model);
     }
-    let service_tier = selection["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|option| field(option, "id") == "serviceTier")
-        .and_then(|option| option["value"].as_str());
+    let service_tier = service_tier(selection);
     if let Some(tier) = service_tier.filter(|tier| !tier.is_empty() && *tier != "default") {
         params["serviceTier"] = json!(tier);
     }

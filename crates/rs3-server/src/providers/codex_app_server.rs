@@ -628,9 +628,17 @@ impl Actor {
                 field(&cmd.body, "runId"),
             ),
             "queue.resume" => self.set_hold(false, Some(&cmd.body)),
-            "thread.runtime-mode.set"
-            | "thread.interaction-mode.set"
-            | "thread.model-selection.set" => self.change_defaults(&cmd.body),
+            "thread.runtime-mode.set" | "thread.interaction-mode.set" => {
+                self.change_defaults(&cmd.body)
+            }
+            "thread.model-selection.set" => {
+                let updated = self.change_defaults(&cmd.body);
+                if updated.is_ok() {
+                    self.apply_live_model_selection(&cmd.body["modelSelection"])
+                        .await;
+                }
+                updated
+            }
             "force-stop" => {
                 let run_id = field(&cmd.body, "runId");
                 let target = self
@@ -763,6 +771,31 @@ impl Actor {
             )?;
             Ok(())
         })
+    }
+
+    async fn apply_live_model_selection(&mut self, model_selection: &Value) {
+        if self.turn.is_none() {
+            return;
+        }
+        let Some(service_tier) = input::service_tier(model_selection) else {
+            return;
+        };
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let Some(native) = live.native.clone() else {
+            return;
+        };
+        if let Err(error) = live
+            .wire
+            .call(
+                "thread/settings/update",
+                json!({"threadId": native, "serviceTier": service_tier}),
+            )
+            .await
+        {
+            eprintln!("orchestration-v2.codex-service-tier-update-failed: {error}");
+        }
     }
 
     async fn steer(&mut self, mut cmd: Command, promote: bool) -> Result<(), (Command, String)> {

@@ -520,3 +520,90 @@ async fn replay_routes_a_nested_subagent_approval_to_its_own_node() {
         assert!(peer.input.next_line().await.unwrap().is_none());
     }).await.unwrap();
 }
+
+#[test]
+fn service_tier_option_reads_explicit_tier_and_fast_mode_fallback() {
+    assert_eq!(
+        input::service_tier(&json!({"options":[{"id":"serviceTier","value":"flex"}]})),
+        Some("flex")
+    );
+    assert_eq!(
+        input::service_tier(&json!({"options":[{"id":"serviceTier","value":"default"}]})),
+        Some("default")
+    );
+    assert_eq!(
+        input::service_tier(&json!({"options":[{"id":"fastMode","value":true}]})),
+        Some("fast")
+    );
+    assert_eq!(
+        input::service_tier(&json!({"options":[{"id":"fastMode","value":false}]})),
+        None
+    );
+    assert_eq!(input::service_tier(&json!({"options":[]})), None);
+}
+
+#[tokio::test]
+async fn model_selection_update_applies_service_tier_live_on_active_codex_turn() {
+    timeout(Duration::from_secs(8), async {
+        let home = TestHome::new();
+        let state = home.state();
+        let mut peer = Peer::install(&state);
+        crate::threads::launch_thread(
+            &state,
+            &json!({"threadId":"thread-1","projectId":"scratch","commandId":"launch"}),
+        )
+        .await
+        .unwrap();
+        send(
+            &state,
+            "m1",
+            "Start work",
+            json!({"type":"start_immediately"}),
+        )
+        .await;
+        peer.initialize().await;
+        let open = peer.request("thread/start").await;
+        let started = recorded(BASE, "thread/start");
+        let native = started["result"]["thread"]["id"].clone();
+        peer.reply(&open, started).await;
+        let start = peer.request("turn/start").await;
+        peer.reply(&start, recorded(BASE, "turn/start")).await;
+
+        let update = tokio::spawn({
+            let state = state.clone();
+            async move {
+                dispatch(
+                    &state,
+                    &json!({
+                        "type":"thread.model-selection.set",
+                        "threadId":"thread-1",
+                        "commandId":"ms-live",
+                        "modelSelection":{
+                            "instanceId":"codex",
+                            "model":"fixture",
+                            "options":[{"id":"serviceTier","value":"fast"}]
+                        }
+                    }),
+                )
+                .await
+            }
+        });
+        let settings_req = peer.request("thread/settings/update").await;
+        assert_eq!(
+            settings_req["params"],
+            json!({"threadId": native, "serviceTier": "fast"})
+        );
+        peer.reply(
+            &settings_req,
+            json!({"id": settings_req["id"], "result": {}}),
+        )
+        .await;
+        update.await.unwrap().unwrap();
+        let p = state.db.thread_projection("thread-1").unwrap();
+        assert_eq!(p["thread"]["modelSelection"]["options"][0]["value"], "fast");
+        state.codex.retire("thread-1");
+        assert!(peer.input.next_line().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
