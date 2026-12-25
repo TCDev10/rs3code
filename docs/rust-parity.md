@@ -19,9 +19,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 8    | 2       | 0          | 0       |
+| Providers                                              | 10    | 9    | 1       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 426  | 48      | 0          | 0       |
+| **Total**                                              | 474   | 427  | 47      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -491,7 +491,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------- | ----------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Codex | CodexDriver | done | App-server runs Codex sessions, including streaming, tools, plans, token usage, nested subagent activity, live approvals and questions, interrupt, resume, model discovery, and usage limits. Managed authentication and the T3 MCP gateway are tracked in their own rows. |
 | Claude              | ClaudeDriver      | done        | Runs Claude Code over stream-json: sessions, streaming, approvals, questions, MCP elicitation, resume, interrupt, queueing, steering, attachments, models, skills, usage limits, reset credits and CLI auth. |
-| Cursor              | CursorDriver      | partial     | probes api.cursor.com with CURSOR_API_KEY and runs cursor-agent or the Cursor agents API; no SDK session streaming, approvals or usage limits                                                                                                              |
+| Cursor | CursorDriver | done | Runs the native SDK worker for sessions and streaming, applies the SDK review and sandbox settings, reports account usage limits, and rewinds native conversation checkpoints. |
 | Fx | FxDriver | done | Probes CLI status and models, runs ACP sessions, streams tools and reasoning, resolves native approvals, and projects subagent tasks and results into child threads. |
 | OpenCode            | OpenCodeDriver    | partial     | probes the CLI or configured server and runs OpenCode HTTP sessions; no permission prompts, questions or live event projection                                                                                                                             |
 | Antigravity | AntigravityDriver | done | Runs agy ACP with instance authentication and permission modes. Streams native tool items, resolves approvals and choice prompts, and reads model quota buckets and reset times. |
