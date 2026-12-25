@@ -13,7 +13,7 @@ fn stable_source<'a>(projection: &'a Value, point: &Value) -> Result<Option<&'a 
     let stable = |run: &Value| {
         matches!(
             run["status"].as_str(),
-            Some("completed" | "interrupted" | "cancelled" | "waiting")
+            Some("completed" | "waiting" | "failed" | "interrupted" | "cancelled")
         )
     };
     match required(point, "type")? {
@@ -222,30 +222,44 @@ pub(crate) fn transfer(state: &AppState, cmd: &Value) -> Result<i64, String> {
         });
         let forked_from =
             source_run.map(|run| json!({"type":"run", "threadId":source, "runId":run["id"]}));
-        let mut thread = json!({
-            "id":target, "createdBy":"user", "creationSource":cmd["creationSource"].as_str().unwrap_or("web"),
-            "projectId":source_thread["projectId"], "title":title,"providerInstanceId":target_provider,
-            "modelSelection":source_thread["modelSelection"],"runtimeMode":source_thread["runtimeMode"],
-            "interactionMode":source_thread["interactionMode"],"branch":source_thread["branch"],
-            "worktreePath":source_thread["worktreePath"],"rs3TrackedWorktrees":source_thread["rs3TrackedWorktrees"],"activeProviderThreadId":null,
-            "lineage":{"parentThreadId":source,"relationshipToParent":"fork",
-                "rootThreadId":source_thread["lineage"]["rootThreadId"].as_str().unwrap_or(source),
-                "sideChat":cmd["sideChat"] == true},
-            "forkedFrom":forked_from, "createdAt":time,"updatedAt":time,
-            "archivedAt":null,"deletedAt":null,"settledAt":null,"settledOverride":null,"lastVisitedAt":null,
-        });
-        for field in [
-            "tags",
-            "issues",
-            "branchPullRequest",
-            "linkedPullRequest",
-            "toolOverrides",
-            "linkOrigin",
-        ] {
-            if let Some(value) = source_thread.get(field) {
-                thread[field] = value.clone();
+        let mut thread = source_thread.clone();
+        if let Some(object) = thread.as_object_mut() {
+            for removed in ["delegatedFrom", "workflowRun", "handoff", "group"] {
+                object.remove(removed);
             }
         }
+        thread["id"] = json!(target);
+        thread["createdBy"] = json!("user");
+        thread["creationSource"] = json!(cmd["creationSource"].as_str().unwrap_or("web"));
+        thread["title"] = json!(title);
+        thread["titleRegeneration"] = Value::Null;
+        thread["titleRenamed"] = json!(false);
+        thread["providerInstanceId"] = target_provider.clone();
+        thread["activeProviderThreadId"] = Value::Null;
+        thread["lineage"] = json!({
+            "parentThreadId": source,
+            "relationshipToParent": "fork",
+            "rootThreadId": source_thread["lineage"]["rootThreadId"].as_str().unwrap_or(source),
+            "sideChat": cmd["sideChat"] == true
+        });
+        thread["forkedFrom"] = forked_from.unwrap_or(Value::Null);
+        thread["createdAt"] = json!(time);
+        thread["updatedAt"] = json!(time);
+        thread["archivedAt"] = Value::Null;
+        thread["deletedAt"] = Value::Null;
+        thread["settledAt"] = Value::Null;
+        thread["settledOverride"] = Value::Null;
+        thread["snoozedUntil"] = Value::Null;
+        thread["snoozedAt"] = Value::Null;
+        thread["lastSnoozeWakeAt"] = Value::Null;
+        thread["pinnedAt"] = Value::Null;
+        thread["pinOrderKey"] = Value::Null;
+        thread["activeOrderKey"] = Value::Null;
+        thread["activeOrderAt"] = Value::Null;
+        thread["autoSettleDisabledAt"] = Value::Null;
+        thread["guestShare"] = Value::Null;
+        thread["lastVisitedAt"] = Value::Null;
+        thread["opens"] = Value::Null;
         let links = list(source_thread, "pullRequests")
             .iter()
             .map(|link| {

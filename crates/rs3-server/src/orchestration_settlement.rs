@@ -50,13 +50,15 @@ fn settlement_at(thread: &Value, settings: &Value, now: i64) -> Option<i64> {
         "createdAt",
         "latestUserMessageAt",
         "latestRunRequestedAt",
+        "latestRunStartedAt",
         "latestRunCompletedAt",
-        "lastVisitedAt",
     ]
     .into_iter()
     .filter_map(|field| epoch(&thread[field]))
     .max()?;
-    let user_anchor = epoch(&thread["latestUserMessageAt"]).max(epoch(&thread["createdAt"]));
+    let user_anchor = epoch(&thread["latestResumingMessageAt"])
+        .or_else(|| epoch(&thread["latestUserMessageAt"]))
+        .max(epoch(&thread["createdAt"]));
     if !links.iter().any(|link| link["snapshot"]["state"] == "open")
         && links
             .iter()
@@ -151,6 +153,23 @@ mod tests {
             epoch(&thread["createdAt"])
         );
         thread["snoozedUntil"] = json!("2026-01-04T10:00:00Z");
+        assert_eq!(settlement_at(&thread, &settings, now), None);
+    }
+
+    #[test]
+    fn visiting_does_not_reset_inactivity_but_run_start_does() {
+        let mut thread = json!({
+            "projectId": "p",
+            "createdAt": "2026-01-01T10:00:00Z",
+            "lastVisitedAt": "2026-01-05T09:00:00Z"
+        });
+        let settings = json!({"sidebarAutoSettleAfterDays": 2});
+        let now = epoch(&json!("2026-01-05T10:00:00Z")).unwrap();
+        assert_eq!(
+            settlement_at(&thread, &settings, now),
+            epoch(&thread["createdAt"])
+        );
+        thread["latestRunStartedAt"] = json!("2026-01-04T10:00:00Z");
         assert_eq!(settlement_at(&thread, &settings, now), None);
     }
 }

@@ -285,9 +285,29 @@ fn update(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
         }
         let mut seq = write_task(&tx, &task, command, &time)?;
         if kind == "delegated_task.wake-policy" {
-            if let Some(parent) = task["runId"].as_str() {
-                seq = crate::orchestration_delivery::sweep(&tx, thread, parent, &time, command)?
-                    .unwrap_or(seq);
+            if task["completionWake"] == "always"
+                && matches!(
+                    task["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted" | "cancelled")
+                )
+            {
+                if let Some(parent) = task["runId"].as_str() {
+                    let parent_live: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+                              WHERE thread_id=?1 AND run_id=?2
+                                AND status NOT IN ('completed','failed','interrupted','cancelled','rolled_back'))",
+                            params![thread, parent],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(false);
+                    if parent_live {
+                        seq = crate::orchestration_delivery::sweep(
+                            &tx, thread, parent, &time, command,
+                        )?
+                        .unwrap_or(seq);
+                    }
+                }
             }
         }
         receipt(&tx, command, kind, thread, &time, seq)?;

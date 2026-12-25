@@ -259,14 +259,25 @@ pub(crate) fn resolve(
     }
     let parent_id = required(&task, "runId")?.to_owned();
     if kind == "acknowledged" && observer.is_null() {
-        if terminal(&task) && state(&task) == "pending" {
-            sweep(conn, thread, &parent_id, now, command)?;
+        if !terminal(&task) || state(&task) != "pending" {
+            return crate::orchestration_commands::sequence(conn).map_err(sql);
         }
+        if let Some(parent) = run(conn, thread, &parent_id)? {
+            if !terminal(&parent) {
+                return crate::orchestration_commands::sequence(conn).map_err(sql);
+            }
+        }
+        sweep(conn, thread, &parent_id, now, command)?;
         return crate::orchestration_commands::sequence(conn).map_err(sql);
     }
     if state(&task) == kind || (kind == "acknowledged" && state(&task) == "disposed") {
         return crate::orchestration_commands::sequence(conn).map_err(sql);
     }
+    let observer = if kind == "acknowledged" {
+        observer
+    } else {
+        Value::Null
+    };
     let sequence = mark(conn, &mut task, kind, observer, now, command)?;
     let Some(mut parent) = run(conn, thread, &parent_id)? else {
         return Ok(sequence);
@@ -406,8 +417,19 @@ pub(crate) fn accept(
         if host["status"] == "queued" {
             return Ok(None);
         }
-        if terminal(&host) && host["status"] != "completed" {
-            return Ok(None);
+        if terminal(&host) {
+            let unread_after_end: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items
+                      WHERE thread_id=?1 AND turn_item_id=?2 AND type='notification'
+                        AND status IN ('pending','cancelled'))",
+                    params![thread, format!("turn-item:message:{message_id}")],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if unread_after_end || host["status"] != "completed" {
+                return Ok(None);
+            }
         }
     }
     let card = finish_card(conn, thread, message_id, "completed", now, command)?;
@@ -489,6 +511,96 @@ mod tests {
                 .unwrap()
                 .unwrap()["status"],
             "cancelled"
+        );
+    }
+
+    #[test]
+    fn unobserved_ack_waits_for_live_parent_and_dispose_clears_observer() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","runtimeMode":"full-access",
+            "interactionMode":"default","providerInstanceId":"codex","updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let (_, parent) = db
+            .add_user_message("t", "m", &json!({"text":"Start"}), "start", "running", now)
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        let root = run(&conn, "t", &parent).unwrap().unwrap()["rootNodeId"].clone();
+        crate::orchestration_delegation::write_task(
+            &conn,
+            &json!({
+                "id":"child1","threadId":"t","runId":parent,"parentNodeId":root,"driver":"codex",
+                "providerInstanceId":"codex","origin":"app_owned","status":"completed",
+                "completionWake":"always","result":"done",
+                "completionDelivery":{"state":"pending","observedByRunId":null}
+            }),
+            "",
+            now,
+        )
+        .unwrap();
+        // Unobserved ack must not sweep while parent run is still live.
+        resolve(&conn, "t", "child1", "acknowledged", Value::Null, now, "").unwrap();
+        assert_eq!(
+            state(&task(&conn, "t", "child1").unwrap().unwrap()),
+            "pending"
+        );
+        // Dispose clears observedByRunId even when one is passed.
+        resolve(&conn, "t", "child1", "disposed", json!(parent), now, "").unwrap();
+        let disposed = task(&conn, "t", "child1").unwrap().unwrap();
+        assert_eq!(state(&disposed), "disposed");
+        assert!(disposed["completionDelivery"]["observedByRunId"].is_null());
+    }
+
+    #[test]
+    fn late_accept_after_completed_run_with_pending_card_is_ignored() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","runtimeMode":"full-access",
+            "interactionMode":"default","providerInstanceId":"codex","updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let (_, parent) = db
+            .add_user_message("t", "m", &json!({"text":"Start"}), "start", "running", now)
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        let root = run(&conn, "t", &parent).unwrap().unwrap()["rootNodeId"].clone();
+        crate::orchestration_delegation::write_task(
+            &conn,
+            &json!({
+                "id":"child1","threadId":"t","runId":parent,"parentNodeId":root,"driver":"codex",
+                "providerInstanceId":"codex","origin":"app_owned","status":"completed",
+                "completionWake":"always","result":"done",
+                "completionDelivery":{"state":"pending","observedByRunId":null}
+            }),
+            "",
+            now,
+        )
+        .unwrap();
+        assert!(sweep(&conn, "t", &parent, now, "").unwrap().is_some());
+        let delivery =
+            run(&conn, "t", &parent).unwrap().unwrap()["delegatedCompletion"]["delivery"].clone();
+        let msg_id = delivery["messageId"].as_str().unwrap();
+        let wake_run_id = message(&conn, "t", msg_id).unwrap().unwrap()["runId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status='completed', payload_json=json_set(payload_json,'$.status','completed') WHERE run_id=?1",
+            [&wake_run_id],
+        )
+        .unwrap();
+        // Host run completed while notification card is still pending -> unreadAfterEnd.
+        assert!(accept(&conn, "t", msg_id, now, "").unwrap().is_none());
+        assert_eq!(
+            state(&task(&conn, "t", "child1").unwrap().unwrap()),
+            "claimed"
         );
     }
 }
