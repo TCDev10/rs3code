@@ -161,7 +161,7 @@ pub(crate) fn retire_session_if_unreferenced(
         return Ok((true, None));
     };
     if payload["capabilities"]["sessions"]["supportsMultipleProviderThreadsPerSession"] == true {
-        return Ok((true, None));
+        return Ok((false, None));
     }
     payload["status"] = json!("stopped");
     payload["updatedAt"] = json!(time);
@@ -182,58 +182,255 @@ pub(crate) fn retire_session_if_unreferenced(
     Ok((true, Some(seq)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionTransition {
+    ApplyOnNextTurn,
+    RestartSession,
+    #[allow(dead_code)]
+    CreateWithHandoff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionTransition {
+    Reuse,
+    SwitchModelInSession,
+    RestartAndResume,
+    CreateWithHandoff,
+}
+
+pub(crate) struct TransitionEndpoint<'a> {
+    pub(crate) driver: &'a str,
+    pub(crate) continuation_key: &'a str,
+    pub(crate) instance_id: &'a str,
+    pub(crate) model_selection: &'a Value,
+    pub(crate) runtime_mode: &'a str,
+    pub(crate) workspace: &'a str,
+}
+
+pub(crate) fn decide_session_transition(
+    current: Option<TransitionEndpoint<'_>>,
+    target: TransitionEndpoint<'_>,
+    selection_transition: Option<SelectionTransition>,
+) -> SessionTransition {
+    let Some(current) = current else {
+        return SessionTransition::CreateWithHandoff;
+    };
+    if current.driver != target.driver || current.continuation_key != target.continuation_key {
+        return SessionTransition::CreateWithHandoff;
+    }
+    let instance_changed = current.instance_id != target.instance_id;
+    let runtime_changed = current.runtime_mode != target.runtime_mode;
+    let workspace_changed = current.workspace != target.workspace;
+    let selection_changed = current.model_selection != target.model_selection;
+    if selection_changed
+        && !instance_changed
+        && matches!(
+            selection_transition,
+            Some(SelectionTransition::CreateWithHandoff)
+        )
+    {
+        return SessionTransition::CreateWithHandoff;
+    }
+    if instance_changed || runtime_changed || workspace_changed {
+        return SessionTransition::RestartAndResume;
+    }
+    if selection_changed {
+        return match selection_transition {
+            Some(SelectionTransition::RestartSession) => SessionTransition::RestartAndResume,
+            _ => SessionTransition::SwitchModelInSession,
+        };
+    }
+    SessionTransition::Reuse
+}
+
+pub(crate) struct SessionSwitch<'a> {
+    pub(crate) thread: &'a str,
+    pub(crate) current_instance: &'a str,
+    pub(crate) target_instance: &'a str,
+    pub(crate) active_provider_thread_id: Option<&'a str>,
+    pub(crate) current_model_selection: &'a Value,
+    pub(crate) target_model_selection: &'a Value,
+    pub(crate) current_runtime_mode: &'a str,
+    pub(crate) target_runtime_mode: &'a str,
+    pub(crate) current_workspace: &'a str,
+    pub(crate) target_workspace: &'a str,
+    pub(crate) current_continuation_key: Option<&'a str>,
+    pub(crate) target_continuation_key: Option<&'a str>,
+    pub(crate) selection_transition: Option<SelectionTransition>,
+    pub(crate) reason: &'a str,
+    pub(crate) command: &'a str,
+    pub(crate) time: &'a str,
+}
+
+fn instance_driver(tx: &Connection, instance_id: &str) -> Result<Option<String>, String> {
+    let from_session = tx
+        .query_row(
+            "SELECT COALESCE(NULLIF(driver, ''), NULLIF(provider, ''))
+             FROM orchestration_v2_projection_provider_sessions
+             WHERE provider_instance_id = ?1
+               AND COALESCE(NULLIF(driver, ''), NULLIF(provider, '')) IS NOT NULL
+             ORDER BY updated_at DESC, provider_session_id DESC
+             LIMIT 1",
+            [instance_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if from_session.is_some() {
+        return Ok(from_session);
+    }
+    tx.query_row(
+        "SELECT COALESCE(NULLIF(driver, ''), NULLIF(provider, ''))
+         FROM orchestration_v2_projection_provider_threads
+         WHERE provider_instance_id = ?1
+           AND COALESCE(NULLIF(driver, ''), NULLIF(provider, '')) IS NOT NULL
+         ORDER BY updated_at DESC, provider_thread_id DESC
+         LIMIT 1",
+        [instance_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(sql)
+}
+
 pub(crate) fn detach_replaced_sessions(
     tx: &Connection,
-    thread: &str,
-    keep_instance: &str,
-    reason: &str,
-    command: &str,
-    time: &str,
+    switch: &SessionSwitch<'_>,
 ) -> Result<Option<i64>, String> {
-    let mut statement = tx
-        .prepare(
-            "SELECT s.provider_session_id
+    let current_session = tx
+        .query_row(
+            "SELECT s.provider_session_id, COALESCE(NULLIF(s.driver, ''), NULLIF(s.provider, ''))
              FROM orchestration_v2_projection_provider_session_bindings b
              JOIN orchestration_v2_projection_provider_sessions s
                ON s.provider_session_id = b.provider_session_id
              WHERE b.thread_id = ?1
                AND s.status NOT IN ('stopped', 'error')
-               AND COALESCE(s.provider_instance_id, '') != ?2
-             ORDER BY s.provider_session_id",
+               AND COALESCE(s.provider_instance_id, '') = ?2
+             ORDER BY s.updated_at DESC, s.provider_session_id DESC
+             LIMIT 1",
+            params![switch.thread, switch.current_instance],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
+        .optional()
         .map_err(sql)?;
-    let sessions: Vec<String> = statement
-        .query_map(params![thread, keep_instance], |row| row.get(0))
+    let current_provider_thread_driver = if let Some(active_id) = switch.active_provider_thread_id {
+        tx.query_row(
+            "SELECT COALESCE(NULLIF(driver, ''), NULLIF(provider, ''))
+             FROM orchestration_v2_projection_provider_threads
+             WHERE thread_id = ?1
+               AND provider_thread_id = ?2
+               AND COALESCE(provider_instance_id, '') = ?3
+               AND json_extract(payload_json, '$.nativeThreadRef') IS NOT NULL
+               AND json_type(payload_json, '$.nativeThreadRef') != 'null'",
+            params![switch.thread, active_id, switch.current_instance],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
         .map_err(sql)?
-        .collect::<Result<_, _>>()
-        .map_err(sql)?;
-    drop(statement);
+    } else {
+        None
+    };
+
+    let current_session_id = current_session.as_ref().map(|(id, _)| id.as_str());
+    let current_driver = current_session
+        .as_ref()
+        .and_then(|(_, driver)| driver.clone())
+        .or_else(|| current_provider_thread_driver.clone().flatten())
+        .unwrap_or_default();
+    let target_driver = instance_driver(tx, switch.target_instance)?.unwrap_or_default();
+    let default_current_key = format!("{current_driver}:instance:{}", switch.current_instance);
+    let default_target_key = format!("{target_driver}:instance:{}", switch.target_instance);
+    let current_key = switch
+        .current_continuation_key
+        .unwrap_or(&default_current_key);
+    let target_key = switch
+        .target_continuation_key
+        .unwrap_or(&default_target_key);
+
+    let current_endpoint = (current_session.is_some() || current_provider_thread_driver.is_some())
+        .then_some(TransitionEndpoint {
+            driver: &current_driver,
+            continuation_key: current_key,
+            instance_id: switch.current_instance,
+            model_selection: switch.current_model_selection,
+            runtime_mode: switch.current_runtime_mode,
+            workspace: switch.current_workspace,
+        });
+    let target_endpoint = TransitionEndpoint {
+        driver: &target_driver,
+        continuation_key: target_key,
+        instance_id: switch.target_instance,
+        model_selection: switch.target_model_selection,
+        runtime_mode: switch.target_runtime_mode,
+        workspace: switch.target_workspace,
+    };
+
+    let transition = decide_session_transition(
+        current_endpoint,
+        target_endpoint,
+        switch.selection_transition,
+    );
+
+    let sessions: Vec<String> = match transition {
+        SessionTransition::RestartAndResume => {
+            current_session_id.map(str::to_owned).into_iter().collect()
+        }
+        SessionTransition::CreateWithHandoff => {
+            let mut statement = tx
+                .prepare(
+                    "SELECT s.provider_session_id
+                     FROM orchestration_v2_projection_provider_session_bindings b
+                     JOIN orchestration_v2_projection_provider_sessions s
+                       ON s.provider_session_id = b.provider_session_id
+                     WHERE b.thread_id = ?1
+                       AND s.status NOT IN ('stopped', 'error')
+                       AND COALESCE(s.provider_instance_id, '') != ?2
+                     ORDER BY s.provider_session_id",
+                )
+                .map_err(sql)?;
+            let rows = statement
+                .query_map(params![switch.thread, switch.target_instance], |row| {
+                    row.get(0)
+                })
+                .map_err(sql)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql)?;
+            rows
+        }
+        SessionTransition::Reuse | SessionTransition::SwitchModelInSession => Vec::new(),
+    };
+
     let mut latest = None;
     for session in sessions {
         tx.execute(
             "DELETE FROM orchestration_v2_projection_provider_session_bindings
              WHERE provider_session_id=?1 AND thread_id=?2",
-            params![session, thread],
+            params![session, switch.thread],
         )
         .map_err(sql)?;
         let event = json!({
             "providerSessionId": session,
-            "detachedAt": time,
-            "reason": reason,
+            "detachedAt": switch.time,
+            "reason": switch.reason,
         });
         latest = Some(
             Database::append_thread_event(
                 tx,
-                thread,
+                switch.thread,
                 "provider-session.detached",
-                command,
-                time,
+                switch.command,
+                switch.time,
                 &event,
             )
             .map_err(sql)?,
         );
-        if let (_, Some(seq)) = retire_session_if_unreferenced(tx, thread, &session, command, time)?
-        {
+        if let (_, Some(seq)) = retire_session_if_unreferenced(
+            tx,
+            switch.thread,
+            &session,
+            switch.command,
+            switch.time,
+        )? {
             latest = Some(seq);
         }
     }
@@ -1014,10 +1211,10 @@ mod tests {
             [],
         )
         .unwrap();
-        let (last, seq) =
+        let (should_stop, seq) =
             retire_session_if_unreferenced(&tx, "t1", "s-multi", "cmd-1", time).unwrap();
         tx.commit().unwrap();
-        assert!(last);
+        assert!(!should_stop);
         assert!(seq.is_none());
         assert_eq!(session_status(&conn, "s-multi"), "running");
     }
@@ -1037,14 +1234,29 @@ mod tests {
         bind(&conn, "s-shared", "t2");
         bind(&conn, "s-keep", "t1");
 
+        let current_model = json!({"instanceId":"codex-a","model":"gpt-5.1"});
+        let target_model = json!({"instanceId":"codex-b","model":"gpt-5.1"});
         let tx = conn.transaction().unwrap();
         let seq = detach_replaced_sessions(
             &tx,
-            "t1",
-            "codex-b",
-            "Provider or model selection changed.",
-            "switch-1",
-            time,
+            &SessionSwitch {
+                thread: "t1",
+                current_instance: "codex-a",
+                target_instance: "codex-b",
+                active_provider_thread_id: None,
+                current_model_selection: &current_model,
+                target_model_selection: &target_model,
+                current_runtime_mode: "full-access",
+                target_runtime_mode: "full-access",
+                current_workspace: "/repo",
+                target_workspace: "/repo",
+                current_continuation_key: Some("codex:account-1"),
+                target_continuation_key: Some("codex:account-2"),
+                selection_transition: None,
+                reason: "Provider or model selection changed.",
+                command: "switch-1",
+                time,
+            },
         )
         .unwrap();
         tx.commit().unwrap();
@@ -1074,5 +1286,136 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(t2_bindings, vec!["s-shared"]);
+    }
+
+    #[test]
+    fn restart_and_resume_keeps_peer_sessions() {
+        let db = Database::open_in_memory();
+        let t_old = "2026-01-01T00:00:00.000Z";
+        let t_new = "2026-01-01T00:00:01.000Z";
+        seed_thread(&db, "t1", "codex-a", t_old);
+        let mut conn = db.conn.lock().unwrap();
+        seed_session(&conn, "s-peer", "t1", "codex-a", false, t_old);
+        seed_session(&conn, "s-current", "t1", "codex-a", false, t_new);
+        seed_session(&conn, "s-other-instance", "t1", "codex-b", false, t_old);
+        bind(&conn, "s-peer", "t1");
+        bind(&conn, "s-current", "t1");
+        bind(&conn, "s-other-instance", "t1");
+
+        let current_model = json!({"instanceId":"codex-a","model":"gpt-5.1"});
+        let target_model = json!({"instanceId":"codex-b","model":"gpt-5.1"});
+        let tx = conn.transaction().unwrap();
+        let seq = detach_replaced_sessions(
+            &tx,
+            &SessionSwitch {
+                thread: "t1",
+                current_instance: "codex-a",
+                target_instance: "codex-b",
+                active_provider_thread_id: None,
+                current_model_selection: &current_model,
+                target_model_selection: &target_model,
+                current_runtime_mode: "full-access",
+                target_runtime_mode: "full-access",
+                current_workspace: "/repo",
+                target_workspace: "/repo",
+                current_continuation_key: Some("codex:shared"),
+                target_continuation_key: Some("codex:shared"),
+                selection_transition: None,
+                reason: "Provider switched.",
+                command: "switch-restart",
+                time: t_new,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(seq.is_some());
+        assert_eq!(session_status(&conn, "s-current"), "stopped");
+        assert_eq!(session_status(&conn, "s-peer"), "running");
+        assert_eq!(session_status(&conn, "s-other-instance"), "running");
+
+        let bindings: Vec<String> = conn
+            .prepare(
+                "SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings WHERE thread_id='t1' ORDER BY provider_session_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(bindings, vec!["s-other-instance", "s-peer"]);
+    }
+
+    #[test]
+    fn model_only_restart_releases_only_current_session() {
+        let db = Database::open_in_memory();
+        let t_old = "2026-01-01T00:00:00.000Z";
+        let t_new = "2026-01-01T00:00:01.000Z";
+        seed_thread(&db, "t1", "codex-a", t_old);
+        let mut conn = db.conn.lock().unwrap();
+        seed_session(&conn, "s-peer", "t1", "codex-a", false, t_old);
+        seed_session(&conn, "s-current", "t1", "codex-a", false, t_new);
+        bind(&conn, "s-peer", "t1");
+        bind(&conn, "s-current", "t1");
+
+        let current_model = json!({"instanceId":"codex-a","model":"gpt-5.1"});
+        let target_model = json!({"instanceId":"codex-a","model":"gpt-5.2"});
+
+        // apply_on_next_turn releases nothing.
+        let tx = conn.transaction().unwrap();
+        let seq = detach_replaced_sessions(
+            &tx,
+            &SessionSwitch {
+                thread: "t1",
+                current_instance: "codex-a",
+                target_instance: "codex-a",
+                active_provider_thread_id: None,
+                current_model_selection: &current_model,
+                target_model_selection: &target_model,
+                current_runtime_mode: "full-access",
+                target_runtime_mode: "full-access",
+                current_workspace: "/repo",
+                target_workspace: "/repo",
+                current_continuation_key: None,
+                target_continuation_key: None,
+                selection_transition: Some(SelectionTransition::ApplyOnNextTurn),
+                reason: "Model selection changed.",
+                command: "model-apply",
+                time: t_new,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(seq.is_none());
+        assert_eq!(session_status(&conn, "s-current"), "running");
+        assert_eq!(session_status(&conn, "s-peer"), "running");
+
+        // restart_session releases only the newest live session.
+        let tx = conn.transaction().unwrap();
+        let seq = detach_replaced_sessions(
+            &tx,
+            &SessionSwitch {
+                thread: "t1",
+                current_instance: "codex-a",
+                target_instance: "codex-a",
+                active_provider_thread_id: None,
+                current_model_selection: &current_model,
+                target_model_selection: &target_model,
+                current_runtime_mode: "full-access",
+                target_runtime_mode: "full-access",
+                current_workspace: "/repo",
+                target_workspace: "/repo",
+                current_continuation_key: None,
+                target_continuation_key: None,
+                selection_transition: Some(SelectionTransition::RestartSession),
+                reason: "Model selection changed.",
+                command: "model-restart",
+                time: t_new,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(seq.is_some());
+        assert_eq!(session_status(&conn, "s-current"), "stopped");
+        assert_eq!(session_status(&conn, "s-peer"), "running");
     }
 }

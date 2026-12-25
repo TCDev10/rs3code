@@ -1446,9 +1446,27 @@ impl Database {
                 params![id,thread["providerInstanceId"].as_str(),thread["modelSelection"].to_string()],
             ).map_err(sql)?;
         }
-        let switched_to = (event == "thread.provider-switched")
-            .then(|| thread["providerInstanceId"].as_str().map(str::to_owned))
-            .flatten();
+        let selection_event = matches!(
+            event,
+            "thread.provider-switched" | "thread.model-selection-updated"
+        );
+        let target_selection = selection_event.then(|| {
+            (
+                thread["providerInstanceId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                thread["modelSelection"].clone(),
+                thread["runtimeMode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                thread["worktreePath"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        });
         let sequence = if thread != original {
             tx.execute(
                 "UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, archived_at = ?4,
@@ -1483,14 +1501,36 @@ impl Database {
         } else {
             sequence(&tx).map_err(sql)?
         };
-        let sequence = if let Some(keep) = switched_to.as_deref() {
+        let sequence = if let Some((
+            target_instance,
+            target_model_selection,
+            target_runtime_mode,
+            target_workspace,
+        )) = target_selection.as_ref()
+        {
+            let current_instance = original["providerInstanceId"].as_str().unwrap_or_default();
             crate::orchestration_runtime::detach_replaced_sessions(
                 &tx,
-                id,
-                keep,
-                "Provider or model selection changed.",
-                command,
-                now,
+                &crate::orchestration_runtime::SessionSwitch {
+                    thread: id,
+                    current_instance,
+                    target_instance,
+                    active_provider_thread_id: original["activeProviderThreadId"].as_str(),
+                    current_model_selection: &original["modelSelection"],
+                    target_model_selection,
+                    current_runtime_mode: original["runtimeMode"].as_str().unwrap_or_default(),
+                    target_runtime_mode,
+                    current_workspace: original["worktreePath"].as_str().unwrap_or_default(),
+                    target_workspace,
+                    current_continuation_key: None,
+                    target_continuation_key: None,
+                    selection_transition: (current_instance == target_instance.as_str()).then_some(
+                        crate::orchestration_runtime::SelectionTransition::ApplyOnNextTurn,
+                    ),
+                    reason: "Provider or model selection changed.",
+                    command,
+                    time: now,
+                },
             )?
             .unwrap_or(sequence)
         } else {
