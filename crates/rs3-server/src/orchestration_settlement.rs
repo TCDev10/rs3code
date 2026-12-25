@@ -12,6 +12,29 @@ fn setting<'a>(settings: &'a Value, thread: &Value, key: &str) -> &'a Value {
         .unwrap_or(&settings[key])
 }
 
+const QUEUED_TURN_START_GRACE_MS: i64 = 120_000;
+
+fn has_queued_turn_start(thread: &Value, now: i64) -> bool {
+    let Some(message_at) = epoch(&thread["latestUserMessageAt"]) else {
+        return false;
+    };
+    if thread["status"] == "failed"
+        || now.saturating_sub(message_at).abs() > QUEUED_TURN_START_GRACE_MS
+    {
+        return false;
+    }
+    if thread["latestRunId"].is_null() {
+        return true;
+    }
+    [
+        "latestRunRequestedAt",
+        "latestRunStartedAt",
+        "latestRunCompletedAt",
+    ]
+    .into_iter()
+    .all(|field| epoch(&thread[field]).is_none_or(|ts| ts < message_at))
+}
+
 fn settlement_at(thread: &Value, settings: &Value, now: i64) -> Option<i64> {
     if !thread["archivedAt"].is_null()
         || !thread["settledOverride"].is_null()
@@ -21,6 +44,7 @@ fn settlement_at(thread: &Value, settings: &Value, now: i64) -> Option<i64> {
         || pending_guest(thread)
         || !thread["activityRunStatus"].is_null()
         || !list(thread, "pendingBackgroundTasks").is_empty()
+        || has_queued_turn_start(thread, now)
     {
         return None;
     }
@@ -56,9 +80,7 @@ fn settlement_at(thread: &Value, settings: &Value, now: i64) -> Option<i64> {
     .into_iter()
     .filter_map(|field| epoch(&thread[field]))
     .max()?;
-    let user_anchor = epoch(&thread["latestResumingMessageAt"])
-        .or_else(|| epoch(&thread["latestUserMessageAt"]))
-        .max(epoch(&thread["createdAt"]));
+    let user_anchor = epoch(&thread["latestResumingMessageAt"]).max(epoch(&thread["createdAt"]));
     if !links.iter().any(|link| link["snapshot"]["state"] == "open")
         && links
             .iter()
@@ -171,5 +193,26 @@ mod tests {
         );
         thread["latestRunStartedAt"] = json!("2026-01-04T10:00:00Z");
         assert_eq!(settlement_at(&thread, &settings, now), None);
+    }
+
+    #[test]
+    fn queued_turn_start_blocks_auto_settlement_within_grace_window() {
+        let mut thread = json!({
+            "projectId": "p",
+            "createdAt": "2026-01-01T10:00:00Z",
+            "latestUserMessageAt": "2026-01-05T09:59:00Z",
+            "latestRunId": "run-1",
+            "latestRunCompletedAt": "2026-01-04T10:00:00Z"
+        });
+        let settings = json!({"sidebarAutoSettleAfterDays": 0});
+        let now = epoch(&json!("2026-01-05T10:00:00Z")).unwrap();
+        assert!(has_queued_turn_start(&thread, now));
+        assert_eq!(settlement_at(&thread, &settings, now), None);
+        thread["status"] = json!("failed");
+        assert!(!has_queued_turn_start(&thread, now));
+        assert_eq!(
+            settlement_at(&thread, &settings, now),
+            epoch(&thread["latestUserMessageAt"])
+        );
     }
 }

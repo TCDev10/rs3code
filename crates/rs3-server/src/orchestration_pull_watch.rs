@@ -291,7 +291,7 @@ async fn github(link: &Value) -> Option<Value> {
         .to_string();
     let mut command = tokio::process::Command::new("gh");
     command.args(["pr","view",&number,"--repo",&format!("github.com/{repo}"),"--json",
-        "state,title,headRefName,headRefOid,baseRefName,isDraft,updatedAt,mergedAt,closedAt,mergeable,statusCheckRollup,author,comments"])
+        "state,title,headRefName,headRefOid,baseRefName,isDraft,updatedAt,mergedAt,closedAt,mergeable,mergeStateStatus,statusCheckRollup,author,comments"])
         .env("GH_PROMPT_DISABLED","1").kill_on_drop(true).stderr(std::process::Stdio::null());
     use tokio::io::AsyncReadExt;
     command

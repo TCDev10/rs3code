@@ -380,6 +380,9 @@ pub(crate) fn end_delivery(
         return Ok(None);
     };
     let mut cohort = parent["delegatedCompletion"].clone();
+    if cohort["disposition"] != "open" {
+        return Ok(None);
+    }
     let delivery = &cohort["delivery"];
     if delivery["messageId"] != message_id || delivery["generation"] != ownership["generation"] {
         return Ok(None);
@@ -427,7 +430,7 @@ pub(crate) fn accept(
                     |row| row.get(0),
                 )
                 .map_err(sql)?;
-            if unread_after_end || host["status"] != "completed" {
+            if unread_after_end {
                 return Ok(None);
             }
         }
@@ -601,6 +604,78 @@ mod tests {
         assert_eq!(
             state(&task(&conn, "t", "child1").unwrap().unwrap()),
             "claimed"
+        );
+    }
+
+    #[test]
+    fn end_delivery_skips_closed_cohort_and_accept_checks_unread_only() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","runtimeMode":"full-access",
+            "interactionMode":"default","providerInstanceId":"codex","updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let (_, parent) = db
+            .add_user_message("t", "m", &json!({"text":"Start"}), "start", "running", now)
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        let root = run(&conn, "t", &parent).unwrap().unwrap()["rootNodeId"].clone();
+        crate::orchestration_delegation::write_task(
+            &conn,
+            &json!({
+                "id":"child1","threadId":"t","runId":parent,"parentNodeId":root,"driver":"codex",
+                "providerInstanceId":"codex","origin":"app_owned","status":"completed",
+                "completionWake":"always","result":"done",
+                "completionDelivery":{"state":"pending","observedByRunId":null}
+            }),
+            "",
+            now,
+        )
+        .unwrap();
+        assert!(sweep(&conn, "t", &parent, now, "").unwrap().is_some());
+        let delivery =
+            run(&conn, "t", &parent).unwrap().unwrap()["delegatedCompletion"]["delivery"].clone();
+        let msg_id = delivery["messageId"].as_str().unwrap();
+        let wake_run_id = message(&conn, "t", msg_id).unwrap().unwrap()["runId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Close the cohort disposition: end_delivery must leave the claimed task alone.
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.delegatedCompletion.disposition','closed') WHERE run_id=?1",
+            [&parent],
+        )
+        .unwrap();
+        assert!(end_delivery(&conn, "t", msg_id, "delivered", now, "")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state(&task(&conn, "t", "child1").unwrap().unwrap()),
+            "claimed"
+        );
+        // Re-open the cohort, mark host run failed with card already completed: accept should deliver.
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.delegatedCompletion.disposition','open') WHERE run_id=?1",
+            [&parent],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status='failed', payload_json=json_set(payload_json,'$.status','failed') WHERE run_id=?1",
+            [&wake_run_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE orchestration_v2_projection_turn_items SET status='completed', payload_json=json_set(payload_json,'$.status','completed') WHERE turn_item_id=?1",
+            [format!("turn-item:message:{msg_id}")],
+        )
+        .unwrap();
+        assert!(accept(&conn, "t", msg_id, now, "").unwrap().is_some());
+        assert_eq!(
+            state(&task(&conn, "t", "child1").unwrap().unwrap()),
+            "delivered"
         );
     }
 }
