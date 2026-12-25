@@ -179,6 +179,14 @@ async fn run(bootstrap: bootstrap::Bootstrap) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot bind {addr}: {e}"))?;
     eprintln!("[rs3-server] listening on http://{addr}");
+    {
+        let bound = listener.local_addr().ok();
+        let host = bound
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| bootstrap.host.clone());
+        let port = bound.map(|a| a.port()).unwrap_or(bootstrap.port);
+        crate::connect::restore_managed_connector_at_startup(&app_state, &host, port);
+    }
 
     let router = http::router(app_state);
     axum::serve(

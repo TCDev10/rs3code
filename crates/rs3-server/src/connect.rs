@@ -234,6 +234,15 @@ fn stop_managed_connector() {
     }
 }
 
+fn managed_connector_token(runtime: &Value) -> Option<String> {
+    runtime
+        .get("connectorToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn start_managed_connector(state: &AppState, runtime: &Value) -> Result<Value, String> {
     let resolved = crate::cloud::resolve(&state.t3_home);
     let binary = resolved
@@ -241,12 +250,7 @@ fn start_managed_connector(state: &AppState, runtime: &Value) -> Result<Value, S
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "cloudflared is not installed on this machine.".to_string())?;
-    let token = runtime
-        .get("tunnelToken")
-        .or_else(|| runtime.get("token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let token = managed_connector_token(runtime)
         .ok_or_else(|| "The managed tunnel configuration is missing a tunnel token.".to_string())?;
     let hostname = runtime
         .get("hostname")
@@ -705,6 +709,78 @@ pub fn reachability(state: &AppState) -> Value {
     )
 }
 
+const CLOUD_CLI_DESIRED_LINK: &str = "cloud-cli-desired-link";
+
+/// The host the relay confirmed for this listener, like TypeScript loopbackUrlHostForAddress.
+fn listener_origin_host(host: &str) -> String {
+    let host = host.trim();
+    if host == "0.0.0.0" || host == "::" || host == "[::]" {
+        return "127.0.0.1".to_owned();
+    }
+    if host.contains(':') && !host.starts_with('[') {
+        return format!("[{host}]");
+    }
+    host.to_owned()
+}
+
+fn runtime_configs_match(left: &Value, right: &Value) -> bool {
+    ["providerKind", "connectorToken", "tunnelId", "tunnelName"]
+        .iter()
+        .all(|key| left.get(key) == right.get(key))
+}
+
+/// Mirrors TypeScript startManagedTunnelIfOriginConfirmed: the saved managed
+/// tunnel restarts only when the relay confirmed this exact config for this listener.
+fn confirmed_startup_config(
+    desired_link_mode: Option<&str>,
+    runtime_config: Option<&str>,
+    confirmed_origin: Option<&str>,
+    host: &str,
+    port: u16,
+) -> Option<Value> {
+    if desired_link_mode == Some("publish_only") {
+        return None;
+    }
+    let config: Value = serde_json::from_str(runtime_config?).ok()?;
+    if config.get("providerKind").and_then(Value::as_str) != Some("cloudflare_tunnel") {
+        return None;
+    }
+    managed_connector_token(&config)?;
+    let marker: Value = serde_json::from_str(confirmed_origin?).ok()?;
+    let marker_config = marker.get("config")?;
+    if !runtime_configs_match(marker_config, &config) {
+        return None;
+    }
+    let origin = marker.get("origin")?;
+    if origin.get("localHttpHost").and_then(Value::as_str)
+        != Some(listener_origin_host(host).as_str())
+        || origin.get("localHttpPort").and_then(Value::as_u64) != Some(u64::from(port))
+    {
+        return None;
+    }
+    Some(config)
+}
+
+/// Restarts the managed cloudflared connector at server startup when the relay
+/// config is already saved and its origin was confirmed for this listener.
+pub fn restore_managed_connector_at_startup(state: &AppState, host: &str, port: u16) {
+    let desired = read_secret_string(&state.t3_home, CLOUD_CLI_DESIRED_LINK);
+    let runtime = read_secret_string(&state.t3_home, CLOUD_ENDPOINT_RUNTIME_CONFIG);
+    let marker = read_secret_string(&state.t3_home, CLOUD_ENDPOINT_CONFIRMED_ORIGIN);
+    let Some(config) = confirmed_startup_config(
+        desired.as_deref(),
+        runtime.as_deref(),
+        marker.as_deref(),
+        host,
+        port,
+    ) else {
+        return;
+    };
+    if let Err(err) = start_managed_connector(state, &config) {
+        eprintln!("[rs3-server] Failed to start the confirmed T3 Connect tunnel: {err}");
+    }
+}
+
 pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u16, String)> {
     let relay_url = payload
         .get("relayUrl")
@@ -789,6 +865,20 @@ pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u
             )
             .map_err(|e| (500, e))?;
             let status = start_managed_connector(state, runtime).map_err(|e| (503, e))?;
+            // Remember the confirmed origin so startup can restart this connector, like TypeScript.
+            let marker = json!({
+                "config": runtime,
+                "origin": {
+                    "localHttpHost": listener_origin_host(&state.bootstrap.host),
+                    "localHttpPort": state.bootstrap.port,
+                },
+            });
+            write_secret(
+                &state.t3_home,
+                CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
+                marker.to_string().as_bytes(),
+            )
+            .map_err(|e| (500, e))?;
             return Ok(json!({ "ok": true, "endpointRuntimeStatus": status }));
         }
     }
@@ -1217,6 +1307,45 @@ mod tests {
             now,
         );
         assert_eq!(edge_down["cause"], "edge_unreachable");
+    }
+
+    #[test]
+    fn managed_connector_token_comes_from_connector_token() {
+        let runtime = json!({ "providerKind": "cloudflare_tunnel", "connectorToken": " abc " });
+        assert_eq!(managed_connector_token(&runtime).as_deref(), Some("abc"));
+        let legacy = json!({ "tunnelToken": "abc", "token": "abc" });
+        assert_eq!(managed_connector_token(&legacy), None);
+    }
+
+    #[test]
+    fn startup_restarts_only_a_confirmed_managed_tunnel() {
+        let config =
+            r#"{"providerKind":"cloudflare_tunnel","connectorToken":"tok","tunnelId":"t1"}"#;
+        let marker = r#"{"config":{"providerKind":"cloudflare_tunnel","connectorToken":"tok","tunnelId":"t1"},"origin":{"localHttpHost":"127.0.0.1","localHttpPort":3773}}"#;
+        let restored = confirmed_startup_config(None, Some(config), Some(marker), "0.0.0.0", 3773);
+        assert_eq!(
+            restored.and_then(|c| c["connectorToken"].as_str().map(str::to_owned)),
+            Some("tok".to_owned())
+        );
+        // No confirmed origin, another port, a changed token, publish-only, or nothing saved.
+        assert!(confirmed_startup_config(None, Some(config), None, "127.0.0.1", 3773).is_none());
+        assert!(
+            confirmed_startup_config(None, Some(config), Some(marker), "127.0.0.1", 4000).is_none()
+        );
+        let other =
+            r#"{"providerKind":"cloudflare_tunnel","connectorToken":"new","tunnelId":"t1"}"#;
+        assert!(
+            confirmed_startup_config(None, Some(other), Some(marker), "127.0.0.1", 3773).is_none()
+        );
+        assert!(confirmed_startup_config(
+            Some("publish_only"),
+            Some(config),
+            Some(marker),
+            "127.0.0.1",
+            3773
+        )
+        .is_none());
+        assert!(confirmed_startup_config(None, None, Some(marker), "127.0.0.1", 3773).is_none());
     }
 
     #[test]

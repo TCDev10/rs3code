@@ -290,7 +290,7 @@ async fn execute(
                         }
                     }
                     crate::mcp_gateway::McpBridgeRequest::ReadResource { server, uri, reply: reply_tx } => {
-                        let (id, frame) = control(json!({"subtype":"mcp_resource_read","server":server,"uri":uri}));
+                        let (id, frame) = control(json!({"subtype":"mcp_read_resource","serverName":server,"uri":uri}));
                         if let Err(e) = send(&mut output, frame).await {
                             let _ = reply_tx.send(Err(e));
                         } else {
