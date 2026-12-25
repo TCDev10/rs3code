@@ -1169,8 +1169,43 @@ fn tool_overrides_equal(left: &Value, right: &Value) -> bool {
         && switches_equal(left.get("skills"), right.get("skills"))
 }
 
+fn load_settings_for_conn(conn: &Connection) -> Value {
+    let Some(db_path) = conn.path() else {
+        return Value::Null;
+    };
+    if db_path.is_empty() {
+        return Value::Null;
+    }
+    let Some(dir) = std::path::Path::new(db_path).parent() else {
+        return Value::Null;
+    };
+    std::fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null)
+}
+
 impl Database {
     pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
+        self.thread_command_inner(cmd, None, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thread_command_with_settings(
+        &self,
+        cmd: &Value,
+        settings: &Value,
+        now: &str,
+    ) -> Result<i64, String> {
+        self.thread_command_inner(cmd, Some(settings), now)
+    }
+
+    fn thread_command_inner(
+        &self,
+        cmd: &Value,
+        settings_override: Option<&Value>,
+        now: &str,
+    ) -> Result<i64, String> {
         let kind = required(cmd, "type")?;
         let id = required(cmd, "threadId")?;
         let command = required(cmd, "commandId")?;
@@ -1509,6 +1544,42 @@ impl Database {
         )) = target_selection.as_ref()
         {
             let current_instance = original["providerInstanceId"].as_str().unwrap_or_default();
+            let loaded_settings = settings_override
+                .is_none()
+                .then(|| load_settings_for_conn(&tx));
+            let settings = settings_override
+                .or(loaded_settings.as_ref())
+                .unwrap_or(&Value::Null);
+            let current_driver = crate::orchestration_runtime::instance_driver_from_settings(
+                settings,
+                current_instance,
+            )
+            .or(crate::orchestration_runtime::instance_driver(
+                &tx,
+                current_instance,
+            )?);
+            let target_driver = crate::orchestration_runtime::instance_driver_from_settings(
+                settings,
+                target_instance,
+            )
+            .or(crate::orchestration_runtime::instance_driver(
+                &tx,
+                target_instance,
+            )?);
+            let current_continuation_key = current_driver.as_deref().map(|driver| {
+                crate::orchestration_runtime::provider_continuation_key(
+                    settings,
+                    current_instance,
+                    driver,
+                )
+            });
+            let target_continuation_key = target_driver.as_deref().map(|driver| {
+                crate::orchestration_runtime::provider_continuation_key(
+                    settings,
+                    target_instance,
+                    driver,
+                )
+            });
             crate::orchestration_runtime::detach_replaced_sessions(
                 &tx,
                 &crate::orchestration_runtime::SessionSwitch {
@@ -1522,8 +1593,10 @@ impl Database {
                     target_runtime_mode,
                     current_workspace: original["worktreePath"].as_str().unwrap_or_default(),
                     target_workspace,
-                    current_continuation_key: None,
-                    target_continuation_key: None,
+                    current_driver: current_driver.as_deref(),
+                    target_driver: target_driver.as_deref(),
+                    current_continuation_key: current_continuation_key.as_deref(),
+                    target_continuation_key: target_continuation_key.as_deref(),
                     selection_transition: (current_instance == target_instance.as_str()).then_some(
                         crate::orchestration_runtime::SelectionTransition::ApplyOnNextTurn,
                     ),
@@ -2146,5 +2219,236 @@ mod tests {
         .unwrap();
         let watch = db.thread_payload("t").unwrap()["pullRequests"][1]["watch"].clone();
         assert_eq!(watch["checksPending"], true);
+    }
+
+    fn seed_switch_session(
+        db: &Database,
+        session_id: &str,
+        thread_id: &str,
+        instance_id: &str,
+        driver: &str,
+        time: &str,
+    ) {
+        let conn = db.conn.lock().unwrap();
+        let payload = json!({
+            "id": session_id,
+            "provider": driver,
+            "driver": driver,
+            "providerInstanceId": instance_id,
+            "status": "running",
+            "threadIds": [thread_id],
+            "updatedAt": time,
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_sessions
+                (provider_session_id, provider, driver, provider_instance_id, status, updated_at, payload_json)
+             VALUES (?1, ?2, ?2, ?3, 'running', ?4, ?5)",
+            params![session_id, driver, instance_id, time, payload.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_session_bindings
+                (provider_session_id, thread_id)
+             VALUES (?1, ?2)",
+            params![session_id, thread_id],
+        )
+        .unwrap();
+    }
+
+    fn switch_session_status(db: &Database, session_id: &str) -> String {
+        db.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn thread_bindings(db: &Database, thread_id: &str) -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT provider_session_id
+                 FROM orchestration_v2_projection_provider_session_bindings
+                 WHERE thread_id = ?1
+                 ORDER BY provider_session_id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([thread_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn provider_switch_shared_codex_home_keeps_peer_sessions() {
+        let db = Database::open_in_memory();
+        let t_old = "2026-01-01T10:00:00.000Z";
+        let t_new = "2026-01-01T10:00:01.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"codex-a",
+                "modelSelection":{"instanceId":"codex-a","model":"gpt-5.1"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t_old
+            }),
+            "create",
+            t_old,
+        )
+        .unwrap();
+        seed_switch_session(&db, "s-peer", "t1", "codex-a", "codex", t_old);
+        seed_switch_session(&db, "s-current", "t1", "codex-a", "codex", t_new);
+        seed_switch_session(&db, "s-other", "t1", "codex-b", "codex", t_old);
+
+        let shared = std::env::temp_dir().join("rs3-shared-codex-home");
+        let shadow = std::env::temp_dir().join("rs3-shadow-codex-home");
+        let settings = json!({
+            "providerInstances": {
+                "codex-a": {
+                    "driver": "codex",
+                    "config": { "homePath": shared.to_string_lossy() }
+                },
+                "codex-b": {
+                    "driver": "codex",
+                    "config": {
+                        "homePath": shared.to_string_lossy(),
+                        "shadowHomePath": shadow.to_string_lossy()
+                    }
+                }
+            }
+        });
+
+        db.thread_command_with_settings(
+            &json!({
+                "type":"provider.switch","commandId":"sw-shared-codex","threadId":"t1",
+                "modelSelection":{"instanceId":"codex-b","model":"gpt-5.1"}
+            }),
+            &settings,
+            t_new,
+        )
+        .unwrap();
+
+        assert_eq!(switch_session_status(&db, "s-current"), "stopped");
+        assert_eq!(switch_session_status(&db, "s-peer"), "running");
+        assert_eq!(switch_session_status(&db, "s-other"), "running");
+        assert_eq!(thread_bindings(&db, "t1"), vec!["s-other", "s-peer"]);
+    }
+
+    #[test]
+    fn provider_switch_different_codex_homes_releases_other_instances() {
+        let db = Database::open_in_memory();
+        let t_old = "2026-01-01T10:00:00.000Z";
+        let t_new = "2026-01-01T10:00:01.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"codex-a",
+                "modelSelection":{"instanceId":"codex-a","model":"gpt-5.1"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t_old
+            }),
+            "create",
+            t_old,
+        )
+        .unwrap();
+        seed_switch_session(&db, "s-peer", "t1", "codex-a", "codex", t_old);
+        seed_switch_session(&db, "s-current", "t1", "codex-a", "codex", t_new);
+        seed_switch_session(&db, "s-other", "t1", "codex-b", "codex", t_old);
+
+        let home_a = std::env::temp_dir().join("rs3-codex-home-a");
+        let home_b = std::env::temp_dir().join("rs3-codex-home-b");
+        let settings = json!({
+            "providerInstances": {
+                "codex-a": {
+                    "driver": "codex",
+                    "config": { "homePath": home_a.to_string_lossy() }
+                },
+                "codex-b": {
+                    "driver": "codex",
+                    "config": { "homePath": home_b.to_string_lossy() }
+                }
+            }
+        });
+
+        db.thread_command_with_settings(
+            &json!({
+                "type":"provider.switch","commandId":"sw-diff-codex","threadId":"t1",
+                "modelSelection":{"instanceId":"codex-b","model":"gpt-5.1"}
+            }),
+            &settings,
+            t_new,
+        )
+        .unwrap();
+
+        assert_eq!(switch_session_status(&db, "s-current"), "stopped");
+        assert_eq!(switch_session_status(&db, "s-peer"), "stopped");
+        assert_eq!(switch_session_status(&db, "s-other"), "running");
+        assert_eq!(thread_bindings(&db, "t1"), vec!["s-other"]);
+    }
+
+    #[test]
+    fn provider_switch_shared_claude_home_keeps_peer_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs3-claude-shared-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_home = dir.join("real");
+        let nested = real_home.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let via_parent = nested.join("..");
+
+        let db = Database::open_in_memory();
+        let t_old = "2026-01-01T10:00:00.000Z";
+        let t_new = "2026-01-01T10:00:01.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"claude-a",
+                "modelSelection":{"instanceId":"claude-a","model":"claude-sonnet-4-5"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t_old
+            }),
+            "create",
+            t_old,
+        )
+        .unwrap();
+        seed_switch_session(&db, "s-peer", "t1", "claude-a", "claudeAgent", t_old);
+        seed_switch_session(&db, "s-current", "t1", "claude-a", "claudeAgent", t_new);
+        seed_switch_session(&db, "s-other", "t1", "claude-b", "claudeAgent", t_old);
+
+        let settings = json!({
+            "providerInstances": {
+                "claude-a": {
+                    "driver": "claudeAgent",
+                    "config": { "homePath": real_home.to_string_lossy() }
+                },
+                "claude-b": {
+                    "driver": "claudeAgent",
+                    "config": { "homePath": via_parent.to_string_lossy() }
+                }
+            }
+        });
+
+        db.thread_command_with_settings(
+            &json!({
+                "type":"provider.switch","commandId":"sw-shared-claude","threadId":"t1",
+                "modelSelection":{"instanceId":"claude-b","model":"claude-sonnet-4-5"}
+            }),
+            &settings,
+            t_new,
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(switch_session_status(&db, "s-current"), "stopped");
+        assert_eq!(switch_session_status(&db, "s-peer"), "running");
+        assert_eq!(switch_session_status(&db, "s-other"), "running");
+        assert_eq!(thread_bindings(&db, "t1"), vec!["s-other", "s-peer"]);
     }
 }

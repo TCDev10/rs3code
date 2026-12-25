@@ -254,6 +254,8 @@ pub(crate) struct SessionSwitch<'a> {
     pub(crate) target_runtime_mode: &'a str,
     pub(crate) current_workspace: &'a str,
     pub(crate) target_workspace: &'a str,
+    pub(crate) current_driver: Option<&'a str>,
+    pub(crate) target_driver: Option<&'a str>,
     pub(crate) current_continuation_key: Option<&'a str>,
     pub(crate) target_continuation_key: Option<&'a str>,
     pub(crate) selection_transition: Option<SelectionTransition>,
@@ -262,7 +264,152 @@ pub(crate) struct SessionSwitch<'a> {
     pub(crate) time: &'a str,
 }
 
-fn instance_driver(tx: &Connection, instance_id: &str) -> Result<Option<String>, String> {
+fn home_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    let var = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let var = std::env::var_os("HOME");
+    var.map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn expand_home_path(value: &str, home: &std::path::Path) -> std::path::PathBuf {
+    if value == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(tail) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        return home.join(tail);
+    }
+    std::path::PathBuf::from(value)
+}
+
+fn resolve_path(path: &std::path::Path) -> std::path::PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn instance_env_var(
+    entry: &Value,
+    name: &str,
+    expand_tilde: bool,
+    home: &std::path::Path,
+) -> Option<String> {
+    if let Some(vars) = entry["environment"].as_array() {
+        let mut found: Option<Option<String>> = None;
+        for var in vars {
+            let Some(var_name) = var["name"].as_str().map(str::trim) else {
+                continue;
+            };
+            let matches = if cfg!(windows) {
+                var_name.eq_ignore_ascii_case(name)
+            } else {
+                var_name == name
+            };
+            if matches {
+                let value = if var["secret"].is_null() && var["valueRedacted"] != true {
+                    var["value"].as_str().map(|raw| {
+                        if expand_tilde {
+                            expand_home_path(raw, home).to_string_lossy().into_owned()
+                        } else {
+                            raw.to_owned()
+                        }
+                    })
+                } else {
+                    None
+                };
+                found = Some(value);
+            }
+        }
+        if let Some(value) = found {
+            return value;
+        }
+    }
+    std::env::var(name).ok()
+}
+
+pub(crate) fn instance_driver_from_settings(settings: &Value, instance_id: &str) -> Option<String> {
+    if let Some(driver) = settings["providerInstances"][instance_id]["driver"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(driver.to_owned());
+    }
+    match instance_id {
+        "codex" => Some("codex".to_owned()),
+        "claudeAgent" => Some("claudeAgent".to_owned()),
+        _ => None,
+    }
+}
+
+pub(crate) fn provider_continuation_key(
+    settings: &Value,
+    instance_id: &str,
+    driver: &str,
+) -> String {
+    let entry = &settings["providerInstances"][instance_id];
+    let config_home = entry["config"]["homePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match driver {
+        "codex" => {
+            let home = home_dir();
+            let expanded = if let Some(value) = config_home {
+                expand_home_path(value, &home)
+            } else if let Some(env_home) = instance_env_var(entry, "CODEX_HOME", true, &home)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                expand_home_path(&env_home, &home)
+            } else {
+                home.join(".codex")
+            };
+            format!("codex:home:{}", resolve_path(&expanded).display())
+        }
+        "claudeAgent" => {
+            let home = home_dir();
+            let expanded = if let Some(value) = config_home {
+                expand_home_path(value, &home)
+            } else if let Some(env_home) = instance_env_var(entry, "CLAUDE_CONFIG_DIR", true, &home)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                std::path::PathBuf::from(env_home)
+            } else {
+                home.join(".claude")
+            };
+            let resolved = resolve_path(&expanded);
+            let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            format!("claude:home:{}", canonical.display())
+        }
+        _ => format!("{driver}:instance:{instance_id}"),
+    }
+}
+
+pub(crate) fn instance_driver(
+    tx: &Connection,
+    instance_id: &str,
+) -> Result<Option<String>, String> {
     let from_session = tx
         .query_row(
             "SELECT COALESCE(NULLIF(driver, ''), NULLIF(provider, ''))
@@ -336,8 +483,11 @@ pub(crate) fn detach_replaced_sessions(
         .as_ref()
         .and_then(|(_, driver)| driver.clone())
         .or_else(|| current_provider_thread_driver.clone().flatten())
+        .or_else(|| switch.current_driver.map(str::to_owned))
         .unwrap_or_default();
-    let target_driver = instance_driver(tx, switch.target_instance)?.unwrap_or_default();
+    let target_driver = instance_driver(tx, switch.target_instance)?
+        .or_else(|| switch.target_driver.map(str::to_owned))
+        .unwrap_or_default();
     let default_current_key = format!("{current_driver}:instance:{}", switch.current_instance);
     let default_target_key = format!("{target_driver}:instance:{}", switch.target_instance);
     let current_key = switch
@@ -1250,6 +1400,8 @@ mod tests {
                 target_runtime_mode: "full-access",
                 current_workspace: "/repo",
                 target_workspace: "/repo",
+                current_driver: None,
+                target_driver: None,
                 current_continuation_key: Some("codex:account-1"),
                 target_continuation_key: Some("codex:account-2"),
                 selection_transition: None,
@@ -1318,6 +1470,8 @@ mod tests {
                 target_runtime_mode: "full-access",
                 current_workspace: "/repo",
                 target_workspace: "/repo",
+                current_driver: None,
+                target_driver: None,
                 current_continuation_key: Some("codex:shared"),
                 target_continuation_key: Some("codex:shared"),
                 selection_transition: None,
@@ -1375,6 +1529,8 @@ mod tests {
                 target_runtime_mode: "full-access",
                 current_workspace: "/repo",
                 target_workspace: "/repo",
+                current_driver: None,
+                target_driver: None,
                 current_continuation_key: None,
                 target_continuation_key: None,
                 selection_transition: Some(SelectionTransition::ApplyOnNextTurn),
@@ -1404,6 +1560,8 @@ mod tests {
                 target_runtime_mode: "full-access",
                 current_workspace: "/repo",
                 target_workspace: "/repo",
+                current_driver: None,
+                target_driver: None,
                 current_continuation_key: None,
                 target_continuation_key: None,
                 selection_transition: Some(SelectionTransition::RestartSession),
