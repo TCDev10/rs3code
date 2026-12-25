@@ -775,7 +775,7 @@ fn detach(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
     let session = required(cmd, "providerSessionId")?;
     let kind = "provider-session.detach";
     let time = now();
-    let seq = {
+    let (seq, last_binding) = {
         let mut connection = state.db.conn.lock().unwrap();
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -819,22 +819,29 @@ fn detach(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             &event,
         )
         .map_err(error)?;
+        let (last_binding, retired_seq) =
+            crate::orchestration_runtime::retire_session_if_unreferenced(
+                &tx, thread, session, command, &time,
+            )?;
+        let seq = retired_seq.unwrap_or(seq);
         receipt(&tx, command, kind, thread, &time, seq)?;
         tx.commit().map_err(error)?;
-        seq
+        (seq, last_binding)
     };
-    if let Some(run) = session.strip_prefix("session:rs3:") {
-        let local = state
-            .turns
-            .inner
-            .lock()
-            .unwrap()
-            .get(thread)
-            .is_some_and(|active| active.run == run);
-        if local {
-            let stop_command = json!({"type":"run.interrupt","runId":run,"threadId":thread,
-                "commandId":format!("{command}:detach-stop")});
-            stop(state, &stop_command, false)?;
+    if last_binding {
+        if let Some(run) = session.strip_prefix("session:rs3:") {
+            let local = state
+                .turns
+                .inner
+                .lock()
+                .unwrap()
+                .get(thread)
+                .is_some_and(|active| active.run == run);
+            if local {
+                let stop_command = json!({"type":"run.interrupt","runId":run,"threadId":thread,
+                    "commandId":format!("{command}:detach-stop")});
+                stop(state, &stop_command, false)?;
+            }
         }
     }
     publish(state, thread, seq);

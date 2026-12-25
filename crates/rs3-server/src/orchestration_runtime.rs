@@ -119,6 +119,127 @@ pub(crate) fn session_started(
     Ok(())
 }
 
+pub(crate) fn retire_session_if_unreferenced(
+    tx: &Connection,
+    event_thread: &str,
+    session: &str,
+    command: &str,
+    time: &str,
+) -> Result<(bool, Option<i64>), String> {
+    let remaining: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if remaining > 0 {
+        return Ok((false, None));
+    }
+    let row = tx
+        .query_row(
+            "SELECT COALESCE(NULLIF(thread_id,''),?2), status, payload_json
+             FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id=?1",
+            params![session, event_thread],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((owner_thread, status, raw)) = row else {
+        return Ok((true, None));
+    };
+    if matches!(status.as_str(), "stopped" | "error") {
+        return Ok((true, None));
+    }
+    let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else {
+        return Ok((true, None));
+    };
+    if payload["capabilities"]["sessions"]["supportsMultipleProviderThreadsPerSession"] == true {
+        return Ok((true, None));
+    }
+    payload["status"] = json!("stopped");
+    payload["updatedAt"] = json!(time);
+    tx.execute(
+        "UPDATE orchestration_v2_projection_provider_sessions SET status='stopped',updated_at=?2,payload_json=?3 WHERE provider_session_id=?1",
+        params![session, time, payload.to_string()],
+    )
+    .map_err(sql)?;
+    let seq = Database::append_thread_event(
+        tx,
+        &owner_thread,
+        "provider-session.updated",
+        command,
+        time,
+        &payload,
+    )
+    .map_err(sql)?;
+    Ok((true, Some(seq)))
+}
+
+pub(crate) fn detach_replaced_sessions(
+    tx: &Connection,
+    thread: &str,
+    keep_instance: &str,
+    reason: &str,
+    command: &str,
+    time: &str,
+) -> Result<Option<i64>, String> {
+    let mut statement = tx
+        .prepare(
+            "SELECT s.provider_session_id
+             FROM orchestration_v2_projection_provider_session_bindings b
+             JOIN orchestration_v2_projection_provider_sessions s
+               ON s.provider_session_id = b.provider_session_id
+             WHERE b.thread_id = ?1
+               AND s.status NOT IN ('stopped', 'error')
+               AND COALESCE(s.provider_instance_id, '') != ?2
+             ORDER BY s.provider_session_id",
+        )
+        .map_err(sql)?;
+    let sessions: Vec<String> = statement
+        .query_map(params![thread, keep_instance], |row| row.get(0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    drop(statement);
+    let mut latest = None;
+    for session in sessions {
+        tx.execute(
+            "DELETE FROM orchestration_v2_projection_provider_session_bindings
+             WHERE provider_session_id=?1 AND thread_id=?2",
+            params![session, thread],
+        )
+        .map_err(sql)?;
+        let event = json!({
+            "providerSessionId": session,
+            "detachedAt": time,
+            "reason": reason,
+        });
+        latest = Some(
+            Database::append_thread_event(
+                tx,
+                thread,
+                "provider-session.detached",
+                command,
+                time,
+                &event,
+            )
+            .map_err(sql)?,
+        );
+        if let (_, Some(seq)) = retire_session_if_unreferenced(tx, thread, &session, command, time)?
+        {
+            latest = Some(seq);
+        }
+    }
+    Ok(latest)
+}
+
 pub(crate) fn session_ended(state: &AppState, thread: &str, run: &str) {
     expire(state, thread, run);
     let id = session_id(run);
@@ -766,5 +887,192 @@ pub(crate) fn finish_steer(state: &AppState, thread: &str, id: &str, accepted: b
     if let Ok(Some(sequence)) = result() {
         publish_shell(state, thread, sequence);
         publish_thread(state, thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_thread(db: &Database, id: &str, provider: &str, time: &str) {
+        db.create_thread(
+            &json!({
+                "id": id,
+                "projectId": "p",
+                "title": id,
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "providerInstanceId": provider,
+                "updatedAt": time,
+            }),
+            &format!("create-{id}"),
+            time,
+        )
+        .unwrap();
+    }
+
+    fn seed_session(
+        conn: &Connection,
+        session_id: &str,
+        owner_thread: &str,
+        provider_instance: &str,
+        multi_thread: bool,
+        time: &str,
+    ) {
+        let payload = json!({
+            "id": session_id,
+            "driver": "codex",
+            "providerInstanceId": provider_instance,
+            "status": "running",
+            "cwd": "/tmp",
+            "model": "test",
+            "capabilities": {
+                "sessions": {
+                    "supportsMultipleProviderThreadsPerSession": multi_thread
+                }
+            },
+            "createdAt": time,
+            "updatedAt": time,
+            "lastError": null,
+        });
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_sessions
+               (provider_session_id, thread_id, provider, status, model, updated_at, payload_json, driver, provider_instance_id)
+             VALUES (?1, ?2, 'codex', 'running', 'test', ?3, ?4, 'codex', ?5)",
+            params![session_id, owner_thread, time, payload.to_string(), provider_instance],
+        )
+        .unwrap();
+    }
+
+    fn bind(conn: &Connection, session_id: &str, thread_id: &str) {
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_session_bindings
+               (provider_session_id, thread_id)
+             VALUES (?1, ?2)",
+            params![session_id, thread_id],
+        )
+        .unwrap();
+    }
+
+    fn session_status(conn: &Connection, session_id: &str) -> String {
+        conn.query_row(
+            "SELECT status FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id=?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn retire_session_waits_for_last_binding() {
+        let db = Database::open_in_memory();
+        let time = "2026-01-01T00:00:00.000Z";
+        seed_thread(&db, "t1", "codex-a", time);
+        seed_thread(&db, "t2", "codex-a", time);
+        let mut conn = db.conn.lock().unwrap();
+        seed_session(&conn, "s1", "t1", "codex-a", false, time);
+        bind(&conn, "s1", "t1");
+        bind(&conn, "s1", "t2");
+
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "DELETE FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id='s1' AND thread_id='t1'",
+            [],
+        )
+        .unwrap();
+        let (last, seq) = retire_session_if_unreferenced(&tx, "t1", "s1", "cmd-1", time).unwrap();
+        tx.commit().unwrap();
+        assert!(!last);
+        assert!(seq.is_none());
+        assert_eq!(session_status(&conn, "s1"), "running");
+
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "DELETE FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id='s1' AND thread_id='t2'",
+            [],
+        )
+        .unwrap();
+        let (last, seq) = retire_session_if_unreferenced(&tx, "t2", "s1", "cmd-2", time).unwrap();
+        tx.commit().unwrap();
+        assert!(last);
+        assert!(seq.is_some());
+        assert_eq!(session_status(&conn, "s1"), "stopped");
+    }
+
+    #[test]
+    fn retire_session_skips_multi_thread_sessions() {
+        let db = Database::open_in_memory();
+        let time = "2026-01-01T00:00:00.000Z";
+        seed_thread(&db, "t1", "codex-a", time);
+        let mut conn = db.conn.lock().unwrap();
+        seed_session(&conn, "s-multi", "t1", "codex-a", true, time);
+        bind(&conn, "s-multi", "t1");
+
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "DELETE FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id='s-multi' AND thread_id='t1'",
+            [],
+        )
+        .unwrap();
+        let (last, seq) =
+            retire_session_if_unreferenced(&tx, "t1", "s-multi", "cmd-1", time).unwrap();
+        tx.commit().unwrap();
+        assert!(last);
+        assert!(seq.is_none());
+        assert_eq!(session_status(&conn, "s-multi"), "running");
+    }
+
+    #[test]
+    fn detach_replaced_sessions_retires_unshared_and_preserves_shared() {
+        let db = Database::open_in_memory();
+        let time = "2026-01-01T00:00:00.000Z";
+        seed_thread(&db, "t1", "codex-a", time);
+        seed_thread(&db, "t2", "codex-a", time);
+        let mut conn = db.conn.lock().unwrap();
+        seed_session(&conn, "s-alone", "t1", "codex-a", false, time);
+        seed_session(&conn, "s-shared", "t1", "codex-a", false, time);
+        seed_session(&conn, "s-keep", "t1", "codex-b", false, time);
+        bind(&conn, "s-alone", "t1");
+        bind(&conn, "s-shared", "t1");
+        bind(&conn, "s-shared", "t2");
+        bind(&conn, "s-keep", "t1");
+
+        let tx = conn.transaction().unwrap();
+        let seq = detach_replaced_sessions(
+            &tx,
+            "t1",
+            "codex-b",
+            "Provider or model selection changed.",
+            "switch-1",
+            time,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(seq.is_some());
+        assert_eq!(session_status(&conn, "s-alone"), "stopped");
+        assert_eq!(session_status(&conn, "s-shared"), "running");
+        assert_eq!(session_status(&conn, "s-keep"), "running");
+
+        let t1_bindings: Vec<String> = conn
+            .prepare(
+                "SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings WHERE thread_id='t1' ORDER BY provider_session_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(t1_bindings, vec!["s-keep"]);
+
+        let t2_bindings: Vec<String> = conn
+            .prepare(
+                "SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings WHERE thread_id='t2'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(t2_bindings, vec!["s-shared"]);
     }
 }

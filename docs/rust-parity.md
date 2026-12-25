@@ -17,11 +17,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 269  | 5       | 0          | 0       |
 | HTTP endpoints                                         | 98    | 96   | 2       | 0          | 0       |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 55   | 10      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 56   | 9       | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
-| **Total**                                              | 474   | 455  | 19      | 0          | 0       |
+| **Total**                                              | 474   | 456  | 18      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -423,8 +423,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | prepared-run.progress | done | Persists worktree and setup phases and updates the preparation card. Projects the active workspace preparation stage for Codex. |
 | prepared-run.release | done | Releases the run after workspace provisioning and synchronous setup, or when asynchronous setup starts. Preserves the held queue and keeps asynchronous setup cancellable. Releases the prepared Codex run for delivery to app-server. |
 | prepared-run.retry | done | Retries the same failed or stopped run with a new attempt guard and retires the previous error card. Returns a failed or stopped preparation to the workspace coordinator. Setup terminal and worktree repair integration remain. |
-| provider-session.detach | partial | Removes the binding, clears its owned resume ID and interrupts the matching local turn. Shared-session last-binding retirement remains. |
-| provider.switch | partial | Resumes provider-specific history and supplies transcript changes since that provider last ran. Provider account isolation and shared session retirement remain. |
+| provider-session.detach | done | Removes the binding, clears its owned resume ID, emits `provider-session.detached`, and retires the session (marking it `stopped` and interrupting the local turn) when the last binding is removed and the session is not multi-thread, matching TS `ProviderSessionManager.detach`. |
+| provider.switch | partial | Resumes provider-specific history, supplies transcript changes since that provider last ran, and detaches/retires replaced live provider sessions while preserving bindings shared with other threads. Provider account isolation remains. |
 | queue.resume | done | Persists queue release and recovers eligible queued runs after restart. Releases held Codex runs in delivery order. Provider-account limits and cross-provider delivery remain. |
 | queue_after_active | partial | Preserves queue order across preparation, active turns and recovery, dispatches all 10 providers via `spawn()`/`OTHER_DRIVERS`, and observes recorded usage limits. Provider-specific queue delivery differences remain. |
 | queued-message.promote-to-steer | done | Delivers a queued Codex message to the active native turn and then cancels its separate run. Restores the original queue entry on native rejection or loss of the active turn. Provider-specific steering fallback remains. |

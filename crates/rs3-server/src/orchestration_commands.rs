@@ -1446,6 +1446,9 @@ impl Database {
                 params![id,thread["providerInstanceId"].as_str(),thread["modelSelection"].to_string()],
             ).map_err(sql)?;
         }
+        let switched_to = (event == "thread.provider-switched")
+            .then(|| thread["providerInstanceId"].as_str().map(str::to_owned))
+            .flatten();
         let sequence = if thread != original {
             tx.execute(
                 "UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, archived_at = ?4,
@@ -1479,6 +1482,19 @@ impl Database {
             Database::append_thread_event(&tx, id, event, command, now, &payload).map_err(sql)?
         } else {
             sequence(&tx).map_err(sql)?
+        };
+        let sequence = if let Some(keep) = switched_to.as_deref() {
+            crate::orchestration_runtime::detach_replaced_sessions(
+                &tx,
+                id,
+                keep,
+                "Provider or model selection changed.",
+                command,
+                now,
+            )?
+            .unwrap_or(sequence)
+        } else {
+            sequence
         };
         let sequence = if kind == "thread.metadata.update" && cmd["continuation"].is_object() {
             let input = &cmd["continuation"];
