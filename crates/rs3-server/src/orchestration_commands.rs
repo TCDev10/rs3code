@@ -540,11 +540,16 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                                 next[field] = value.clone();
                             }
                         }
-                        if cmd.get("checksPending").is_none()
-                            && (link["snapshot"]["checksState"] == "pending"
-                                || ended.get("checksPending").and_then(Value::as_bool)
-                                    == Some(true))
+                        let checks_pending = match cmd.get("checksPending").and_then(Value::as_bool)
                         {
+                            Some(value) => value,
+                            None => {
+                                link["snapshot"]["checksState"] == "pending"
+                                    || ended.get("checksPending").and_then(Value::as_bool)
+                                        == Some(true)
+                            }
+                        };
+                        if checks_pending {
                             next["checksPending"] = json!(true);
                         }
                         next
@@ -554,9 +559,12 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                             "passed":false, "remarksThrough":now, "remarkIds":[], "conflicting":false,
                             "wakes":0, "awaitingBaseline":"all",
                         });
-                        if cmd.get("checksPending").is_none()
-                            && link["snapshot"]["checksState"] == "pending"
+                        let checks_pending = match cmd.get("checksPending").and_then(Value::as_bool)
                         {
+                            Some(value) => value,
+                            None => link["snapshot"]["checksState"] == "pending",
+                        };
+                        if checks_pending {
                             next["checksPending"] = json!(true);
                         }
                         next
@@ -568,7 +576,6 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                 if cmd["until"] == "checks" {
                     link["watch"].as_object_mut().unwrap().remove("until");
                 }
-                copy_field(&mut link["watch"], cmd, "checksPending");
             } else if let Some(watch) = link
                 .as_object_mut()
                 .and_then(|object| object.remove("watch"))
@@ -1999,5 +2006,62 @@ mod tests {
                 now,
             )
             .is_err());
+    }
+
+    #[test]
+    fn pr_watch_omits_checks_pending_when_false() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t","projectId":"p","title":"Test","providerInstanceId":"codex",
+                "runtimeMode":"full-access","interactionMode":"default","updatedAt":now,
+                "pullRequests":[{
+                    "host":"github.com","repository":"org/repo","number":1,
+                    "url":"https://github.com/org/repo/pull/1","source":"manual","linkedAt":now,
+                    "snapshot":{"checksState":"pending"},
+                    "endedWatch":{"startedAt":now,"checksPending":true}
+                }]
+            }),
+            "create",
+            now,
+        )
+        .unwrap();
+        db.thread_command(
+            &json!({
+                "type":"thread.pull-request.watch","commandId":"watch-false","threadId":"t",
+                "host":"github.com","repository":"org/repo","number":1,
+                "watching":true,"checksPending":false
+            }),
+            now,
+        )
+        .unwrap();
+        let watch = db.thread_payload("t").unwrap()["pullRequests"][0]["watch"].clone();
+        assert!(watch.get("checksPending").is_none());
+
+        db.thread_command(
+            &json!({
+                "type":"thread.pull-request.watch","commandId":"watch-true-existing","threadId":"t",
+                "host":"github.com","repository":"org/repo","number":1,
+                "watching":true,"checksPending":true
+            }),
+            now,
+        )
+        .unwrap();
+        let watch = db.thread_payload("t").unwrap()["pullRequests"][0]["watch"].clone();
+        assert!(watch.get("checksPending").is_none());
+
+        db.thread_command(
+            &json!({
+                "type":"thread.pull-request.watch","commandId":"watch-new-true","threadId":"t",
+                "host":"github.com","repository":"org/repo","number":2,
+                "watching":true,"checksPending":true,
+                "link":{"host":"github.com","repository":"org/repo","number":2,"url":"https://github.com/org/repo/pull/2","source":"manual"}
+            }),
+            now,
+        )
+        .unwrap();
+        let watch = db.thread_payload("t").unwrap()["pullRequests"][1]["watch"].clone();
+        assert_eq!(watch["checksPending"], true);
     }
 }
