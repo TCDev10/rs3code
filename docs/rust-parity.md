@@ -16,12 +16,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 269  | 5       | 0          | 0       |
-| HTTP endpoints                                         | 98    | 95   | 3       | 0          | 0       |
+| HTTP endpoints                                         | 98    | 96   | 2       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 54   | 11      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
-| Feature areas                                          | 24    | 21   | 3       | 0          | 0       |
-| **Total**                                              | 474   | 452  | 22      | 0          | 0       |
+| Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
+| **Total**                                              | 474   | 454  | 20      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -445,7 +445,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.create | done | Atomically creates the thread, command receipt and optional initial queued turn. |
 | thread.created.record | done | Validates parent and target linkage and projects a thread-created turn item with a receipt |
 | thread.delete | done | applied to the projection |
-| thread.fork | done | Creates a fork with lineage (including failed source runs), copies inherited thread fields while stripping delegatedFrom/workflowRun/handoff/group and resetting source-local metadata, inherits items up to the source run or checkpoint, formats portable context using TS `renderHistory`/`handoffCoverage` with truncated command output and omitted-ID tracking, and uses native Codex lineage when available. Checkpoint forks share the source worktree, matching TypeScript. |
+| thread.fork | done | Creates a fork with lineage (including failed source runs), copies inherited thread fields while stripping delegatedFrom/workflowRun/handoff/group and resetting source-local metadata, inherits items up to the source run or checkpoint, formats portable context using TS `renderHistory`/`handoffCoverage`/`selectHistory` (source run ordinals with `1-1` fallback, `withMessageSenderNote`, `run-status` header when known, truncated command output, omitted-ID reservation, and JSON byte-length budget), and uses native Codex lineage when available. Checkpoint forks share the source worktree, matching TypeScript. |
 | thread.group.set | done | Honors feature gating and the expected group, and inherits a sleeping group's latest wake time when the joining thread can sleep. |
 | thread.guest-message.dismiss | done | Dismisses pending submissions and durably schedules deletion of their unreferenced attachments. |
 | thread.guest-share.close | done | Closes the persisted share and removes unreferenced pending attachments. Open guest streams end with `ended` when the share closes, the thread is archived or deleted, or the share expires, and close quietly when T3 Connect is unlinked or guest sharing is turned off. |
