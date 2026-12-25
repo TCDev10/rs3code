@@ -676,7 +676,7 @@ fn repository_root(cwd: &Path) -> Option<(String, bool)> {
     None
 }
 
-fn resolve_identity(cwd: &Path) -> Option<Value> {
+fn resolve_identity(cwd: &Path, saved: &GitHubHostSettings) -> Option<Value> {
     let (root_path, bare) = repository_root(cwd)?;
     let root = Path::new(&root_path);
     let prefix: &[&str] = if bare { &["--git-dir=."] } else { &[] };
@@ -725,7 +725,7 @@ fn resolve_identity(cwd: &Path) -> Option<Value> {
             identity["origin"] = origin;
         }
     }
-    Some(refine_identity(identity, root))
+    Some(refine_identity(identity, root, saved))
 }
 
 /// Runs a forge CLI with a timeout. Returns (success, stdout, stderr), or None when it
@@ -789,9 +789,126 @@ fn env_nonempty(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
-/// Whether a GitHub credential exists for `host`, as the gh login check reads it.
-fn github_knows_host(host: &str, cwd: &Path) -> bool {
+/// The GitHub settings saved in Settings: per-host choices and tokens.
+struct GitHubHostSettings {
+    settings: Value,
+    t3_home: std::path::PathBuf,
+}
+
+impl GitHubHostSettings {
+    fn github(&self) -> &Value {
+        &self.settings["sourceControlHosts"]["github"]
+    }
+
+    fn host_key(host: &str) -> String {
+        host.trim().to_lowercase()
+    }
+
+    /// Whether Settings turned `host` off.
+    fn disabled(&self, host: &str) -> bool {
+        self.github()["hosts"][Self::host_key(host)]["enabled"] == json!(false)
+    }
+
+    /// A secret field's literal, reading the secret store when settings keep only the redaction.
+    fn literal(&self, field: &str, host: &str) -> Option<String> {
+        let host = Self::host_key(host);
+        let value = &self.github()[field][&host];
+        let encode = |text: &str| URL_SAFE_NO_PAD.encode(text.as_bytes());
+        let stored = || {
+            let name = format!(
+                "source-control-{}-{}-{}",
+                encode("github"),
+                encode(field),
+                encode(&host)
+            );
+            std::fs::read(self.t3_home.join("secrets").join(format!("{name}.bin")))
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        if let Some(text) = value.as_str() {
+            if text == "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" || text.is_empty() {
+                return stored().or_else(|| Some(text.to_owned()));
+            }
+            return Some(text.to_owned());
+        }
+        if value.is_object() && value.get("provider").is_some() {
+            // A secret provider reference: resolved through its provider, else unresolved.
+            let provider = value["provider"].as_str().unwrap_or("");
+            let reference = value["reference"].as_str().unwrap_or("");
+            let config = &self.settings["secretProviders"][provider];
+            if config["kind"] == "one_password" && reference.starts_with("op://") {
+                let account = config["config"]["account"].as_str().unwrap_or("");
+                if !account.is_empty() {
+                    let mut cmd = std::process::Command::new("op");
+                    cmd.args([
+                        "--cache=false",
+                        "read",
+                        "--account",
+                        account,
+                        "--no-newline",
+                        reference,
+                    ]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    if let Ok(out) = cmd.output() {
+                        if out.status.success() {
+                            return String::from_utf8(out.stdout)
+                                .ok()
+                                .map(|s| s.trim().to_owned());
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        stored()
+    }
+
+    /// The token saved in Settings for `host`, or None when there is none or it cannot be read.
+    fn saved_token(&self, host: &str) -> Option<String> {
+        self.literal("tokens", host)
+            .filter(|token| !token.trim().is_empty())
+    }
+
+    fn saved_unresolved(&self, host: &str) -> bool {
+        let value = &self.github()["tokens"][Self::host_key(host)];
+        value.is_object()
+            && value.get("provider").is_some()
+            && self.literal("tokens", host).is_none()
+    }
+
+    /// Whether the GitHub app sign-in holds a session for `host`.
+    fn app_signed_in(&self, host: &str) -> bool {
+        let enabled = std::env::var("github_app_client_id")
+            .or_else(|_| std::env::var("GITHUB_APP_CLIENT_ID"))
+            .is_ok_and(|value| !value.is_empty());
+        enabled
+            && Self::host_key(host) == "github.com"
+            && self
+                .literal("signIns", host)
+                .is_some_and(|session| !session.trim().is_empty())
+    }
+}
+
+/// Whether GitHub claims `host`: Settings turned it off, a token is saved there, the app
+/// sign-in holds a session, or gh or the environment has a credential, as the TS check reads it.
+fn github_knows_host(host: &str, cwd: &Path, saved: &GitHubHostSettings) -> bool {
     let host = host.to_lowercase();
+    if saved.disabled(&host) {
+        return true;
+    }
+    if saved.saved_token(&host).is_some() {
+        return true;
+    }
+    if saved.saved_unresolved(&host) {
+        return false;
+    }
+    if saved.app_signed_in(&host) {
+        return true;
+    }
     let dot_com = host == "github.com" || host.ends_with(".ghe.com");
     if dot_com && (env_nonempty("GH_TOKEN") || env_nonempty("GITHUB_TOKEN")) {
         return true;
@@ -819,28 +936,120 @@ fn github_knows_host(host: &str, cwd: &Path) -> bool {
     ok && !out.trim().is_empty()
 }
 
-/// Whether glab is signed in to `host`.
-fn gitlab_knows_host(host: &str, cwd: &Path) -> bool {
+/// The hosts `glab auth status` reports, with the account each one is logged in as.
+fn parse_gitlab_auth_status_hosts(text: &str) -> Vec<(String, Option<String>)> {
+    let host_line =
+        regex::Regex::new(r"(?i)^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[a-f0-9:.]+\])(?::\d+)?$")
+            .unwrap();
+    let logged_in = regex::Regex::new(r"(?i)Logged in to .+? as\s+([^\s(]+)").unwrap();
+    let mut hosts: Vec<(String, Option<String>)> = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    let flush = |current: &mut Option<(String, Vec<String>)>,
+                 hosts: &mut Vec<(String, Option<String>)>| {
+        if let Some((host, lines)) = current.take() {
+            let account = logged_in
+                .captures(&lines.join("\n"))
+                .and_then(|caps| caps.get(1))
+                .map(|m| m.as_str().trim().to_owned())
+                .filter(|account| !account.is_empty());
+            hosts.push((host, account));
+        }
+    };
+    for raw in text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if raw.len() == raw.trim_start().len() && host_line.is_match(line) {
+            flush(&mut current, &mut hosts);
+            current = Some((line.to_lowercase(), Vec::new()));
+            continue;
+        }
+        if let Some((_, lines)) = current.as_mut() {
+            lines.push(line.to_owned());
+        }
+    }
+    flush(&mut current, &mut hosts);
+    hosts
+}
+
+/// The `--hostname` glab is asked about, keeping the remote's exact spelling.
+fn gitlab_refinement_host(remote_url: &str, provider_name: &str) -> String {
+    let trimmed = remote_url.trim();
+    let authority = regex::Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://([^/]+)")
+        .unwrap()
+        .captures(trimmed)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_owned());
+    let remote_host = match authority {
+        Some(authority) => authority[authority.rfind('@').map(|i| i + 1).unwrap_or(0)..].to_owned(),
+        None => regex::Regex::new(r"^[^@:/]+@")
+            .unwrap()
+            .replace(trimmed, "")
+            .into_owned(),
+    };
+    if remote_host
+        .to_lowercase()
+        .starts_with(&provider_name.to_lowercase())
+    {
+        remote_host
+            .chars()
+            .take(provider_name.chars().count())
+            .collect()
+    } else {
+        provider_name.to_owned()
+    }
+}
+
+fn gitlab_host_of(value: &str) -> String {
+    let lower = value.trim().to_lowercase();
+    let stripped = regex::Regex::new(r"^[a-z][a-z0-9+.-]*://")
+        .unwrap()
+        .replace(&lower, "")
+        .into_owned();
+    stripped.split('/').next().unwrap_or("").to_owned()
+}
+
+/// Whether glab is signed in to `host`, as the TS unknown-remote check reads its status.
+fn gitlab_knows_host(host: &str, remote_url: &str, cwd: &Path) -> bool {
+    let asked = gitlab_refinement_host(remote_url, host);
+    let default_host = gitlab_host_of(
+        &std::env::var("GITLAB_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "gitlab.com".into()),
+    );
+    let envs: &[(&str, &str)] = if gitlab_host_of(&asked) == default_host {
+        &[]
+    } else {
+        &[
+            ("GITLAB_TOKEN", ""),
+            ("GITLAB_ACCESS_TOKEN", ""),
+            ("OAUTH_TOKEN", ""),
+        ]
+    };
     let Some((_, out, err)) = run_cli(
         "glab",
-        &["auth", "status", "--hostname", host],
+        &["auth", "status", "--hostname", &asked],
         cwd,
-        &[],
-        std::time::Duration::from_secs(10),
+        envs,
+        std::time::Duration::from_secs(5),
     ) else {
         return false;
     };
-    let output = format!("{out}\n{err}").to_lowercase();
+    let mut parts = Vec::new();
+    if !out.trim().is_empty() {
+        parts.push(out.as_str());
+    }
+    if !err.trim().is_empty() {
+        parts.push(err.as_str());
+    }
+    let output = parts.join("\n");
     let host = host.to_lowercase();
-    output.lines().any(|line| {
-        let Some(rest) = line.split("logged in to ").nth(1) else {
-            return false;
-        };
-        let Some(logged_host) = rest.split_whitespace().next() else {
-            return false;
-        };
-        logged_host.trim_end_matches(':') == host && rest.contains(" as ")
-    })
+    parse_gitlab_auth_status_hosts(&output)
+        .iter()
+        .any(|(entry, account)| account.is_some() && *entry == host)
 }
 
 #[derive(Clone)]
@@ -850,7 +1059,7 @@ struct ForgejoLogin {
     default: bool,
 }
 
-fn forgejo_logins(cwd: &Path) -> Vec<ForgejoLogin> {
+fn forgejo_logins(cwd: &Path, remote_url: &str) -> Vec<ForgejoLogin> {
     let mut logins = Vec::new();
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     let home = std::env::var("USERPROFILE")
@@ -904,6 +1113,8 @@ fn forgejo_logins(cwd: &Path) -> Vec<ForgejoLogin> {
         }
         break;
     }
+    let ssh_alias_target = parse_git_remote_repository(remote_url)
+        .filter(|remote| remote.ssh && !has_scheme(remote_url.trim()));
     if let Some((ok, out, _)) = run_cli(
         "gt",
         &["auth", "status", "--json", "host,user,active"],
@@ -915,9 +1126,29 @@ fn forgejo_logins(cwd: &Path) -> Vec<ForgejoLogin> {
             if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(out.trim()) {
                 for account in accounts {
                     if let Some(url) = account["host"].as_str() {
+                        // Only an instance's ssh_host setting maps an SSH alias to it. One named
+                        // after the remote matches without it; every other instance is asked.
+                        let ssh_host = ssh_alias_target
+                            .as_ref()
+                            .filter(|remote| {
+                                parse_git_remote_repository(url)
+                                    .is_none_or(|login| login.hostname != remote.hostname)
+                            })
+                            .and_then(|_| {
+                                run_cli(
+                                    "gt",
+                                    &["config", "get", "ssh_host", "--host", url],
+                                    cwd,
+                                    &[],
+                                    std::time::Duration::from_secs(10),
+                                )
+                            })
+                            .filter(|(ok, _, _)| *ok)
+                            .map(|(_, out, _)| out.trim().to_owned())
+                            .filter(|alias| !alias.is_empty());
                         logins.push(ForgejoLogin {
                             url: url.to_owned(),
-                            ssh_host: None,
+                            ssh_host,
                             default: account["active"].as_bool() == Some(true),
                         });
                     }
@@ -933,7 +1164,7 @@ fn forgejo_claim(remote_url: &str, cwd: &Path) -> Option<String> {
     let (host, hostname) = parse_git_remote_host(remote_url)?;
     let ssh = remote.ssh && !has_scheme(remote_url.trim());
     let path = remote.written_path.clone();
-    let logins = forgejo_logins(cwd);
+    let logins = forgejo_logins(cwd, remote_url);
     let mut matches: Vec<&ForgejoLogin> = logins
         .iter()
         .filter(|login| {
@@ -1004,7 +1235,7 @@ fn forgejo_web_url(base_url: &str, remote_url: &str) -> Option<String> {
 }
 
 /// Applies the source control providers' identity refinement, as the TS resolver does.
-fn refine_identity(mut identity: Value, cwd: &Path) -> Value {
+fn refine_identity(mut identity: Value, cwd: &Path, saved: &GitHubHostSettings) -> Value {
     let Some(remote_url) = identity["locator"]["remoteUrl"].as_str().map(str::to_owned) else {
         return identity;
     };
@@ -1041,11 +1272,11 @@ fn refine_identity(mut identity: Value, cwd: &Path) -> Value {
     let Some((host, _)) = parse_git_remote_host(&remote_url) else {
         return identity;
     };
-    if github_knows_host(&host, cwd) {
+    if github_knows_host(&host, cwd, saved) {
         identity["provider"] = json!("github");
         return identity;
     }
-    if gitlab_knows_host(&host, cwd) {
+    if gitlab_knows_host(&host, &remote_url, cwd) {
         identity["provider"] = json!("gitlab");
         return identity;
     }
@@ -1064,24 +1295,34 @@ struct CachedIdentity {
 }
 
 /// Minute-by-minute sweeps reuse identities: 15 minutes for a resolved one, 1 minute for none.
-fn identity(project: &Value) -> Option<Value> {
+fn identity(project: &Value, state: &AppState) -> Option<Value> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CachedIdentity>>> =
         std::sync::OnceLock::new();
     let root = project["workspaceRoot"].as_str()?;
+    let saved = GitHubHostSettings {
+        settings: state.settings.current(),
+        t3_home: state.t3_home.clone(),
+    };
+    // Settings changes alter which forge claims a host, so they key the cache too.
+    let key = format!(
+        "{root}SEP{}",
+        saved.settings["sourceControlHosts"]["github"]
+    );
+    let root_key = key.as_str();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(hit) = cache.lock().unwrap().get(root) {
+    if let Some(hit) = cache.lock().unwrap().get(root_key) {
         let ttl = if hit.value.is_some() { 15 * 60 } else { 60 };
         if hit.stored.elapsed() < std::time::Duration::from_secs(ttl) {
             return hit.value.clone();
         }
     }
-    let value = resolve_identity(Path::new(root));
+    let value = resolve_identity(Path::new(root), &saved);
     let mut cache = cache.lock().unwrap();
     if cache.len() >= 512 {
         cache.clear();
     }
     cache.insert(
-        root.to_owned(),
+        key.clone(),
         CachedIdentity {
             stored: std::time::Instant::now(),
             value: value.clone(),
@@ -1096,7 +1337,7 @@ pub(crate) fn projects(state: &AppState) -> Vec<Value> {
         .projects()
         .into_iter()
         .map(|mut project| {
-            if let Some(identity) = identity(&project) {
+            if let Some(identity) = identity(&project, state) {
                 project["repositoryIdentity"] = identity;
             }
             project
@@ -1166,7 +1407,7 @@ pub(crate) fn subscribe(
             if kind == "project" {
                 initial.push(match state.db.project(&key) {
                     Some(mut project) => {
-                        if let Some(identity) = identity(&project) {
+                        if let Some(identity) = identity(&project, state) {
                             project["repositoryIdentity"] = identity;
                         }
                         json!({"kind":"project.updated","sequence":sequence,"project":project})

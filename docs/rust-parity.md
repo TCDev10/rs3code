@@ -16,12 +16,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 262  | 11      | 0          | 1       |
-| HTTP endpoints                                         | 98    | 90   | 8       | 0          | 0       |
+| HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 418  | 55      | 0          | 1       |
+| **Total**                                              | 474   | 419  | 54      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -329,7 +329,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /oauth/mcp/decision | done | approve or deny an MCP sign-in |
 | POST | /oauth/mcp/token | done | PKCE authorization-code exchange |
 | POST | /oauth/mcp/revoke | done | revokes an MCP client token |
-| GET | /api/orchestration/shell | partial | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases and SSH alias hosts. insteadOf shorthand, forge repository keys, unknown-host providers and identity caching follow the TS resolver; custom forge hosts that a forge CLI claims for an unrecognized remote are not refined yet. |
+| GET | /api/orchestration/shell | done | Authenticated snapshot or resume, omit filters, compact wire encoding, configured remotes, gh-resolved bases and SSH alias hosts. insteadOf shorthand, forge repository keys, unknown-host providers and identity caching follow the TS resolver; custom forge hosts are refined through GitHub Settings tokens, disabled hosts and the app sign-in, the glab status hosts and gt ssh_host aliases like the TS resolver. |
 | GET | /api/orchestration/threads/:threadId | done | Serves the stored thread projection and snapshot sequence to authenticated clients |
 | GET | /api/orchestration/threads/:threadId/transcript | done | Serves authenticated transcript exports with a 50 MiB limit |
 | GET | /api/orchestration/threads/:threadId/bounded | partial | Windowed projection reads, ETags, turn and byte page policy, deferred work and compact bodies. Pending cards outside the window, prune retention and some fold eligibility rules still differ. |
