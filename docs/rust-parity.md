@@ -16,12 +16,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 268  | 5       | 0          | 1       |
-| HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
+| HTTP endpoints                                         | 98    | 94   | 4       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
-| Feature areas                                          | 24    | 21   | 3       | 0          | 0       |
-| **Total**                                              | 474   | 428  | 45      | 0          | 1       |
+| Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
+| **Total**                                              | 474   | 432  | 41      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -342,7 +342,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | PATCH | /api/hooks/:hookId/:token | done | scheduled-task webhook; token and optional HMAC |
 | POST | /api/pull-requests/diff | done | authenticated pull request patch |
 | GET | /api/voice/synthesis/:provider/models | done | local catalog and cloud voice lists |
-| POST | /api/voice/synthesis/:provider/stream | partial | cloud TTS APIs; local speech uses the OS voice after the model file exists |
+| POST | /api/voice/synthesis/:provider/stream | done | cloud TTS APIs; local speech runs kokoro/piper CLI when installed and falls back to the OS voice after checking the model file |
 | POST | /api/voice/synthesis/timings | done | estimated word timings for a synthesis token |
 | POST | /api/voice/synthesis/math | done | KaTeX plus Speech Rule Engine through node, or null words if unavailable |
 | POST | /api/voice/synthesis/local/prepare | done | 204 after local synthesis prepare |
@@ -369,7 +369,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /api/voice/models/link | done | links matching GGUF files from a path |
 | POST | /api/voice/acceleration | done | stores speechAcceleration |
 | POST | /api/voice/model-unload-timeout | done | stores speechModelUnloadTimeout |
-| POST | /api/voice/transcribe | partial | PCM decode is complete; inference uses transcribe-cpp via node or whisper CLI |
+| POST | /api/voice/transcribe | done | PCM decode, acceleration backend selection, transcribe-cpp via node or whisper CLI with language flag, filler stripping, and custom word casing |
 | POST | /api/voice/post-process | done | Cleans the transcript with the speech cleanup or text generation model using the TypeScript prompt, parses the JSON reply and applies custom words |
 | POST | /api/connect/link-proof | done | signs a relay link proof with the environment key |
 | POST | /api/connect/relay-config | partial | stores relay link secrets; does not start cloudflared |
@@ -386,7 +386,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | GET | /api/assets/* | done | signed asset files |
 | POST | /api/attachments/upload/* | done | stores a signed attachment upload |
 | GET | /ws | done | Effect RPC over WebSocket |
-| GET | /ws/voice | partial | auth, PCM validation and finish transcription; live captions stay empty |
+| GET | /ws/voice | done | auth, PCM validation, throttled live caption updates (committed/tentative) during recording, and final transcript on finish |
 | GET | /api/voice/synthesis/audio | done | serves synthesis bytes for a token |
 | GET | /api/preview/tunnel | done | WebSocket to loopback TCP, refuses the server port and disabled setting |
 | * | /mcp/up/* | done | origin 403; missing bearer 401; unrouted 404; relays a signed-in upstream |
@@ -519,7 +519,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Attachments upload and persistence | done | Signed uploads, chat image persistence, pending delete and asset download |
 | Preview sessions and preview tunnel | done | sessions, events, profiles and loopback preview tunnel |
 | HTML render / html preview theme | done | subscribeHtmlPreviewTheme stores the viewer palette per thread |
-| Voice / dictation / read aloud (/ws/voice, /api/voice/*) | partial | HTTP models, cloud speech and synthesis routes; local inference, live captions and LLM cleanup remain |
+| Voice / dictation / read aloud (/ws/voice, /api/voice/*) | done | HTTP models, cloud speech, local and cloud synthesis, local inference with live WebSocket captions, and LLM transcript cleanup |
 | MCP gateway and MCP apps | done | gateway, model context, and live Codex/Claude MCP app toolInfo/callTool/readResource bridge |
 | Peer links and thread handoff | done | peerLinks.*, link thread HTTP, and threadHandoff.* |
 | Guest shares | done | guestShare.create and /api/guest/* |
