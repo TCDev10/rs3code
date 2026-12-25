@@ -161,33 +161,16 @@ impl AppState {
 
     pub fn server_config(&self) -> Value {
         let mut cfg = self.server_config_base();
-        if let Ok(snapshots) = self.providers.try_snapshots() {
-            if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
-                for provider in providers {
-                    let Some(id) = provider.get("instanceId").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if let Some(live) = snapshots.get(id) {
-                        if let Some(obj) = provider.as_object_mut() {
-                            for key in [
-                                "enabled",
-                                "installed",
-                                "version",
-                                "status",
-                                "auth",
-                                "checkedAt",
-                                "message",
-                                "models",
-                                "slashCommands",
-                                "skills",
-                            ] {
-                                if let Some(v) = live.get(key) {
-                                    obj.insert(key.to_string(), v.clone());
-                                }
-                            }
-                        }
-                    }
+        let snapshots = self.providers.try_snapshots().unwrap_or_default();
+        if let Some(providers) = cfg.get_mut("providers").and_then(Value::as_array_mut) {
+            for provider in providers {
+                let Some(id) = provider["instanceId"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if let Some(live) = snapshots.get(&id) {
+                    crate::providers::merge_snapshot(provider, live);
                 }
+                self.providers.apply_live_state(&id, provider);
             }
         }
         cfg

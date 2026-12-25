@@ -61,17 +61,30 @@ pub fn parse_cli_version(text: &str) -> Option<String> {
     None
 }
 
-fn command_for(bin: &str) -> Command {
+pub(super) fn command_for(bin: &str) -> Command {
     #[cfg(windows)]
-    {
-        let lower = bin.to_ascii_lowercase();
-        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.args(["/D", "/C", bin]);
-            return cmd;
-        }
+    if let Some(path) = which(bin) {
+        return Command::new(path);
     }
     Command::new(bin)
+}
+
+pub(super) fn spawn_turn(
+    command: &mut Command,
+) -> Result<(tokio::process::Child, crate::threads::TurnProcessTree), String> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Could not start the provider process.")?;
+    match crate::threads::TurnProcessTree::attach(&child) {
+        Ok(tree) => Ok((child, tree)),
+        Err(_) => {
+            let _ = child.start_kill();
+            Err("Could not manage the provider process lifetime.".into())
+        }
+    }
 }
 
 pub async fn run_cmd(
@@ -105,8 +118,8 @@ pub async fn run_cmd(
     let collect = async {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let _ = stdout.read_to_end(&mut out).await;
-        let _ = stderr.read_to_end(&mut err).await;
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))
+            .map_err(|error| error.to_string())?;
         let status = child.wait().await.map_err(|e| e.to_string())?;
         Ok::<_, String>(CmdOut {
             code: status.code().unwrap_or(1),
@@ -126,15 +139,6 @@ pub async fn http_get(
     timeout_ms: u64,
 ) -> Result<(u16, String), String> {
     http_request("GET", url, bearer, None, timeout_ms).await
-}
-
-pub async fn http_post_json(
-    url: &str,
-    bearer: Option<&str>,
-    body: &Value,
-    timeout_ms: u64,
-) -> Result<(u16, String), String> {
-    http_request("POST", url, bearer, Some(body), timeout_ms).await
 }
 
 async fn http_request(
@@ -188,22 +192,16 @@ async fn http_request(
     Ok((status, body.to_string()))
 }
 
-pub async fn http_local(
-    method: &str,
-    url: &str,
-    body: Option<&Value>,
-    timeout_ms: u64,
-) -> Result<(u16, String), String> {
-    http_request(method, url, None, body, timeout_ms).await
-}
-
 /// Bind a free localhost TCP port for a spawned provider server.
 pub fn free_port() -> Result<u16, String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
 }
 
-pub async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<(), String> {
+pub async fn write_line(
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+    line: &str,
+) -> Result<(), String> {
     stdin
         .write_all(line.as_bytes())
         .await

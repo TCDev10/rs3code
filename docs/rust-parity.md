@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 262  | 11      | 0          | 1       |
+| RPC methods and streams                                | 274   | 263  | 11      | 0          | 0       |
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 419  | 54      | 0          | 1       |
+| **Total**                                              | 474   | 420  | 54      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -35,7 +35,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | server.getConfig | request | done | Reports live Claude checks after initial probe, applies the Codex model catalog, and live-checks Cursor, Fx, OpenCode, Antigravity, Kiro, Pi, Muse and ACP registry agents. |
 | server.refreshProviders | request | done | Refreshes the Codex model catalog and allowed account limits, Claude version, auth, models and usage from the CLI, including usage-only refresh and workspace probes, and re-runs live probes for the other providers with instance-scoped refresh and modelCatalogOnly/limitsOnly empty replies. |
 | server.getProviderRuntimeModeLimits | request | done | Checks Claude Auto mode restrictions in settings and reads workspace settings for the requested instance and cwd; returns the modes that cannot run there. |
-| server.updateProvider | request | missing | unimplemented: Rust answers with a defect |
+| server.updateProvider | request | done | Resolves the owning installer, serializes updates across requests and local servers, checks compatibility, publishes progress, and probes the installed version again. |
 | provider.consumeResetCredit | request | done | Claude can inspect and consume usage reset credits; Codex redeems through app-server; other drivers return the TS "does not bank reset credits" error. |
 | provider.auth.start | request | done | Claude starts CLI login with subscription, Console and SSO methods; other supported drivers start Cursor, Antigravity, Codex and ACP sign-in; drivers with no T3 flow return a typed setup error. |
 | provider.auth.respond | request | done | Claude browser interactions need no in-band response and return a typed setup error for one; other drivers accept credential and browser responses for the owning session. |

@@ -707,6 +707,37 @@ pub fn issue_provider_credential(
     token
 }
 
+pub(crate) fn provider_servers(state: &AppState, thread: &str, session: &str) -> Vec<Value> {
+    if !setting_bool(state, "mcpGatewayEnabled") {
+        return Vec::new();
+    }
+    let names: Vec<_> = configured_servers(state)
+        .into_iter()
+        .filter(|(_, config)| transport_of(config)["url"].as_str().is_some())
+        .map(|(name, _)| name)
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let credential = issue_provider_credential(state, thread, session);
+    let loopback = if state.bootstrap.host.contains(':') {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let path: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+            json!({
+                "type":"http","name":name,
+                "url":format!("http://{loopback}:{}/mcp/up/{path}",state.bootstrap.port),
+                "headers":[{"name":"Authorization","value":format!("Bearer {credential}")}],
+            })
+        })
+        .collect()
+}
+
 fn routed_url(state: &AppState, bearer: &str, name: &str) -> Option<String> {
     let hash = sha256_b64(bearer);
     let gateway = state.integrations.gateway.lock().unwrap();

@@ -15,7 +15,7 @@ fn temp_home() -> PathBuf {
     dir
 }
 
-fn test_state() -> (Arc<AppState>, PathBuf) {
+pub(super) fn test_state() -> (Arc<AppState>, PathBuf) {
     let home = temp_home();
     let db = Database::open(&home).unwrap();
     let auth = Auth::load(&home, None).unwrap();
@@ -233,4 +233,17 @@ fn which_finds_sh() {
 fn provider_hub_starts_empty() {
     let hub = ProviderHub::new();
     assert!(hub.changes.receiver_count() == 0);
+}
+
+#[tokio::test]
+async fn update_provider_rejects_a_manual_installation() {
+    let (state, _home) = test_state();
+    let result = super::update::update_provider(&state, &json!({"provider":"cursor"})).await;
+    assert_eq!(
+        result,
+        Err(json!({
+            "_tag":"ServerProviderUpdateError","provider":"cursor",
+            "reason":"This provider does not support one-click updates."
+        }))
+    );
 }

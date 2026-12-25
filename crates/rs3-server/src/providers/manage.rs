@@ -26,7 +26,7 @@ pub struct ManageState {
     pub installs: Mutex<HashMap<String, Value>>,
     pub install_events: tokio::sync::broadcast::Sender<Value>,
     pub registry_cache: Mutex<Option<(i64, Value)>>,
-    pub url_auth: Mutex<HashMap<String, Value>>,
+    pub url_auth: std::sync::Mutex<HashMap<(String, String), UrlAuth>>,
 }
 
 impl ManageState {
@@ -37,7 +37,7 @@ impl ManageState {
             installs: Mutex::new(HashMap::new()),
             install_events: tokio::sync::broadcast::channel(64).0,
             registry_cache: Mutex::new(None),
-            url_auth: Mutex::new(HashMap::new()),
+            url_auth: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -679,22 +679,25 @@ pub async fn uninstall_acp_binary(state: &AppState, payload: &Value) -> Result<V
     Ok(json!({ "agentId": agent_id, "removed": removed }))
 }
 
+pub(super) struct UrlAuth {
+    pub action: Value,
+    pub accept: tokio::sync::oneshot::Sender<()>,
+}
+
 pub async fn accept_acp_url_auth(hub: &ProviderHub, payload: &Value) -> Result<Value, String> {
-    let instance_id = payload
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let elicitation = payload
-        .get("elicitationId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let instance_id = payload["instanceId"].as_str().unwrap_or_default();
+    let elicitation = payload["elicitationId"].as_str().unwrap_or_default();
     let pending = hub
         .manage
         .url_auth
         .lock()
-        .await
-        .remove(&format!("{instance_id}:{elicitation}"));
-    Ok(json!({ "accepted": pending.is_some() }))
+        .unwrap()
+        .remove(&(instance_id.to_owned(), elicitation.to_owned()));
+    let accepted = pending.is_some_and(|request| request.accept.send(()).is_ok());
+    if accepted {
+        let _ = hub.changes.send(Value::Null);
+    }
+    Ok(json!({ "accepted": accepted }))
 }
 
 fn project_cwd(state: &AppState, project_id: &str) -> Result<String, String> {
@@ -704,7 +707,10 @@ fn project_cwd(state: &AppState, project_id: &str) -> Result<String, String> {
         .ok_or_else(|| format!("project {project_id} not found"))
 }
 
-async fn acp_command(state: &AppState, instance_id: &str) -> Result<(String, Vec<String>), String> {
+pub(super) async fn acp_command(
+    state: &AppState,
+    instance_id: &str,
+) -> Result<(String, Vec<String>), String> {
     let driver = super::turn::driver_for_instance(state, instance_id);
     let cfg = instance_config(state, instance_id, &driver);
     if driver == "acpRegistry" {
@@ -1377,20 +1383,6 @@ async fn anthropic_models(url: &str, key: &str) -> Result<(u16, String), String>
     let text = String::from_utf8_lossy(&output.stdout);
     let (body, code) = text.rsplit_once('\n').ok_or("curl returned no status")?;
     Ok((code.trim().parse().unwrap_or(0), body.to_string()))
-}
-
-pub async fn update_provider(
-    hub: &ProviderHub,
-    state: &AppState,
-    payload: &Value,
-) -> Result<Value, String> {
-    let instance_id = payload
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .or_else(|| payload.get("provider").and_then(Value::as_str))
-        .unwrap_or("");
-    hub.refresh_instance(state, instance_id).await;
-    Ok(json!({ "providers": hub.providers_snapshot(state).await }))
 }
 
 pub fn runtime_mode_limits(state: &AppState, payload: &Value) -> Value {

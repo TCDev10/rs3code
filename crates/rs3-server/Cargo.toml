@@ -37,7 +37,7 @@ tokio = { version = "1", features = [
   "fs",
   "process",
 ] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-normalization = "0.1"

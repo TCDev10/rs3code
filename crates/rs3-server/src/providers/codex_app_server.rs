@@ -151,6 +151,7 @@ struct Actor {
     thread: String,
     live: Option<Live>,
     turn: Option<Turn>,
+    installation_use: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     inbox: mpsc::UnboundedReceiver<Command>,
     pending: HashMap<String, RuntimeRequest>,
     steer: Option<Steering>,
@@ -166,6 +167,7 @@ impl Actor {
             thread,
             live: None,
             turn: None,
+            installation_use: None,
             inbox,
             pending: HashMap::new(),
             steer: None,
@@ -276,7 +278,12 @@ impl Actor {
         let mut pending_commands = Vec::new();
         let mut accepting = true;
         let result = {
-            let start = Self::start_native(&state, &thread_id, &mut live, &run);
+            let start = async {
+                let gate = state.providers.updates.gate("codex");
+                let installation_use = gate.read_owned().await;
+                let turn = Self::start_native(&state, &thread_id, &mut live, &run).await?;
+                Ok::<_, String>((turn, installation_use))
+            };
             tokio::pin!(start);
             loop {
                 tokio::select! {
@@ -304,7 +311,8 @@ impl Actor {
         };
         self.live = live;
         match result {
-            Ok(turn) => {
+            Ok((turn, installation_use)) => {
+                self.installation_use = Some(installation_use);
                 self.turn = Some(turn);
                 self.session_status("running");
                 self.publish_current();
@@ -492,6 +500,7 @@ impl Actor {
         self.pending.clear();
         self.stopping = None;
         self.stream_flush = None;
+        let _installation_use = self.installation_use.take();
         if let Some(turn) = self.turn.take() {
             let run_id = turn.run["id"].as_str().map(str::to_owned);
             if status == "failed" {
