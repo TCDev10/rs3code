@@ -282,7 +282,9 @@ fn repository_key_from_remote(remote_url: &str) -> String {
     let Some(written) = parse_git_remote_repository(remote_url) else {
         return key;
     };
-    let spelled = format!("{}/{}", written.host, written.written_path);
+    // `parseGitRemoteRepository` names the host without its port, so a forge on a custom port
+    // is still matched, and an Azure key keeps the `.git` the host takes as written.
+    let spelled = format!("{}/{}", written.hostname, written.written_path);
     if let Some(repository) = spelled.strip_prefix("altssh.gitlab.com/") {
         return format!("gitlab.com/{}", strip_git_suffix(repository));
     }
@@ -942,6 +944,22 @@ mod tests {
         assert_eq!(
             without_remote_url_credentials("https://user:secret@example.test/group/repo.git?x=1"),
             "https://example.test/group/repo.git"
+        );
+    }
+
+    #[test]
+    fn azure_repository_keys_keep_the_written_git_suffix_on_a_custom_port() {
+        assert_eq!(
+            repository_key_from_remote("https://dev.azure.com:8443/org/project/_git/repo.git"),
+            "dev.azure.com/org/project/_git/repo.git"
+        );
+        assert_eq!(
+            repository_key_from_remote("https://dev.azure.com/org/project/_git/repo.git"),
+            "dev.azure.com/org/project/_git/repo.git"
+        );
+        assert_eq!(
+            repository_key_from_remote("https://github.com:8443/owner/repo.git"),
+            "github.com/owner/repo"
         );
     }
 }
