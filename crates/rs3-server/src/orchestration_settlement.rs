@@ -168,6 +168,20 @@ fn load_pending_settle_scripts(conn: &rusqlite::Connection) -> Vec<(String, Stri
         .unwrap_or_default()
 }
 
+fn record_settle_script_spawn(
+    conn: &rusqlite::Connection,
+    ran: &mut HashMap<String, String>,
+    thread_id: &str,
+    settled_at: &str,
+    spawned_ok: bool,
+) {
+    if spawned_ok {
+        dequeue_pending_settle_script(conn, thread_id, settled_at);
+    } else if ran.get(thread_id).map(String::as_str) == Some(settled_at) {
+        ran.remove(thread_id);
+    }
+}
+
 fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: String) {
     {
         let mut ran = SETTLE_ACTION_RUN_AT.lock().unwrap();
@@ -233,11 +247,17 @@ fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: Stri
             .spawn()
         {
             Ok(mut spawned) => {
-                dequeue(&state);
+                {
+                    let conn = state.db.conn.lock().unwrap();
+                    let mut ran = SETTLE_ACTION_RUN_AT.lock().unwrap();
+                    record_settle_script_spawn(&conn, &mut ran, &thread_id, &settled_at, true);
+                }
                 let _ = tokio::time::timeout(SETTLE_SCRIPT_SLOT_TIMEOUT, spawned.wait()).await;
             }
             Err(_) => {
-                dequeue(&state);
+                let conn = state.db.conn.lock().unwrap();
+                let mut ran = SETTLE_ACTION_RUN_AT.lock().unwrap();
+                record_settle_script_spawn(&conn, &mut ran, &thread_id, &settled_at, false);
             }
         }
     });
@@ -1424,6 +1444,39 @@ mod tests {
         assert_eq!(load_pending_settle_scripts(&conn).len(), 1);
 
         dequeue_pending_settle_script(&conn, "t1", "2026-01-05T10:00:00Z");
+        assert!(load_pending_settle_scripts(&conn).is_empty());
+    }
+
+    #[test]
+    fn settle_script_spawn_failure_leaves_pending_row_for_retry() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let thread = json!({
+            "id": "t1",
+            "worktreePath": "/wt/a",
+            "settledOverride": "settled",
+            "settledAt": "2026-01-05T10:00:00Z"
+        });
+        enqueue_pending_settle_script_tx(&conn, "t1", &thread);
+        let mut ran = HashMap::from([("t1".to_string(), "2026-01-05T10:00:00Z".to_string())]);
+
+        // Unwritten/failed spawn keeps the row queued and clears the matching run-at mark.
+        record_settle_script_spawn(&conn, &mut ran, "t1", "2026-01-05T10:00:00Z", false);
+        assert_eq!(
+            load_pending_settle_scripts(&conn),
+            vec![("t1".to_string(), "2026-01-05T10:00:00Z".to_string())]
+        );
+        assert!(!ran.contains_key("t1"));
+
+        // A stale failure does not erase a newer settlement's run-at mark.
+        ran.insert("t1".to_string(), "2026-01-05T11:00:00Z".to_string());
+        record_settle_script_spawn(&conn, &mut ran, "t1", "2026-01-05T10:00:00Z", false);
+        assert_eq!(
+            ran.get("t1").map(String::as_str),
+            Some("2026-01-05T11:00:00Z")
+        );
+
+        // Successful spawn dequeues the matching settlement row.
+        record_settle_script_spawn(&conn, &mut ran, "t1", "2026-01-05T10:00:00Z", true);
         assert!(load_pending_settle_scripts(&conn).is_empty());
     }
 }
