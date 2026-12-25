@@ -687,10 +687,7 @@ fn finalize_transcript(text: &str, options: &Value) -> String {
             out = format!(" {out} ").replace(filler, " ").trim().to_string();
         }
     }
-    if let Some(words) = options
-        .get("speechCustomWords")
-        .and_then(Value::as_array)
-    {
+    if let Some(words) = options.get("speechCustomWords").and_then(Value::as_array) {
         for word in words.iter().filter_map(Value::as_str) {
             let trimmed = word.trim();
             if trimmed.is_empty() {
@@ -700,20 +697,14 @@ fn finalize_transcript(text: &str, options: &Value) -> String {
             let lower_out = out.to_lowercase();
             if let Some(pos) = lower_out.find(&lower_word) {
                 let end = pos + lower_word.len();
-                if end <= out.len()
-                    && out.is_char_boundary(pos)
-                    && out.is_char_boundary(end)
-                {
+                if end <= out.len() && out.is_char_boundary(pos) && out.is_char_boundary(end) {
                     let before_ok = pos == 0
                         || !out[..pos]
                             .chars()
                             .next_back()
                             .is_some_and(char::is_alphanumeric);
                     let after_ok = end == out.len()
-                        || !out[end..]
-                            .chars()
-                            .next()
-                            .is_some_and(char::is_alphanumeric);
+                        || !out[end..].chars().next().is_some_and(char::is_alphanumeric);
                     if before_ok && after_ok && &out[pos..end] != trimmed {
                         out.replace_range(pos..end, trimmed);
                     }

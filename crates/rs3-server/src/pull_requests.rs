@@ -1093,7 +1093,13 @@ impl Drop for WorktreeGuard {
             .output();
         let _ = std::fs::remove_dir_all(&self.worktree_dir);
         let _ = std::process::Command::new("git")
-            .args(["-C", &self.workspace_root, "update-ref", "-d", &self.base_ref])
+            .args([
+                "-C",
+                &self.workspace_root,
+                "update-ref",
+                "-d",
+                &self.base_ref,
+            ])
             .output();
     }
 }
@@ -1221,7 +1227,10 @@ fn clamp_excerpt(excerpt: &Value, change: &ReviewGuideChange) -> Vec<Value> {
         "new"
     };
     let raw_start = excerpt.get("start").and_then(Value::as_i64).unwrap_or(1);
-    let raw_end = excerpt.get("end").and_then(Value::as_i64).unwrap_or(raw_start);
+    let raw_end = excerpt
+        .get("end")
+        .and_then(Value::as_i64)
+        .unwrap_or(raw_start);
     let start = raw_start.min(raw_end);
     let end = raw_start.max(raw_end);
     let caption = excerpt.get("caption").and_then(Value::as_str).unwrap_or("");
@@ -1254,7 +1263,10 @@ fn merge_excerpts(excerpts: Vec<Value>) -> Vec<Value> {
         let e_path = excerpt.get("path").and_then(Value::as_str).unwrap_or("");
         let e_side = excerpt.get("side").and_then(Value::as_str).unwrap_or("new");
         let e_start = excerpt.get("start").and_then(Value::as_i64).unwrap_or(1);
-        let e_end = excerpt.get("end").and_then(Value::as_i64).unwrap_or(e_start);
+        let e_end = excerpt
+            .get("end")
+            .and_then(Value::as_i64)
+            .unwrap_or(e_start);
         let e_caption = excerpt.get("caption").and_then(Value::as_str).unwrap_or("");
         let touches = |other: &Value| {
             other.get("path").and_then(Value::as_str) == Some(e_path)
@@ -1281,7 +1293,11 @@ fn merge_excerpts(excerpts: Vec<Value>) -> Vec<Value> {
             start = start.min(other.get("start").and_then(Value::as_i64).unwrap_or(start));
             end = end.max(other.get("end").and_then(Value::as_i64).unwrap_or(end));
             if caption.is_none() {
-                if let Some(c) = other.get("caption").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(c) = other
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     caption = Some(c.to_owned());
                 }
             }
@@ -1360,7 +1376,11 @@ fn normalize_review_guide(generated: &Value, change: &ReviewGuideChange) -> Valu
                 if !changed.contains(p) {
                     return None;
                 }
-                match f.get("note").and_then(Value::as_str).filter(|n| non_empty(n)) {
+                match f
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .filter(|n| non_empty(n))
+                {
                     Some(note) => Some(json!({ "path": p, "note": note })),
                     None => Some(json!({ "path": p })),
                 }
@@ -1498,7 +1518,10 @@ fn settled_review_summary(activity: &Value) -> String {
             let state = if resolved { "resolved" } else { "outdated" };
             let path = thread.get("path").and_then(Value::as_str).unwrap_or("");
             let body = opener.get("body").and_then(Value::as_str).unwrap_or("");
-            Some(format!("- {path} ({state}, {who}): {}", one_line_remark(body)))
+            Some(format!(
+                "- {path} ({state}, {who}): {}",
+                one_line_remark(body)
+            ))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1564,7 +1587,11 @@ fn checkout_review_guide(
     let remote_name = remote_name.as_str();
     if base_branch.starts_with('+')
         || base_branch.contains(':')
-        || git_cmd(workspace_root, &["check-ref-format", "--branch", base_branch]).is_err()
+        || git_cmd(
+            workspace_root,
+            &["check-ref-format", "--branch", base_branch],
+        )
+        .is_err()
     {
         return Err("The pull request's base branch name is not one git can fetch.".into());
     }
@@ -1588,19 +1615,31 @@ fn checkout_review_guide(
     let fetch_base = format!("+refs/heads/{base_branch}:{base_ref}");
     git_cmd(
         workspace_root,
-        &["fetch", "--quiet", "--no-tags", "--", remote_name, &fetch_base],
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            remote_name,
+            &fetch_base,
+        ],
     )?;
     let base_tip = git_cmd(workspace_root, &["rev-parse", "--verify", &base_ref])?
         .trim()
         .to_owned();
     let resolve_local = || -> Result<String, String> {
-        let resolved = git_cmd(workspace_root, &["rev-parse", "--verify", &format!("{sha}^{{commit}}")])?
-            .trim()
-            .to_lowercase();
+        let resolved = git_cmd(
+            workspace_root,
+            &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+        )?
+        .trim()
+        .to_lowercase();
         if resolved.starts_with(&sha) {
             Ok(resolved)
         } else {
-            Err(format!("{sha} names {resolved} here, a branch or tag rather than the commit."))
+            Err(format!(
+                "{sha} names {resolved} here, a branch or tag rather than the commit."
+            ))
         }
     };
     let resolved_head = if let Ok(h) = resolve_local() {
@@ -1717,7 +1756,11 @@ fn generate_review_guide_impl(
         );
     }
     let (project, repository, number) = require_ref(state, payload)?;
-    if !project.identity.repository.eq_ignore_ascii_case(&repository) {
+    if !project
+        .identity
+        .repository
+        .eq_ignore_ascii_case(&repository)
+    {
         return Err(
             "Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository."
                 .into(),
@@ -1835,7 +1878,10 @@ fn generate_review_guide_impl(
                                 let num = layer.get("number").and_then(Value::as_u64)?;
                                 Some(crate::text_generation::ReviewGuideStackLayer {
                                     number: num,
-                                    title: layer.get("title").and_then(Value::as_str).map(str::to_owned),
+                                    title: layer
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
                                     state: layer
                                         .get("state")
                                         .and_then(Value::as_str)

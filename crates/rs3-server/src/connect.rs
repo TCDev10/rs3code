@@ -308,8 +308,7 @@ fn parse_metrics_ready(ready_status: u16, ready_body: &str, metrics_body: &str) 
         || metrics_body.contains("protocol=quic")
     {
         Some("quic".to_owned())
-    } else if metrics_body.contains("protocol=\"http2\"")
-        || metrics_body.contains("protocol=http2")
+    } else if metrics_body.contains("protocol=\"http2\"") || metrics_body.contains("protocol=http2")
     {
         Some("http2".to_owned())
     } else {
@@ -542,7 +541,11 @@ async fn probe_connector_facts() -> (Option<ConnectorFacts>, Option<String>) {
         Err(_) => String::new(),
     };
     (
-        Some(parse_metrics_ready(ready_status, &ready_body, &metrics_body)),
+        Some(parse_metrics_ready(
+            ready_status,
+            &ready_body,
+            &metrics_body,
+        )),
         hostname,
     )
 }
@@ -573,10 +576,14 @@ pub async fn probe_reachability(state: &AppState) -> Value {
             &checked_at,
         );
     }
-    let origin = read_secret_string(&state.t3_home, CLOUD_ENDPOINT_CONFIRMED_ORIGIN)
-        .or_else(|| {
+    let origin =
+        read_secret_string(&state.t3_home, CLOUD_ENDPOINT_CONFIRMED_ORIGIN).or_else(|| {
             live_hostname
-                .or_else(|| cfg.get("hostname").and_then(Value::as_str).map(str::to_owned))
+                .or_else(|| {
+                    cfg.get("hostname")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
                 .map(|h| {
                     if h.starts_with("https://") || h.starts_with("http://") {
                         h
@@ -591,7 +598,10 @@ pub async fn probe_reachability(state: &AppState) -> Value {
         .unwrap_or_default();
     let endpoint = if let Some(origin) = origin {
         match client
-            .get(format!("{}/.well-known/t3/environment", origin.trim_end_matches('/')))
+            .get(format!(
+                "{}/.well-known/t3/environment",
+                origin.trim_end_matches('/')
+            ))
             .send()
             .await
         {

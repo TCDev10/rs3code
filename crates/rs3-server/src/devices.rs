@@ -1527,12 +1527,11 @@ fn discover_simlock_devices(state: &AppState) -> (Vec<Value>, Value) {
             });
             continue;
         };
-        let token = secret_string(host.get("agentToken"))
-            .or_else(|| {
-                std::env::var("AGENT_DEVICE_DAEMON_AUTH_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty())
-            });
+        let token = secret_string(host.get("agentToken")).or_else(|| {
+            std::env::var("AGENT_DEVICE_DAEMON_AUTH_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        });
         let Some(token) = token else {
             statuses[id] = json!({
                 "status": "failed",

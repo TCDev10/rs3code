@@ -171,7 +171,10 @@ impl Drop for McpBridgeGuard {
 
 pub fn register_live_mcp_bridge(
     keys: Vec<String>,
-) -> (McpBridgeGuard, tokio::sync::mpsc::Receiver<McpBridgeRequest>) {
+) -> (
+    McpBridgeGuard,
+    tokio::sync::mpsc::Receiver<McpBridgeRequest>,
+) {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     let mut guard = LIVE_MCP_BRIDGES.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);

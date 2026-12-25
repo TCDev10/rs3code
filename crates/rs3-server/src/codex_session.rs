@@ -446,10 +446,8 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             tokio::sync::oneshot::Sender<Result<Value, String>>,
         ),
     >::new();
-    let (_mcp_guard, mut mcp_rx) = crate::mcp_gateway::register_live_mcp_bridge(vec![
-        thread.to_owned(),
-        native.to_owned(),
-    ]);
+    let (_mcp_guard, mut mcp_rx) =
+        crate::mcp_gateway::register_live_mcp_bridge(vec![thread.to_owned(), native.to_owned()]);
     let mut queued_steers = Vec::new();
     let mut reply = String::new();
     let start_deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);

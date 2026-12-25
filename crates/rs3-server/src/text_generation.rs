@@ -2002,7 +2002,12 @@ pub(crate) fn build_review_guide_prompt(input: &ReviewGuidePromptInput) -> Strin
         lines.push(String::new());
         lines.push("The stack is reviewed one layer at a time and this guide covers only this layer. The other layers are context: where this layer uses something a lower layer introduced, or adds something nothing uses until a higher layer, a note or summary may say so in a phrase, naming the layer as #number (\"added in #12\", \"wired into the UI in #15\"). Read another layer only to check such a seam, with git diff <this head> <that head> or git show <that head>:<path>. Never excerpt another layer's code, never list its files, and never judge it.".into());
     }
-    if let Some(trimmed) = input.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(trimmed) = input
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         lines.push(String::new());
         lines.push("The maintainer's preferences for guides:".into());
         lines.push(limit_section(trimmed, 4_000));
@@ -2138,8 +2143,7 @@ pub(crate) async fn generate_review_guide(
     let selected = snapshots
         .iter()
         .find(|provider| provider["instanceId"] == rejected_id);
-    let cannot_investigate =
-        is_text_gen || !investigates_checkout(state, rejected_id);
+    let cannot_investigate = is_text_gen || !investigates_checkout(state, rejected_id);
     let model = selection["model"].as_str().unwrap_or_default();
     let selected_disabled = selected.is_some_and(|provider| provider["enabled"] == false);
     let unusable = cannot_investigate
@@ -2179,7 +2183,14 @@ pub(crate) async fn generate_review_guide(
     }
     let backend = backend_for(state, &chosen)?;
     let chosen_model = chosen["model"].as_str().unwrap_or_default().to_owned();
-    let reply = generate_text(&backend, cwd, &chosen_model, prompt, OutputKind::ReviewGuide).await?;
+    let reply = generate_text(
+        &backend,
+        cwd,
+        &chosen_model,
+        prompt,
+        OutputKind::ReviewGuide,
+    )
+    .await?;
     let parsed = extract_json_object(&reply).ok_or_else(invalid_output)?;
     Ok((parsed, chosen))
 }
