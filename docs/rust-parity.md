@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 263  | 10      | 0          | 1       |
+| RPC methods and streams                                | 274   | 266  | 7       | 0          | 1       |
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
-| Feature areas                                          | 24    | 19   | 5       | 0          | 0       |
-| **Total**                                              | 474   | 421  | 52      | 0          | 1       |
+| Feature areas                                          | 24    | 20   | 4       | 0          | 0       |
+| **Total**                                              | 474   | 425  | 48      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -193,10 +193,10 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | assets.persistChatAttachments | request | done | Persists pasted chat images under stable attachment ids |
 | attachments.createUploadUrl | request | done | Issues a signed upload URL for image and file attachments |
 | attachments.delete | request | done | Deletes a pending attachment upload |
-| mcpApps.callTool | request | partial | resolves t3McpApp; no provider MCP apps runtime, so a live session still fails provider-unsupported |
-| mcpApps.toolInfo | request | partial | same resolve path as callTool |
+| mcpApps.callTool | request | done | resolves t3McpApp, checks visibility via mcp_app_tool_callable_by_app, and dispatches through the live Codex or Claude session bridge |
+| mcpApps.toolInfo | request | done | resolves t3McpApp and queries tool metadata, readOnlyHint, title, and app callability from the live Codex or Claude session bridge |
 | mcpApps.updateModelContext | request | done | stores or clears mcp_app_model_context for the app thread and forks |
-| mcpApps.readResource | request | partial | same resolve path as callTool |
+| mcpApps.readResource | request | done | resolves t3McpApp and reads the resource URI through the live Codex or Claude session bridge |
 | provider.uploadFeedback | request | done | Cursor threads with a native session return a feedback id; other drivers return the TS unsupported error |
 | provider.mcpSignIn.start | request | done | returns the MCP server authorization URL, or signedInAt when the server needs none |
 | provider.mcpSignIn.complete | request | done | records completion after a valid callback URL |
@@ -520,7 +520,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Preview sessions and preview tunnel | done | sessions, events, profiles and loopback preview tunnel |
 | HTML render / html preview theme | done | subscribeHtmlPreviewTheme stores the viewer palette per thread |
 | Voice / dictation / read aloud (/ws/voice, /api/voice/*) | partial | HTTP models, cloud speech and synthesis routes; local inference, live captions and LLM cleanup remain |
-| MCP gateway and MCP apps | partial | gateway and model context work; live MCP app tool calls have no provider runtime |
+| MCP gateway and MCP apps | done | gateway, model context, and live Codex/Claude MCP app toolInfo/callTool/readResource bridge |
 | Peer links and thread handoff | done | peerLinks.*, link thread HTTP, and threadHandoff.* |
 | Guest shares | done | guestShare.create and /api/guest/* |
 | Workflows and delegated tasks | partial | workflows.* RPCs; no JS engine to start runs; delegated_task commands remain partial |

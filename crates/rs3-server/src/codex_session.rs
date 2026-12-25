@@ -438,6 +438,18 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     let mut commands = HashMap::<String, Value>::new();
     let mut pending = HashMap::<String, (Value, String, Value)>::new();
     let mut steers = HashMap::<u64, String>::new();
+    let mut mcp_requests = HashMap::<
+        u64,
+        (
+            &'static str,
+            String,
+            tokio::sync::oneshot::Sender<Result<Value, String>>,
+        ),
+    >::new();
+    let (_mcp_guard, mut mcp_rx) = crate::mcp_gateway::register_live_mcp_bridge(vec![
+        thread.to_owned(),
+        native.to_owned(),
+    ]);
     let mut queued_steers = Vec::new();
     let mut reply = String::new();
     let start_deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
@@ -459,6 +471,48 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                 return Ok(None);
             }
             _ = &mut start_deadline, if native_turn.is_none() => return Err("Codex did not start the turn".into()),
+            Some(mcp_req) = mcp_rx.recv() => match mcp_req {
+                crate::mcp_gateway::McpBridgeRequest::ListTools { server, reply: reply_tx } => {
+                    match channel.request("mcpServerStatus/list", json!({
+                        "threadId": native,
+                        "serverName": server,
+                        "detail": "toolsAndAuthOnly",
+                    })).await {
+                        Ok(id) => {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            mcp_requests.insert(id, ("listTools", server, tx));
+                            tokio::spawn(async move {
+                                let mapped = rx.await.map_err(|_| "Codex session closed".to_owned()).and_then(|r| r).map(|val| {
+                                    val.as_array().cloned().unwrap_or_default()
+                                });
+                                let _ = reply_tx.send(mapped);
+                            });
+                        }
+                        Err(e) => { let _ = reply_tx.send(Err(e)); }
+                    }
+                }
+                crate::mcp_gateway::McpBridgeRequest::CallTool { server, tool, arguments, reply: reply_tx } => {
+                    match channel.request("mcpServer/tool/call", json!({
+                        "threadId": native,
+                        "server": server,
+                        "tool": tool,
+                        "arguments": arguments,
+                    })).await {
+                        Ok(id) => { mcp_requests.insert(id, ("callTool", server, reply_tx)); }
+                        Err(e) => { let _ = reply_tx.send(Err(e)); }
+                    }
+                }
+                crate::mcp_gateway::McpBridgeRequest::ReadResource { server, uri, reply: reply_tx } => {
+                    match channel.request("mcpServer/resource/read", json!({
+                        "threadId": native,
+                        "server": server,
+                        "uri": uri,
+                    })).await {
+                        Ok(id) => { mcp_requests.insert(id, ("readResource", server, reply_tx)); }
+                        Err(e) => { let _ = reply_tx.send(Err(e)); }
+                    }
+                }
+            },
             Some(control) = controls.recv() => match control {
                 Control::StopTask { confirmed, .. } => { let _ = confirmed.send(false); }
                 Control::Reply { request_id, reply } => {
@@ -484,6 +538,39 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                             if native_turn.is_none() { native_turn = frame["result"]["turn"]["id"].as_str().map(str::to_owned); }
                         } else if let Some(item) = steers.remove(&id) {
                             crate::orchestration_runtime::finish_steer(state,thread,&item,frame["error"].is_null());
+                        } else if let Some((kind, server, reply_tx)) = mcp_requests.remove(&id) {
+                            if !frame["error"].is_null() {
+                                let msg = frame["error"]["message"].as_str().unwrap_or("Codex MCP request failed");
+                                let _ = reply_tx.send(Err(msg.to_owned()));
+                            } else {
+                                let res = &frame["result"];
+                                let value = match kind {
+                                    "listTools" => {
+                                        let tools = res["data"]
+                                            .as_array()
+                                            .and_then(|arr| arr.iter().find(|entry| entry["name"] == server))
+                                            .and_then(|entry| entry["tools"].as_object())
+                                            .map(|obj| obj.values().cloned().collect::<Vec<_>>())
+                                            .unwrap_or_default();
+                                        json!(tools)
+                                    }
+                                    "callTool" => {
+                                        let mut out = json!({ "content": res["content"].clone() });
+                                        if let Some(sc) = res.get("structuredContent").filter(|v| !v.is_null()) {
+                                            out["structuredContent"] = sc.clone();
+                                        }
+                                        if res["isError"] == true {
+                                            out["isError"] = json!(true);
+                                        }
+                                        if let Some(meta) = res.get("_meta").filter(|v| !v.is_null()) {
+                                            out["_meta"] = meta.clone();
+                                        }
+                                        out
+                                    }
+                                    _ => json!({ "contents": res["contents"].clone() }),
+                                };
+                                let _ = reply_tx.send(Ok(value));
+                            }
                         }
                     }
                     Some("turn/started") if data["threadId"] == native => {
