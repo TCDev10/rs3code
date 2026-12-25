@@ -248,6 +248,10 @@ async fn execute(
     let result = async {
         let mut pending = HashMap::<String,(String,Value)>::new();
         let mut stops = HashMap::<String,oneshot::Sender<bool>>::new();
+        let mut mcp_requests = HashMap::<String,(&'static str, String, oneshot::Sender<Result<Value, String>>)>::new();
+        let mut bridge_keys = vec![thread.to_owned()];
+        if let Some(s) = &session { bridge_keys.push(s.clone()); }
+        let (_mcp_guard, mut mcp_rx) = crate::mcp_gateway::register_live_mcp_bridge(bridge_keys);
         let mut tasks = HashSet::new();
         let mut commands = HashMap::<String,Value>::new();
         let mut reply = None;
@@ -260,6 +264,40 @@ async fn execute(
                     let _ = send(&mut output,frame).await;
                     return Ok(None);
                 }
+                Some(mcp_req) = mcp_rx.recv() => match mcp_req {
+                    crate::mcp_gateway::McpBridgeRequest::ListTools { server, reply: reply_tx } => {
+                        let (id, frame) = control(json!({"subtype":"mcp_status"}));
+                        if let Err(e) = send(&mut output, frame).await {
+                            let _ = reply_tx.send(Err(e));
+                        } else {
+                            let (tx, rx) = oneshot::channel();
+                            mcp_requests.insert(id, ("listTools", server, tx));
+                            tokio::spawn(async move {
+                                let mapped = rx.await.map_err(|_| "Claude session closed".to_owned()).and_then(|r| r).map(|val| {
+                                    val.as_array().cloned().unwrap_or_default()
+                                });
+                                let _ = reply_tx.send(mapped);
+                            });
+                        }
+                    }
+                    crate::mcp_gateway::McpBridgeRequest::CallTool { server, tool, arguments, reply: reply_tx } => {
+                        let tool_name = crate::mcp_gateway::claude_mcp_tool_name(&server, &tool);
+                        let (id, frame) = control(json!({"subtype":"mcp_call","tool":tool_name,"arguments":arguments}));
+                        if let Err(e) = send(&mut output, frame).await {
+                            let _ = reply_tx.send(Err(e));
+                        } else {
+                            mcp_requests.insert(id, ("callTool", server, reply_tx));
+                        }
+                    }
+                    crate::mcp_gateway::McpBridgeRequest::ReadResource { server, uri, reply: reply_tx } => {
+                        let (id, frame) = control(json!({"subtype":"mcp_read_resource","serverName":server,"uri":uri}));
+                        if let Err(e) = send(&mut output, frame).await {
+                            let _ = reply_tx.send(Err(e));
+                        } else {
+                            mcp_requests.insert(id, ("readResource", server, reply_tx));
+                        }
+                    }
+                },
                 Some(control_request) = controls.recv() => match control_request {
                     Control::StopTask {task_id,confirmed} => {
                         if !tasks.contains(&task_id) { let _ = confirmed.send(false); continue; }
@@ -333,6 +371,42 @@ async fn execute(
                             if let Some(id) = frame["response"]["request_id"].as_str() {
                                 if let Some(confirm) = stops.remove(id) {
                                     let _ = confirm.send(frame["response"]["subtype"] == "success");
+                                } else if let Some((kind, server, reply_tx)) = mcp_requests.remove(id) {
+                                    if frame["response"]["subtype"] != "success" {
+                                        let msg = frame["response"]["error"].as_str().unwrap_or("Claude MCP request failed");
+                                        let _ = reply_tx.send(Err(msg.to_owned()));
+                                    } else {
+                                        let res = &frame["response"]["response"];
+                                        let value = match kind {
+                                            "listTools" => {
+                                                let servers = res
+                                                    .get("mcpServers")
+                                                    .or_else(|| res.get("servers"))
+                                                    .and_then(Value::as_array);
+                                                let tools = servers
+                                                    .and_then(|arr| arr.iter().find(|s| s["name"] == server))
+                                                    .and_then(|s| s["tools"].as_array())
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                json!(tools)
+                                            }
+                                            "callTool" => {
+                                                let mut out = json!({ "content": res["content"].clone() });
+                                                if let Some(sc) = res.get("structuredContent").filter(|v| !v.is_null()) {
+                                                    out["structuredContent"] = sc.clone();
+                                                }
+                                                if res["isError"] == true {
+                                                    out["isError"] = json!(true);
+                                                }
+                                                if let Some(meta) = res.get("_meta").filter(|v| !v.is_null()) {
+                                                    out["_meta"] = meta.clone();
+                                                }
+                                                out
+                                            }
+                                            _ => json!({ "contents": res["contents"].clone() }),
+                                        };
+                                        let _ = reply_tx.send(Ok(value));
+                                    }
                                 }
                             }
                         }
@@ -400,6 +474,81 @@ pub(crate) async fn title(cwd: &str, model: &str, prompt: &str) -> Result<String
         return Err("Title generation failed".into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+const INVESTIGATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const CLAUDE_INVESTIGATION_TOOLS: &str = "Read,Grep,Glob,Bash";
+const CLAUDE_INVESTIGATION_ALLOWED: &str = "Read,Grep,Glob,Bash(git:*)";
+const CLAUDE_INVESTIGATION_DENIED: &str =
+    "Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Bash(rm:*),Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git reset:*)";
+
+/// Runs a read-only investigation prompt in `cwd` using the Claude CLI and returns stdout.
+pub(crate) async fn investigate(
+    cwd: &str,
+    model: &str,
+    prompt: &str,
+    json_schema: &str,
+) -> Result<String, String> {
+    std::fs::create_dir_all(cwd).map_err(|error| error.to_string())?;
+    let mut command = tokio::process::Command::new(binary());
+    command.args([
+        "-p",
+        "--output-format",
+        "json",
+        "--json-schema",
+        json_schema,
+        "--model",
+        model,
+        "--tools",
+        CLAUDE_INVESTIGATION_TOOLS,
+        "--allowedTools",
+        CLAUDE_INVESTIGATION_ALLOWED,
+        "--disallowedTools",
+        CLAUDE_INVESTIGATION_DENIED,
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--permission-mode",
+        "dontAsk",
+    ]);
+    command
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let output = tokio::time::timeout(INVESTIGATION_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "Review guide investigation timed out.".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "Claude review guide generation failed.".into()
+        } else {
+            format!(
+                "Claude review guide generation failed: {}",
+                detail.chars().take(300).collect::<String>()
+            )
+        });
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+        if let Some(structured) = parsed.get("structured_output").filter(|v| !v.is_null()) {
+            return Ok(structured.to_string());
+        }
+        if let Some(result) = parsed.get("result").and_then(Value::as_str) {
+            return Ok(result.to_owned());
+        }
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]

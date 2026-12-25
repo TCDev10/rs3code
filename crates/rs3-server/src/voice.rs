@@ -687,7 +687,52 @@ fn finalize_transcript(text: &str, options: &Value) -> String {
             out = format!(" {out} ").replace(filler, " ").trim().to_string();
         }
     }
+    if let Some(words) = options.get("speechCustomWords").and_then(Value::as_array) {
+        for word in words.iter().filter_map(Value::as_str) {
+            let trimmed = word.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower_word = trimmed.to_lowercase();
+            let lower_out = out.to_lowercase();
+            if let Some(pos) = lower_out.find(&lower_word) {
+                let end = pos + lower_word.len();
+                if end <= out.len() && out.is_char_boundary(pos) && out.is_char_boundary(end) {
+                    let before_ok = pos == 0
+                        || !out[..pos]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_alphanumeric);
+                    let after_ok = end == out.len()
+                        || !out[end..].chars().next().is_some_and(char::is_alphanumeric);
+                    if before_ok && after_ok && &out[pos..end] != trimmed {
+                        out.replace_range(pos..end, trimmed);
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+fn transcribe_backend(state: &AppState) -> String {
+    match state
+        .settings
+        .current()
+        .get("speechAcceleration")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+    {
+        "cpu" => "cpu".into(),
+        "gpu" => {
+            if cfg!(target_os = "macos") {
+                "metal".into()
+            } else {
+                "vulkan".into()
+            }
+        }
+        _ => "auto".into(),
+    }
 }
 
 fn transcribe_pcm(
@@ -706,21 +751,24 @@ fn transcribe_pcm(
         .get("speechLanguage")
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    if let Some(text) = transcribe_with_node(&model_path, pcm, language) {
+    let backend = transcribe_backend(state);
+    if let Some(text) = transcribe_with_node(&model_path, pcm, language, &backend) {
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(text);
     }
     if let Some(cli) = which_cli(&["whisper-cli", "whisper", "main"]) {
-        let output = std::process::Command::new(cli)
-            .args([
-                "-m",
-                model_path.to_str().unwrap_or(""),
-                "-f",
-                wav_path.to_str().unwrap_or(""),
-                "-nt",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(cli);
+        cmd.args([
+            "-m",
+            model_path.to_str().unwrap_or(""),
+            "-f",
+            wav_path.to_str().unwrap_or(""),
+            "-nt",
+        ]);
+        if language != "auto" && !language.is_empty() {
+            cmd.args(["-l", language]);
+        }
+        let output = cmd.output().map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&dir);
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
@@ -730,7 +778,12 @@ fn transcribe_pcm(
     Err("native speech engine is unavailable".into())
 }
 
-fn transcribe_with_node(model_path: &Path, pcm: &[u8], language: &str) -> Option<String> {
+fn transcribe_with_node(
+    model_path: &Path,
+    pcm: &[u8],
+    language: &str,
+    backend: &str,
+) -> Option<String> {
     let node = which_cli(&["node"])?;
     let script = r#"
 const { createRequire } = require('module');
@@ -739,14 +792,20 @@ const fs = require('fs');
   const req = createRequire(process.cwd() + '/');
   let speech;
   try { speech = req('transcribe-cpp'); } catch { speech = require('transcribe-cpp'); }
-  const model = await speech.TranscribeModel.load(process.argv[1], { backend: 'cpu' });
+  const preferred = process.argv[3] || 'auto';
+  let model;
+  try {
+    model = await speech.TranscribeModel.load(process.argv[1], { backend: preferred === 'auto' ? 'cpu' : preferred });
+  } catch {
+    model = await speech.TranscribeModel.load(process.argv[1], { backend: 'cpu' });
+  }
   const pcm = new Float32Array(fs.readFileSync(0).buffer);
   const result = await model.transcribe(pcm, { language: process.argv[2] === 'auto' ? undefined : process.argv[2] });
   process.stdout.write(typeof result === 'string' ? result : (result.text || ''));
 })().catch((err) => { console.error(err); process.exit(1); });
 "#;
     let mut child = std::process::Command::new(node)
-        .args(["-e", script, model_path.to_str()?, language])
+        .args(["-e", script, model_path.to_str()?, language, backend])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1684,11 +1743,57 @@ fn synthesize_local(state: &AppState, request: &Value) -> Result<Vec<u8>, String
         .filter(|s| !s.is_empty())
         .unwrap_or("kokoro-82m");
     let model = local_synth_model(model_id).ok_or_else(|| "model-unavailable".to_string())?;
-    if !synth_path(state, &model).is_file() {
+    let path = synth_path(state, &model);
+    if !path.is_file() {
         return Err("missing-model".into());
     }
     let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+    let speed = request.get("speed").and_then(Value::as_f64).unwrap_or(1.0);
+    if let Some(wav) = synthesize_with_local_cli(&path, text, speed) {
+        return Ok(wav);
+    }
     os_tts_mp3(text)
+}
+
+fn synthesize_with_local_cli(model_path: &Path, text: &str, speed: f64) -> Option<Vec<u8>> {
+    let cli = which_cli(&["kokoro", "piper"])?;
+    let dir = std::env::temp_dir().join(format!("rs3-tts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let out_wav = dir.join("out.wav");
+    let mut cmd = std::process::Command::new(&cli);
+    if cli.to_lowercase().contains("piper") {
+        cmd.args([
+            "--model",
+            model_path.to_str()?,
+            "--output_file",
+            out_wav.to_str()?,
+            "--length_scale",
+            &format!("{:.2}", (1.0 / speed.clamp(0.5, 2.0))),
+        ]);
+    } else {
+        cmd.args([
+            "--model",
+            model_path.to_str()?,
+            "--output",
+            out_wav.to_str()?,
+            "--speed",
+            &format!("{:.2}", speed.clamp(0.5, 2.0)),
+        ]);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    use std::io::Write;
+    child.stdin.as_mut()?.write_all(text.as_bytes()).ok()?;
+    let status = child.wait().ok()?;
+    let result = if status.success() {
+        std::fs::read(&out_wav).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 async fn synthesize_cloud(
@@ -2006,6 +2111,10 @@ async fn run_voice_socket(state: Arc<AppState>, socket: WebSocket) {
     let mut started = false;
     let mut options = json!({});
     let mut pcm = Vec::new();
+    let mut last_transcribed_len = 0usize;
+    let mut committed = String::new();
+    let mut tentative = String::new();
+    let mut revision = 0i64;
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
             Message::Text(text) => {
@@ -2100,18 +2209,50 @@ async fn run_voice_socket(state: Arc<AppState>, socket: WebSocket) {
                     break;
                 }
                 pcm.extend_from_slice(&bytes);
-                let revision = (pcm.len() / 64_000) as i64;
-                let _ = sink
-                    .send(Message::Text(
-                        json!({
-                            "type": "update",
-                            "revision": revision,
-                            "text": { "committed": "", "tentative": "" }
+                if pcm.len().saturating_sub(last_transcribed_len) >= 64_000 {
+                    last_transcribed_len = pcm.len();
+                    let model = selected_model(&state);
+                    if model_ready(&state, &model) {
+                        let pcm_snap = pcm.clone();
+                        let state_c = Arc::clone(&state);
+                        let opts_c = options.clone();
+                        if let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || {
+                            transcribe_pcm(&state_c, &model, &pcm_snap, &opts_c)
                         })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await;
+                        .await
+                        {
+                            let cleaned = finalize_transcript(&raw, &options);
+                            if !cleaned.is_empty() && cleaned != tentative {
+                                // Split on sentence boundary so earlier sentences stay committed.
+                                if let Some(idx) = cleaned.rfind(['.', '!', '?']) {
+                                    let head = cleaned[..=idx].trim();
+                                    let tail = cleaned[idx + 1..].trim();
+                                    if !head.is_empty() {
+                                        committed = head.to_owned();
+                                    }
+                                    tentative = tail.to_owned();
+                                } else {
+                                    tentative = cleaned;
+                                }
+                                revision += 1;
+                                let _ = sink
+                                    .send(Message::Text(
+                                        json!({
+                                            "type": "update",
+                                            "revision": revision,
+                                            "text": {
+                                                "committed": committed,
+                                                "tentative": tentative
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                }
             }
             Message::Close(_) => break,
             _ => {}
@@ -2232,5 +2373,17 @@ mod tests {
         let words = estimate_words("hello world", 0.0, 1.0);
         assert_eq!(words.len(), 2);
         assert_eq!(words[0]["start"], 0);
+    }
+
+    #[test]
+    fn finalize_transcript_removes_fillers_and_applies_custom_words() {
+        let opts = json!({
+            "speechRemoveFillerWords": true,
+            "speechCustomWords": ["RustServer", "T3Code"]
+        });
+        assert_eq!(
+            finalize_transcript("um open t3code and rustserver uh now", &opts),
+            "open T3Code and RustServer now"
+        );
     }
 }

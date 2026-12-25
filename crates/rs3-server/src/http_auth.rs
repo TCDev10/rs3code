@@ -1289,7 +1289,7 @@ pub async fn connect_reachability(
     if let Err(r) = require_scope(&state, &headers, "relay:read") {
         return r;
     }
-    json_response(StatusCode::OK, connect::reachability(&state))
+    json_response(StatusCode::OK, connect::probe_reachability(&state).await)
 }
 
 pub async fn connect_unlink(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

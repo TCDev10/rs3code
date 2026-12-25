@@ -1051,10 +1051,702 @@ fn review_guide(state: &AppState, payload: &Value) -> Result<Value, String> {
     }))
 }
 
+const MAX_EXCERPT_LINES: i64 = 25;
+const SETTLED_REMARK_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy)]
+struct LineRange {
+    start: i64,
+    end: i64,
+}
+
+#[derive(Debug, Default)]
+struct FileHunks {
+    new: Vec<LineRange>,
+    old: Vec<LineRange>,
+}
+
+#[derive(Debug, Default)]
+struct ReviewGuideChange {
+    files: Vec<String>,
+    hunks: HashMap<String, FileHunks>,
+}
+
+struct WorktreeGuard {
+    workspace_root: String,
+    worktree_dir: std::path::PathBuf,
+    worktree_path: std::path::PathBuf,
+    base_ref: String,
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                &self.workspace_root,
+                "worktree",
+                "remove",
+                "--force",
+                &self.worktree_path.to_string_lossy(),
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&self.worktree_dir);
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                &self.workspace_root,
+                "update-ref",
+                "-d",
+                &self.base_ref,
+            ])
+            .output();
+    }
+}
+
+fn unquote_git_path(token: &str) -> String {
+    let inner = token
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(token);
+    let mut bytes = Vec::with_capacity(inner.len());
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'n' => bytes.push(b'\n'),
+                't' => bytes.push(b'\t'),
+                'r' => bytes.push(b'\r'),
+                '"' => bytes.push(b'"'),
+                '\\' => bytes.push(b'\\'),
+                c if ('0'..='7').contains(&c) && i + 3 < chars.len() => {
+                    let oct: String = chars[i + 1..i + 4].iter().collect();
+                    if let Ok(b) = u8::from_str_radix(&oct, 8) {
+                        bytes.push(b);
+                        i += 4;
+                        continue;
+                    }
+                    bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                c => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            }
+            i += 2;
+        } else {
+            bytes.extend_from_slice(chars[i].encode_utf8(&mut [0; 4]).as_bytes());
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn header_path(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.get(4..)?;
+    let token = rest.split('\t').next().unwrap_or(rest);
+    let path = if token.starts_with('"') {
+        unquote_git_path(token)
+    } else {
+        token.to_owned()
+    };
+    path.strip_prefix(prefix).map(str::to_owned)
+}
+
+fn parse_hunk_header(line: &str) -> Option<(Option<LineRange>, Option<LineRange>)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, rest) = rest.split_once(" +")?;
+    let (new_part, _) = rest.split_once(" @@")?;
+    let parse_side = |part: &str| -> Option<Option<LineRange>> {
+        let (start_s, count_s) = match part.split_once(',') {
+            Some((s, c)) => (s, Some(c)),
+            None => (part, None),
+        };
+        let start = start_s.parse::<i64>().ok()?;
+        let lines = match count_s {
+            Some(c) => c.parse::<i64>().ok()?,
+            None => 1,
+        };
+        if lines == 0 {
+            Some(None)
+        } else {
+            Some(Some(LineRange {
+                start,
+                end: start + lines - 1,
+            }))
+        }
+    };
+    Some((parse_side(old_part)?, parse_side(new_part)?))
+}
+
+fn parse_review_guide_change(name_only: &str, patch: &str) -> ReviewGuideChange {
+    let mut hunks: HashMap<String, FileHunks> = HashMap::new();
+    let mut old_path: Option<String> = None;
+    let mut current_path: Option<String> = None;
+    let mut in_hunks = false;
+    for line in patch.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with("diff --git ") {
+            old_path = None;
+            current_path = None;
+            in_hunks = false;
+        } else if !in_hunks && line.starts_with("--- ") {
+            old_path = header_path(line, "a/");
+        } else if !in_hunks && line.starts_with("+++ ") {
+            let path = header_path(line, "b/").or_else(|| old_path.clone());
+            if let Some(p) = path {
+                hunks.entry(p.clone()).or_default();
+                current_path = Some(p);
+            }
+        } else if let Some(ref p) = current_path {
+            if let Some((removed, added)) = parse_hunk_header(line) {
+                in_hunks = true;
+                let entry = hunks.entry(p.clone()).or_default();
+                if let Some(r) = removed {
+                    entry.old.push(r);
+                }
+                if let Some(a) = added {
+                    entry.new.push(a);
+                }
+            }
+        }
+    }
+    let files = name_only
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    ReviewGuideChange { files, hunks }
+}
+
+fn clamp_excerpt(excerpt: &Value, change: &ReviewGuideChange) -> Vec<Value> {
+    let Some(path) = excerpt.get("path").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let side = if excerpt.get("side").and_then(Value::as_str) == Some("old") {
+        "old"
+    } else {
+        "new"
+    };
+    let raw_start = excerpt.get("start").and_then(Value::as_i64).unwrap_or(1);
+    let raw_end = excerpt
+        .get("end")
+        .and_then(Value::as_i64)
+        .unwrap_or(raw_start);
+    let start = raw_start.min(raw_end);
+    let end = raw_start.max(raw_end);
+    let caption = excerpt.get("caption").and_then(Value::as_str).unwrap_or("");
+    let Some(file_hunks) = change.hunks.get(path) else {
+        return Vec::new();
+    };
+    let list = if side == "old" {
+        &file_hunks.old
+    } else {
+        &file_hunks.new
+    };
+    list.iter()
+        .filter(|h| h.start <= end && start <= h.end)
+        .enumerate()
+        .map(|(idx, h)| {
+            json!({
+                "path": path,
+                "side": side,
+                "start": start.max(h.start),
+                "end": end.min(h.end),
+                "caption": if idx == 0 { caption } else { "" },
+            })
+        })
+        .collect()
+}
+
+fn merge_excerpts(excerpts: Vec<Value>) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::new();
+    for excerpt in excerpts {
+        let e_path = excerpt.get("path").and_then(Value::as_str).unwrap_or("");
+        let e_side = excerpt.get("side").and_then(Value::as_str).unwrap_or("new");
+        let e_start = excerpt.get("start").and_then(Value::as_i64).unwrap_or(1);
+        let e_end = excerpt
+            .get("end")
+            .and_then(Value::as_i64)
+            .unwrap_or(e_start);
+        let e_caption = excerpt.get("caption").and_then(Value::as_str).unwrap_or("");
+        let touches = |other: &Value| {
+            other.get("path").and_then(Value::as_str) == Some(e_path)
+                && other.get("side").and_then(Value::as_str) == Some(e_side)
+                && other.get("start").and_then(Value::as_i64).unwrap_or(1) <= e_end + 1
+                && e_start <= other.get("end").and_then(Value::as_i64).unwrap_or(1) + 1
+        };
+        let matching_indices: Vec<usize> = merged
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| touches(o))
+            .map(|(i, _)| i)
+            .collect();
+        if matching_indices.is_empty() {
+            merged.push(excerpt);
+            continue;
+        }
+        let first_idx = matching_indices[0];
+        let mut start = e_start;
+        let mut end = e_end;
+        let mut caption: Option<String> = None;
+        for &idx in &matching_indices {
+            let other = &merged[idx];
+            start = start.min(other.get("start").and_then(Value::as_i64).unwrap_or(start));
+            end = end.max(other.get("end").and_then(Value::as_i64).unwrap_or(end));
+            if caption.is_none() {
+                if let Some(c) = other
+                    .get("caption")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    caption = Some(c.to_owned());
+                }
+            }
+        }
+        let combined = json!({
+            "path": e_path,
+            "side": e_side,
+            "start": start,
+            "end": end,
+            "caption": caption.unwrap_or_else(|| e_caption.to_owned()),
+        });
+        let mut next = Vec::with_capacity(merged.len());
+        for (i, other) in merged.into_iter().enumerate() {
+            if i == first_idx {
+                next.push(combined.clone());
+            } else if !matching_indices.contains(&i) {
+                next.push(other);
+            }
+        }
+        merged = next;
+    }
+    for ex in &mut merged {
+        let start = ex.get("start").and_then(Value::as_i64).unwrap_or(1);
+        let end = ex.get("end").and_then(Value::as_i64).unwrap_or(start);
+        ex["end"] = json!(end.min(start + MAX_EXCERPT_LINES - 1));
+    }
+    merged
+}
+
+fn normalize_review_guide(generated: &Value, change: &ReviewGuideChange) -> Value {
+    let changed: std::collections::HashSet<&str> =
+        change.files.iter().map(String::as_str).collect();
+    let non_empty = |s: &str| !s.trim().is_empty();
+    let raw_stops = generated
+        .get("stops")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut shaped: Vec<Value> = Vec::new();
+    for stop in raw_stops {
+        let title = stop.get("title").and_then(Value::as_str).unwrap_or("");
+        if !non_empty(title) {
+            continue;
+        }
+        let summary = stop.get("summary").and_then(Value::as_str).unwrap_or("");
+        let attention = stop.get("attention").and_then(|att| {
+            let note = att.get("note").and_then(Value::as_str)?;
+            if !non_empty(note) {
+                return None;
+            }
+            let kind = att.get("kind").and_then(Value::as_str)?;
+            Some(json!({ "kind": kind, "note": note }))
+        });
+        let raw_excerpts = stop
+            .get("excerpts")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut clamped = Vec::new();
+        for ex in raw_excerpts {
+            if let Some(p) = ex.get("path").and_then(Value::as_str) {
+                if changed.contains(p) {
+                    clamped.extend(clamp_excerpt(ex, change));
+                }
+            }
+        }
+        let excerpts = merge_excerpts(clamped);
+        let files: Vec<Value> = stop
+            .get("files")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let p = f.get("path").and_then(Value::as_str)?;
+                if !changed.contains(p) {
+                    return None;
+                }
+                match f
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .filter(|n| non_empty(n))
+                {
+                    Some(note) => Some(json!({ "path": p, "note": note })),
+                    None => Some(json!({ "path": p })),
+                }
+            })
+            .collect();
+        let notes: Vec<Value> = stop
+            .get("notes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|n| {
+                let nt = n.get("title").and_then(Value::as_str).unwrap_or("");
+                let np = n.get("path").and_then(Value::as_str).unwrap_or("");
+                let nl = n.get("line").and_then(Value::as_i64).unwrap_or(-1);
+                non_empty(nt)
+                    && excerpts.iter().any(|ex| {
+                        ex.get("path").and_then(Value::as_str) == Some(np)
+                            && ex.get("start").and_then(Value::as_i64).unwrap_or(1) <= nl
+                            && nl <= ex.get("end").and_then(Value::as_i64).unwrap_or(0)
+                    })
+            })
+            .cloned()
+            .collect();
+        let questions: Vec<Value> = stop
+            .get("questions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|q| q.as_str().filter(|s| non_empty(s)).map(|s| json!(s)))
+            .collect();
+        shaped.push(json!({
+            "title": title,
+            "summary": summary,
+            "attention": attention,
+            "excerpts": excerpts,
+            "files": files,
+            "notes": notes,
+            "questions": questions,
+        }));
+    }
+
+    let mut placed: std::collections::HashSet<String> = shaped
+        .iter()
+        .flat_map(|stop| {
+            stop["excerpts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|ex| ex.get("path").and_then(Value::as_str).map(str::to_owned))
+        })
+        .collect();
+    let mut stops = Vec::with_capacity(shaped.len() + 1);
+    for mut stop in shaped {
+        let filtered: Vec<Value> = stop["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let p = f.get("path").and_then(Value::as_str)?;
+                if placed.contains(p) {
+                    None
+                } else {
+                    placed.insert(p.to_owned());
+                    Some(f.clone())
+                }
+            })
+            .collect();
+        stop["files"] = json!(filtered);
+        stops.push(stop);
+    }
+    let unplaced: Vec<Value> = change
+        .files
+        .iter()
+        .filter(|p| !placed.contains(p.as_str()))
+        .map(|p| json!({ "path": p }))
+        .collect();
+    if !unplaced.is_empty() {
+        stops.push(json!({
+            "title": "Other files",
+            "summary": "Changed files the tour does not otherwise cover.",
+            "attention": Value::Null,
+            "excerpts": [],
+            "files": unplaced,
+            "notes": [],
+            "questions": [],
+        }));
+    }
+    json!({ "stops": stops })
+}
+
+fn one_line_remark(text: &str) -> String {
+    let mut without_comments = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        without_comments.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    without_comments.push_str(rest);
+    let flat = without_comments
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= SETTLED_REMARK_CHARS {
+        flat
+    } else {
+        let truncated: String = flat.chars().take(SETTLED_REMARK_CHARS).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn settled_review_summary(activity: &Value) -> String {
+    activity
+        .get("reviewThreads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| {
+            let resolved = thread.get("isResolved").and_then(Value::as_bool) == Some(true);
+            let outdated = thread.get("isOutdated").and_then(Value::as_bool) == Some(true);
+            if !resolved && !outdated {
+                return None;
+            }
+            let opener = thread.get("comments").and_then(Value::as_array)?.first()?;
+            let who = opener
+                .get("author")
+                .and_then(|a| a.get("login"))
+                .and_then(Value::as_str)
+                .unwrap_or("ghost");
+            let state = if resolved { "resolved" } else { "outdated" };
+            let path = thread.get("path").and_then(Value::as_str).unwrap_or("");
+            let body = opener.get("body").and_then(Value::as_str).unwrap_or("");
+            Some(format!(
+                "- {path} ({state}, {who}): {}",
+                one_line_remark(body)
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn git_cmd(cwd: &str, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("git failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("git {} failed", args.join(" "))
+        } else {
+            msg.to_owned()
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn is_commit_hash(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_remote_name(workspace_root: &str, repository: &str) -> Result<String, String> {
+    let raw = git_cmd(workspace_root, &["remote"])?;
+    let mut names: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Some(pos) = names.iter().position(|n| n == "origin") {
+        let origin = names.remove(pos);
+        names.insert(0, origin);
+    }
+    for name in names {
+        if let Ok(url) = git_cmd(workspace_root, &["remote", "get-url", "--", &name]) {
+            if let Some(id) = crate::forge::parse_remote_url(url.trim()) {
+                if id.repository.eq_ignore_ascii_case(repository) {
+                    return Ok(name);
+                }
+            }
+        }
+    }
+    Err("This project's checkout no longer has a remote for the pull request's repository.".into())
+}
+
+fn checkout_review_guide(
+    t3_home: &std::path::Path,
+    workspace_root: &str,
+    repository: &str,
+    base_branch: &str,
+    number: u64,
+    head_sha: &str,
+    head_branch: &str,
+    run_id: &str,
+) -> Result<(WorktreeGuard, String), String> {
+    let remote_name = resolve_remote_name(workspace_root, repository)?;
+    let remote_name = remote_name.as_str();
+    if base_branch.starts_with('+')
+        || base_branch.contains(':')
+        || git_cmd(
+            workspace_root,
+            &["check-ref-format", "--branch", base_branch],
+        )
+        .is_err()
+    {
+        return Err("The pull request's base branch name is not one git can fetch.".into());
+    }
+    let sha = head_sha.to_lowercase();
+    if !is_commit_hash(&sha) {
+        return Err(format!(
+            "The host reported a head for #{number} that is not a commit hash."
+        ));
+    }
+    let base_ref = format!("refs/t3/review-guide/{run_id}/base");
+    let worktree_dir = t3_home
+        .join("worktrees")
+        .join(format!("review-guide-{run_id}"));
+    let worktree_path = worktree_dir.join("checkout");
+    let guard = WorktreeGuard {
+        workspace_root: workspace_root.to_owned(),
+        worktree_dir: worktree_dir.clone(),
+        worktree_path: worktree_path.clone(),
+        base_ref: base_ref.clone(),
+    };
+    let fetch_base = format!("+refs/heads/{base_branch}:{base_ref}");
+    git_cmd(
+        workspace_root,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            remote_name,
+            &fetch_base,
+        ],
+    )?;
+    let base_tip = git_cmd(workspace_root, &["rev-parse", "--verify", &base_ref])?
+        .trim()
+        .to_owned();
+    let resolve_local = || -> Result<String, String> {
+        let resolved = git_cmd(
+            workspace_root,
+            &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+        )?
+        .trim()
+        .to_lowercase();
+        if resolved.starts_with(&sha) {
+            Ok(resolved)
+        } else {
+            Err(format!(
+                "{sha} names {resolved} here, a branch or tag rather than the commit."
+            ))
+        }
+    };
+    let resolved_head = if let Ok(h) = resolve_local() {
+        h
+    } else {
+        let mut candidates = Vec::new();
+        if sha.len() == 40 || sha.len() == 64 {
+            candidates.push(sha.clone());
+        }
+        let branch_ref = format!("refs/heads/{head_branch}");
+        if git_cmd(workspace_root, &["check-ref-format", &branch_ref]).is_ok() {
+            candidates.push(branch_ref);
+        }
+        candidates.push(format!("refs/pull/{number}/head"));
+        let mut found = None;
+        let mut last_err = String::new();
+        for refspec in candidates {
+            if let Err(err) = git_cmd(
+                workspace_root,
+                &["fetch", "--quiet", "--no-tags", "--", remote_name, &refspec],
+            ) {
+                last_err = err;
+                continue;
+            }
+            match resolve_local() {
+                Ok(h) => {
+                    found = Some(h);
+                    break;
+                }
+                Err(err) => last_err = err,
+            }
+        }
+        found.ok_or_else(|| format!("Could not find head {sha} of #{number}. {last_err}"))?
+    };
+    std::fs::create_dir_all(&worktree_dir).map_err(|e| e.to_string())?;
+    let wt_str = worktree_path.to_string_lossy().into_owned();
+    git_cmd(
+        workspace_root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            "--quiet",
+            &wt_str,
+            &resolved_head,
+        ],
+    )?;
+    let merge_base = git_cmd(&wt_str, &["merge-base", &base_tip, "HEAD"])?
+        .trim()
+        .to_owned();
+    Ok((guard, merge_base))
+}
+
+fn read_review_guide_change(cwd: &str, base_commit: &str) -> Result<ReviewGuideChange, String> {
+    let range = format!("{base_commit}...HEAD");
+    let name_only = git_cmd(
+        cwd,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-abbrev",
+            "--name-only",
+            "-z",
+            &range,
+        ],
+    )?;
+    let patch = git_cmd(
+        cwd,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &range,
+        ],
+    )?;
+    Ok(parse_review_guide_change(&name_only, &patch))
+}
+
+pub fn generate_review_guide_rpc(
+    state: &std::sync::Arc<AppState>,
+    payload: &Value,
+) -> Result<Value, String> {
+    generate_review_guide_impl(state.as_ref(), Some(std::sync::Arc::clone(state)), payload)
+}
+
 fn generate_review_guide(state: &AppState, payload: &Value) -> Result<Value, String> {
-    let enabled = state
-        .settings
-        .current()
+    generate_review_guide_impl(state, None, payload)
+}
+
+fn generate_review_guide_impl(
+    state: &AppState,
+    state_arc: Option<std::sync::Arc<AppState>>,
+    payload: &Value,
+) -> Result<Value, String> {
+    let settings = state.settings.current();
+    let enabled = settings
         .get("reviewGuidesEnabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -1064,94 +1756,239 @@ fn generate_review_guide(state: &AppState, payload: &Value) -> Result<Value, Str
         );
     }
     let (project, repository, number) = require_ref(state, payload)?;
+    if !project
+        .identity
+        .repository
+        .eq_ignore_ascii_case(&repository)
+    {
+        return Err(
+            "Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository."
+                .into(),
+        );
+    }
     let detail = detail(state, payload)?;
     let head = detail
         .get("headSha")
         .and_then(Value::as_str)
         .ok_or_else(|| "This host did not report the pull request's head commit.".to_string())?
         .to_string();
+    let stored = state
+        .db
+        .review_guide(&project.identity.host, &repository, number as i64);
     let key = format!("{}/{repository}#{number}", project.identity.host);
+    let started_at = now_iso();
+    let running = json!({ "_tag": "Running", "headSha": head, "startedAt": started_at });
     {
         let mut runs = GUIDE_RUNS.lock().unwrap();
         let map = runs.get_or_insert_with(HashMap::new);
-        map.insert(
-            key.clone(),
-            json!({ "_tag": "Running", "headSha": head, "startedAt": now_iso() }),
-        );
+        if let Some(existing) = map.get(&key) {
+            if existing.get("_tag").and_then(Value::as_str) == Some("Running")
+                && existing.get("headSha").and_then(Value::as_str) == Some(head.as_str())
+            {
+                return Ok(json!({
+                    "guide": stored,
+                    "run": existing,
+                    "currentHeadSha": head,
+                    "started": false,
+                }));
+            }
+        }
+        map.insert(key.clone(), running.clone());
     }
-    let files = gh_json(&[
-        "api",
-        &format!("repos/{repository}/pulls/{number}/files?per_page=100"),
-    ])
-    .unwrap_or(json!([]));
-    let mut stops = Vec::new();
-    if let Some(items) = files.as_array() {
-        for file in items.iter().take(12) {
-            let path = file
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("file");
-            let patch = file.get("patch").and_then(Value::as_str).unwrap_or("");
-            let start = patch
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("@@ ")
-                        .and_then(|rest| rest.split('+').nth(1))
-                        .and_then(|rest| rest.split([',', ' ']).next())
-                        .and_then(|n| n.parse::<u64>().ok())
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let payload_clone = payload.clone();
+    let host = project.identity.host.clone();
+    let workspace_root = project
+        .project
+        .get("workspaceRoot")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let repo_clone = repository.clone();
+    let project_id = str_field(payload, "projectId").ok().map(str::to_owned);
+    let head_clone = head.clone();
+    let key_clone = key.clone();
+    let started_at_clone = started_at.clone();
+    let instructions = settings
+        .get("reviewGuideInstructions")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let base_branch = detail
+        .get("baseBranch")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_owned();
+    let head_branch = detail
+        .get("headBranch")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let pr_title = detail
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let pr_body = detail
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let selection = crate::text_generation::resolve_review_guide_model_selection(
+        state,
+        &settings,
+        project_id.as_deref(),
+    );
+
+    if let (Some(state_clone), Ok(handle)) = (state_arc, tokio::runtime::Handle::try_current()) {
+        handle.spawn(async move {
+            let result = async {
+                let activity_val = activity(&state_clone, &payload_clone).unwrap_or(json!({}));
+                let stack_val = stack(&state_clone, &payload_clone).ok().and_then(|v| {
+                    if v.is_null() {
+                        None
+                    } else {
+                        Some(v)
+                    }
+                });
+                let (guard, base_commit) = tokio::task::spawn_blocking({
+                    let t3_home = state_clone.t3_home.clone();
+                    let root = workspace_root.clone();
+                    let repo = repo_clone.clone();
+                    let base = base_branch.clone();
+                    let head_b = head_branch.clone();
+                    let head_s = head_clone.clone();
+                    let rid = run_id.clone();
+                    move || {
+                        checkout_review_guide(
+                            &t3_home, &root, &repo, &base, number, &head_s, &head_b, &rid,
+                        )
+                    }
                 })
-                .unwrap_or(1);
-            stops.push(json!({
-                "title": path,
-                "summary": format!(
-                    "{} added, {} removed.",
-                    file.get("additions").and_then(Value::as_u64).unwrap_or(0),
-                    file.get("deletions").and_then(Value::as_u64).unwrap_or(0)
-                ),
-                "attention": null,
-                "excerpts": [{
-                    "path": path,
-                    "side": "new",
-                    "start": start,
-                    "end": start,
-                    "caption": path,
-                }],
-                "files": [{ "path": path }],
-                "notes": [],
-                "questions": [],
-            }));
-        }
+                .await
+                .map_err(|e| e.to_string())??;
+                let wt_str = guard.worktree_path.to_string_lossy().into_owned();
+                let stack_layers = stack_val
+                    .as_ref()
+                    .and_then(|s| s.get("layers"))
+                    .and_then(Value::as_array)
+                    .map(|layers| {
+                        layers
+                            .iter()
+                            .filter_map(|layer| {
+                                let num = layer.get("number").and_then(Value::as_u64)?;
+                                Some(crate::text_generation::ReviewGuideStackLayer {
+                                    number: num,
+                                    title: layer
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    state: layer
+                                        .get("state")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("open")
+                                        .to_owned(),
+                                    head_sha: layer
+                                        .get("headSha")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let prompt = crate::text_generation::build_review_guide_prompt(
+                    &crate::text_generation::ReviewGuidePromptInput {
+                        number,
+                        title: pr_title,
+                        description: pr_body,
+                        base_branch,
+                        base_commit: base_commit.clone(),
+                        settled_review: settled_review_summary(&activity_val),
+                        instructions,
+                        stack: stack_layers,
+                    },
+                );
+                let (generated, chosen_selection) = crate::text_generation::generate_review_guide(
+                    &state_clone,
+                    &selection,
+                    &wt_str,
+                    &prompt,
+                    project_id.as_deref(),
+                )
+                .await?;
+                let change = tokio::task::spawn_blocking(move || {
+                    read_review_guide_change(&wt_str, &base_commit)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                drop(guard);
+                let normalized = normalize_review_guide(&generated, &change);
+                let guide = json!({
+                    "headSha": head_clone,
+                    "generatedAt": now_iso(),
+                    "modelSelection": chosen_selection,
+                    "stops": normalized["stops"],
+                });
+                Ok::<Value, String>(guide)
+            }
+            .await;
+
+            match result {
+                Ok(guide) => {
+                    let owns = {
+                        let runs = GUIDE_RUNS.lock().unwrap();
+                        runs.as_ref()
+                            .and_then(|m| m.get(&key_clone))
+                            .is_some_and(|cur| {
+                                cur.get("_tag").and_then(Value::as_str) == Some("Running")
+                                    && cur.get("startedAt").and_then(Value::as_str)
+                                        == Some(started_at_clone.as_str())
+                            })
+                    };
+                    if owns {
+                        let _ = state_clone.db.put_review_guide(
+                            &host,
+                            &repository,
+                            number as i64,
+                            &guide,
+                        );
+                        let mut runs = GUIDE_RUNS.lock().unwrap();
+                        if let Some(map) = runs.as_mut() {
+                            map.remove(&key_clone);
+                        }
+                        bump_refresh(&state_clone, "mutation", &payload_clone);
+                    }
+                }
+                Err(err) => {
+                    let mut runs = GUIDE_RUNS.lock().unwrap();
+                    if let Some(map) = runs.as_mut() {
+                        let owns = map.get(&key_clone).is_some_and(|cur| {
+                            cur.get("_tag").and_then(Value::as_str) == Some("Running")
+                                && cur.get("startedAt").and_then(Value::as_str)
+                                    == Some(started_at_clone.as_str())
+                        });
+                        if owns {
+                            map.insert(
+                                key_clone.clone(),
+                                json!({
+                                    "_tag": "Failed",
+                                    "headSha": head_clone,
+                                    "failedAt": now_iso(),
+                                    "detail": err,
+                                }),
+                            );
+                        }
+                    }
+                    drop(runs);
+                    bump_refresh(&state_clone, "mutation", &payload_clone);
+                }
+            }
+        });
     }
-    if stops.is_empty() {
-        stops.push(json!({
-            "title": detail.get("title").and_then(Value::as_str).unwrap_or("Change"),
-            "summary": "No file patches were returned for this pull request.",
-            "attention": null,
-            "excerpts": [],
-            "files": [],
-            "notes": [],
-            "questions": [],
-        }));
-    }
-    let guide = json!({
-        "headSha": head,
-        "generatedAt": now_iso(),
-        "modelSelection": { "instanceId": "local", "model": "diff-outline" },
-        "stops": stops,
-    });
-    state
-        .db
-        .put_review_guide(&project.identity.host, &repository, number as i64, &guide)?;
-    {
-        let mut runs = GUIDE_RUNS.lock().unwrap();
-        if let Some(map) = runs.as_mut() {
-            map.remove(&key);
-        }
-    }
-    bump_refresh(state, "mutation", payload);
+
     Ok(json!({
-        "guide": guide,
-        "run": null,
+        "guide": stored,
+        "run": running,
         "currentHeadSha": head,
         "started": true,
     }))
@@ -1854,6 +2691,97 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("Review guides are off"));
+    }
+
+    #[test]
+    fn parse_and_normalize_review_guide_clamps_merges_and_adds_other_files() {
+        let name_only = "src/a.rs\0src/b.rs\0";
+        let patch = "\
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +10,5 @@
++line10
++line11
++line12
++line13
++line14
+@@ -20,0 +30,2 @@
++line30
++line31
+";
+        let change = parse_review_guide_change(name_only, patch);
+        let generated = json!({
+            "stops": [
+                {
+                    "title": "",
+                    "summary": "empty title skipped",
+                    "attention": null,
+                    "excerpts": [],
+                    "files": [],
+                    "notes": [],
+                    "questions": []
+                },
+                {
+                    "title": "Main change",
+                    "summary": "Adds lines.",
+                    "attention": { "kind": "contract", "note": "   " },
+                    "excerpts": [
+                        { "path": "src/a.rs", "side": "new", "start": 8, "end": 12, "caption": "first" },
+                        { "path": "src/a.rs", "side": "new", "start": 13, "end": 18, "caption": "second" },
+                        { "path": "ghost.rs", "side": "new", "start": 1, "end": 5, "caption": "drop" }
+                    ],
+                    "files": [
+                        { "path": "src/a.rs", "note": "already excerpted" },
+                        { "path": "ghost.rs", "note": "not changed" }
+                    ],
+                    "notes": [
+                        { "path": "src/a.rs", "line": 12, "title": "kept", "body": "inside merged" },
+                        { "path": "src/a.rs", "line": 99, "title": "dropped", "body": "outside" }
+                    ],
+                    "questions": ["Why this way?", "   "]
+                }
+            ]
+        });
+        let normalized = normalize_review_guide(&generated, &change);
+        let stops = normalized["stops"].as_array().unwrap();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0]["title"], "Main change");
+        assert!(stops[0]["attention"].is_null());
+        let excerpts = stops[0]["excerpts"].as_array().unwrap();
+        assert_eq!(excerpts.len(), 1);
+        assert_eq!(excerpts[0]["start"], 10);
+        assert_eq!(excerpts[0]["end"], 14);
+        assert_eq!(excerpts[0]["caption"], "first");
+        assert_eq!(stops[0]["files"].as_array().unwrap().len(), 0);
+        assert_eq!(stops[0]["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(stops[0]["questions"], json!(["Why this way?"]));
+        assert_eq!(stops[1]["title"], "Other files");
+        assert_eq!(stops[1]["files"], json!([{ "path": "src/b.rs" }]));
+    }
+
+    #[test]
+    fn settled_review_summary_strips_html_comments_and_ignores_open_threads() {
+        let activity = json!({
+            "reviewThreads": [
+                {
+                    "path": "src/a.rs",
+                    "isResolved": true,
+                    "isOutdated": false,
+                    "comments": [{ "author": { "login": "alice" }, "body": "<!-- hidden -->  Fixed   this." }]
+                },
+                {
+                    "path": "src/b.rs",
+                    "isResolved": false,
+                    "isOutdated": false,
+                    "comments": [{ "author": { "login": "bob" }, "body": "Still open" }]
+                }
+            ]
+        });
+        assert_eq!(
+            settled_review_summary(&activity),
+            "- src/a.rs (resolved, alice): Fixed this."
+        );
     }
 
     #[test]

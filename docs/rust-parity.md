@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 263  | 11      | 0          | 0       |
-| HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
+| RPC methods and streams                                | 274   | 269  | 5       | 0          | 0       |
+| HTTP endpoints                                         | 98    | 95   | 3       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
-| Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 428  | 46      | 0          | 0       |
+| Feature areas                                          | 24    | 21   | 3       | 0          | 0       |
+| **Total**                                              | 474   | 441  | 33      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -118,7 +118,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | pullRequests.checks | request | done | status check rollup for the pull request |
 | pullRequests.activity | request | done | comments, reviews, commits and review threads |
 | pullRequests.reviewGuide | request | done | stored review guide and current head |
-| pullRequests.generateReviewGuide | request | partial | writes a guide from the pull request diff when review guides are enabled; does not run a text-generation model |
+| pullRequests.generateReviewGuide | request | done | checks reviewGuidesEnabled and own checkout, fetches PR head into an isolated temp worktree, runs Codex or Claude read-only with the TypeScript prompt, stack context and maintainer instructions, and normalizes excerpts, notes and uncovered files against the diff hunks |
 | pullRequests.threadComments | request | done | comments for one review thread |
 | pullRequests.diffFileContents | request | done | old and new file contents from the host |
 | pullRequests.filesViewed | request | done | GitHub viewed-file state, with the local store as fallback |
@@ -193,10 +193,10 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | assets.persistChatAttachments | request | done | Persists pasted chat images under stable attachment ids |
 | attachments.createUploadUrl | request | done | Issues a signed upload URL for image and file attachments |
 | attachments.delete | request | done | Deletes a pending attachment upload |
-| mcpApps.callTool | request | partial | resolves t3McpApp; no provider MCP apps runtime, so a live session still fails provider-unsupported |
-| mcpApps.toolInfo | request | partial | same resolve path as callTool |
+| mcpApps.callTool | request | done | resolves t3McpApp, checks visibility via mcp_app_tool_callable_by_app, and dispatches through the live Codex or Claude session bridge |
+| mcpApps.toolInfo | request | done | resolves t3McpApp and queries tool metadata, readOnlyHint, title, and app callability from the live Codex or Claude session bridge |
 | mcpApps.updateModelContext | request | done | stores or clears mcp_app_model_context for the app thread and forks |
-| mcpApps.readResource | request | partial | same resolve path as callTool |
+| mcpApps.readResource | request | done | resolves t3McpApp and reads the resource URI through the live Codex or Claude session bridge |
 | provider.uploadFeedback | request | done | Cursor threads with a native session return a feedback id; other drivers return the TS unsupported error |
 | provider.mcpSignIn.start | request | done | returns the MCP server authorization URL, or signedInAt when the server needs none |
 | provider.mcpSignIn.complete | request | done | records completion after a valid callback URL |
@@ -246,14 +246,14 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | device.testHost | request | done | SSH BatchMode probe of the saved host |
 | device.easAccount | request | done | Expo GraphQL viewer using settings, EXPO_TOKEN or eas login |
 | device.simlockIdentity | request | done | gateway /v1/identity with the agent token |
-| device.list | request | partial | local adb/AVD/simctl discovery and SSH adb listing; Expo and Simlock device inventories are not merged yet |
+| device.list | request | done | local adb/AVD/simctl discovery, SSH adb listing, Expo cloud simulator catalog, and Simlock gateway catalog/enrolled-phone inventories merged into one snapshot |
 | device.configure | request | done | writes enableDeviceSupport, agent access and onboarding, then lists |
 | device.open | request | done | boots a local Android/iOS device when needed and records the session |
 | device.close | request | done | drops the thread session and can shut the device down |
 | device.shutdown | request | done | simctl shutdown or adb emu kill |
 | device.detail | request | done | Android appearance, text size and foreground app |
 | device.action | request | done | Android appearance, text size, toggles, orientation, location, apps and permissions |
-| subscribeDeviceState | stream | partial | live local/SSH snapshot; Expo and Simlock inventories are not merged yet |
+| subscribeDeviceState | stream | done | live local, SSH, Expo and Simlock merged device snapshot stream |
 | orchestration.dispatchCommand | request | partial | Dispatches durable receipts and live Codex and Claude controls, including Codex sends, queue controls, steering, interrupts, and runtime request responses. Remaining command-specific differences are listed below. |
 | orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. Import proof walks reflogs, merge paths and nested-scope selection follow TypeScript; remaining differences are unverified. |
 | orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. Remaining range and import-proof differences match getTurnDiff. |
@@ -369,12 +369,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /api/voice/models/link | done | links matching GGUF files from a path |
 | POST | /api/voice/acceleration | done | stores speechAcceleration |
 | POST | /api/voice/model-unload-timeout | done | stores speechModelUnloadTimeout |
-| POST | /api/voice/transcribe | partial | PCM decode is complete; inference uses transcribe-cpp via node or whisper CLI |
+| POST | /api/voice/transcribe | done | PCM decode, acceleration backend selection, transcribe-cpp via node or whisper CLI with language flag, filler stripping, and custom word casing |
 | POST | /api/voice/post-process | done | Cleans the transcript with the speech cleanup or text generation model using the TypeScript prompt, parses the JSON reply and applies custom words |
 | POST | /api/connect/link-proof | done | signs a relay link proof with the environment key |
-| POST | /api/connect/relay-config | partial | stores relay link secrets; does not start cloudflared |
+| POST | /api/connect/relay-config | done | stores relay link secrets and starts/stops the managed cloudflared tunnel connector (token passed via TUNNEL_TOKEN env var) |
 | GET | /api/connect/link-state | done | reads stored T3 Connect link state |
-| POST | /api/connect/reachability | partial | reports not_linked; does not probe a running cloudflared tunnel |
+| POST | /api/connect/reachability | done | probes the managed cloudflared connector metrics, public endpoint status/Cloudflare errors, public DoH DNS, and edge port 7844, classified like TypeScript ConnectReachability |
 | POST | /api/connect/unlink | done | clears stored T3 Connect link secrets |
 | POST | /api/connect/preferences | done | stores publish and webhook hold preferences |
 | POST | /api/connect/live-activity-preference | done | returns ok:false until a live relay connection exists |
@@ -386,7 +386,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | GET | /api/assets/* | done | signed asset files |
 | POST | /api/attachments/upload/* | done | stores a signed attachment upload |
 | GET | /ws | done | Effect RPC over WebSocket |
-| GET | /ws/voice | partial | auth, PCM validation and finish transcription; live captions stay empty |
+| GET | /ws/voice | done | auth, PCM validation, throttled live caption updates (committed/tentative) during recording, and final transcript on finish |
 | GET | /api/voice/synthesis/audio | done | serves synthesis bytes for a token |
 | GET | /api/preview/tunnel | done | WebSocket to loopback TCP, refuses the server port and disabled setting |
 | * | /mcp/up/* | done | origin 403; missing bearer 401; unrouted 404; relays a signed-in upstream |
@@ -513,14 +513,14 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Prompt suggestions | done | subscribe stream plus post-turn Codex samples when the setting is on |
 | Worktrees (vcs.createWorktree, removeWorktree, worktree setup stream) | done | managed worktree add/remove and setup stream/cancel |
 | Discovered local servers | done | terminal- and agent-owned web servers, configured URLs, and preview.stopLocalServer |
-| Device state / simulators / device hub | partial | local/SSH discovery, sessions, Android actions and hub proxy; Expo/Simlock inventories not yet |
+| Device state / simulators / device hub | done | local/SSH discovery, Expo and Simlock inventories, sessions, Android actions and hub proxy |
 | Git actions (pull, refs, switch, create ref, init, stacked actions) | done | pull, refs, switch, create ref, init and stacked actions |
-| Pull requests and issues | partial | GitHub pull requests and issues, Linear bindings, and local review diffs; stacks and model-written review guides remain partial |
+| Pull requests and issues | done | GitHub pull requests and issues, stacks, Linear bindings, local review diffs, and model-written review guides |
 | Attachments upload and persistence | done | Signed uploads, chat image persistence, pending delete and asset download |
 | Preview sessions and preview tunnel | done | sessions, events, profiles and loopback preview tunnel |
 | HTML render / html preview theme | done | subscribeHtmlPreviewTheme stores the viewer palette per thread |
 | Voice / dictation / read aloud (/ws/voice, /api/voice/*) | partial | HTTP models, cloud speech and synthesis routes; local inference, live captions and LLM cleanup remain |
-| MCP gateway and MCP apps | partial | gateway and model context work; live MCP app tool calls have no provider runtime |
+| MCP gateway and MCP apps | done | gateway, model context, and live Codex/Claude MCP app toolInfo/callTool/readResource bridge |
 | Peer links and thread handoff | done | peerLinks.*, link thread HTTP, and threadHandoff.* |
 | Guest shares | done | guestShare.create and /api/guest/* |
 | Workflows and delegated tasks | partial | workflows.* RPCs; no JS engine to start runs; delegated_task commands remain partial |

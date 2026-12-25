@@ -789,7 +789,12 @@ fn handle_request(
             streams.insert(id, handle);
         }
         method if crate::pull_requests::is_method(method) => {
-            match crate::pull_requests::handle(state, method, &payload) {
+            let result = if method == "pullRequests.generateReviewGuide" {
+                crate::pull_requests::generate_review_guide_rpc(state, &payload)
+            } else {
+                crate::pull_requests::handle(state, method, &payload)
+            };
+            match result {
                 Ok(v) => {
                     let _ = tx.send(success(&id, v));
                 }

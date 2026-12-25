@@ -131,11 +131,116 @@ fn resolve_app(
     Ok((item, server, tool))
 }
 
-fn session_running(
+pub enum McpBridgeRequest {
+    ListTools {
+        server: String,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<Value>, String>>,
+    },
+    CallTool {
+        server: String,
+        tool: String,
+        arguments: Value,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    },
+    ReadResource {
+        server: String,
+        uri: String,
+        reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
+    },
+}
+
+static LIVE_MCP_BRIDGES: std::sync::Mutex<
+    Option<HashMap<String, tokio::sync::mpsc::Sender<McpBridgeRequest>>>,
+> = std::sync::Mutex::new(None);
+
+pub struct McpBridgeGuard {
+    keys: Vec<String>,
+}
+
+impl Drop for McpBridgeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = LIVE_MCP_BRIDGES.lock() {
+            if let Some(map) = guard.as_mut() {
+                for key in &self.keys {
+                    map.remove(key);
+                }
+            }
+        }
+    }
+}
+
+pub fn register_live_mcp_bridge(
+    keys: Vec<String>,
+) -> (
+    McpBridgeGuard,
+    tokio::sync::mpsc::Receiver<McpBridgeRequest>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let mut guard = LIVE_MCP_BRIDGES.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    for key in &keys {
+        if !key.is_empty() {
+            map.insert(key.clone(), tx.clone());
+        }
+    }
+    (McpBridgeGuard { keys }, rx)
+}
+
+fn lookup_live_mcp_bridge(
+    session_id: &str,
+    thread_id: &str,
+) -> Option<tokio::sync::mpsc::Sender<McpBridgeRequest>> {
+    let guard = LIVE_MCP_BRIDGES.lock().unwrap();
+    let map = guard.as_ref()?;
+    map.get(session_id)
+        .or_else(|| map.get(thread_id))
+        .filter(|tx| !tx.is_closed())
+        .cloned()
+}
+
+pub fn mcp_app_tool_callable_by_app(meta: Option<&Value>) -> bool {
+    let visibility = meta
+        .and_then(|m| m.get("ui"))
+        .and_then(|ui| ui.get("visibility"));
+    match visibility.and_then(Value::as_array) {
+        Some(arr) => arr.iter().any(|v| v.as_str() == Some("app")),
+        None => true,
+    }
+}
+
+pub fn claude_mcp_tool_name(server: &str, tool: &str) -> String {
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    format!("mcp__{}__{}", clean(server), clean(tool))
+}
+
+fn tool_read_only_hint(tool: &Value) -> bool {
+    tool.get("annotations")
+        .and_then(|a| a.get("readOnlyHint"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn tool_title(tool: &Value) -> Option<&str> {
+    tool.get("annotations")
+        .and_then(|a| a.get("title"))
+        .and_then(Value::as_str)
+}
+
+fn resolve_session_id(
     state: &AppState,
     thread_id: &str,
     provider_thread_id: &str,
-) -> Result<(), RpcError> {
+) -> Result<String, RpcError> {
     let projection = state
         .db
         .thread_projection(thread_id)
@@ -180,45 +285,128 @@ fn session_running(
     if !live {
         return Err(app_error(thread_id, "session-stopped"));
     }
-    Ok(())
+    Ok(session_id.to_owned())
 }
 
-pub fn app_tool_info(state: &AppState, input: &Value) -> Result<Value, RpcError> {
+async fn bridge_list_tools(
+    bridge: &tokio::sync::mpsc::Sender<McpBridgeRequest>,
+    thread_id: &str,
+    server: &str,
+) -> Result<Vec<Value>, RpcError> {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    bridge
+        .send(McpBridgeRequest::ListTools {
+            server: server.to_owned(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| app_error(thread_id, "session-stopped"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), reply_rx)
+        .await
+        .map_err(|_| app_error(thread_id, "request-failed"))?
+        .map_err(|_| app_error(thread_id, "session-stopped"))?
+        .map_err(|_| app_error(thread_id, "request-failed"))
+}
+
+pub async fn app_tool_info(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
     let name = input.get("name").and_then(Value::as_str).unwrap_or("");
-    let (item, _server, _tool) = resolve_app(state, thread_id, item_id)?;
+    let (item, server, _) = resolve_app(state, thread_id, item_id)?;
     let provider_thread = item
         .get("providerThreadId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    session_running(state, thread_id, provider_thread)?;
-    let _ = name;
-    Err(app_error(thread_id, "provider-unsupported"))
+    let session_id = resolve_session_id(state, thread_id, provider_thread)?;
+    let bridge = lookup_live_mcp_bridge(&session_id, thread_id)
+        .ok_or_else(|| app_error(thread_id, "session-stopped"))?;
+    let tools = bridge_list_tools(&bridge, thread_id, &server).await?;
+    let tool = tools
+        .into_iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name));
+    let callable = tool
+        .as_ref()
+        .is_some_and(|t| mcp_app_tool_callable_by_app(t.get("_meta")));
+    let read_only = tool.as_ref().is_some_and(tool_read_only_hint);
+    let mut out = json!({
+        "callable": callable,
+        "readOnly": read_only,
+    });
+    if let Some(t) = &tool {
+        if let Some(title) = tool_title(t) {
+            out["title"] = json!(title);
+        }
+        out["tool"] = t.clone();
+    }
+    Ok(out)
 }
 
-pub fn app_call_tool(state: &AppState, input: &Value) -> Result<Value, RpcError> {
+pub async fn app_call_tool(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
-    let (item, _, _) = resolve_app(state, thread_id, item_id)?;
+    let name = input.get("name").and_then(Value::as_str).unwrap_or("");
+    let arguments = input.get("arguments").cloned().unwrap_or(json!({}));
+    let (item, server, _) = resolve_app(state, thread_id, item_id)?;
     let provider_thread = item
         .get("providerThreadId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    session_running(state, thread_id, provider_thread)?;
-    Err(app_error(thread_id, "provider-unsupported"))
+    let session_id = resolve_session_id(state, thread_id, provider_thread)?;
+    let bridge = lookup_live_mcp_bridge(&session_id, thread_id)
+        .ok_or_else(|| app_error(thread_id, "session-stopped"))?;
+    let tools = bridge_list_tools(&bridge, thread_id, &server).await?;
+    let tool = tools
+        .into_iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name));
+    if !tool
+        .as_ref()
+        .is_some_and(|t| mcp_app_tool_callable_by_app(t.get("_meta")))
+    {
+        return Err(app_error(thread_id, "tool-not-callable"));
+    }
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    bridge
+        .send(McpBridgeRequest::CallTool {
+            server,
+            tool: name.to_owned(),
+            arguments,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| app_error(thread_id, "session-stopped"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(60), reply_rx)
+        .await
+        .map_err(|_| app_error(thread_id, "request-failed"))?
+        .map_err(|_| app_error(thread_id, "session-stopped"))?
+        .map_err(|_| app_error(thread_id, "request-failed"))
 }
 
-pub fn app_read_resource(state: &AppState, input: &Value) -> Result<Value, RpcError> {
+pub async fn app_read_resource(state: &AppState, input: &Value) -> Result<Value, RpcError> {
     let thread_id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     let item_id = input.get("itemId").and_then(Value::as_str).unwrap_or("");
-    let (item, _, _) = resolve_app(state, thread_id, item_id)?;
+    let uri = input.get("uri").and_then(Value::as_str).unwrap_or("");
+    let (item, server, _) = resolve_app(state, thread_id, item_id)?;
     let provider_thread = item
         .get("providerThreadId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    session_running(state, thread_id, provider_thread)?;
-    Err(app_error(thread_id, "provider-unsupported"))
+    let session_id = resolve_session_id(state, thread_id, provider_thread)?;
+    let bridge = lookup_live_mcp_bridge(&session_id, thread_id)
+        .ok_or_else(|| app_error(thread_id, "session-stopped"))?;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    bridge
+        .send(McpBridgeRequest::ReadResource {
+            server,
+            uri: uri.to_owned(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| app_error(thread_id, "session-stopped"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), reply_rx)
+        .await
+        .map_err(|_| app_error(thread_id, "request-failed"))?
+        .map_err(|_| app_error(thread_id, "session-stopped"))?
+        .map_err(|_| app_error(thread_id, "request-failed"))
 }
 
 fn descends_from(state: &AppState, thread_id: &str, ancestor: &str) -> bool {
@@ -882,8 +1070,8 @@ mod tests {
     use super::*;
     use crate::integrations::{insert_thread, test_state};
 
-    #[test]
-    fn app_request_without_item_is_not_an_app() {
+    #[tokio::test]
+    async fn app_request_without_item_is_not_an_app() {
         let (_home, state) = test_state();
         insert_thread(
             &state,
@@ -900,6 +1088,7 @@ mod tests {
             &state,
             &json!({ "threadId": "thread-m", "itemId": "missing", "name": "x" }),
         )
+        .await
         .unwrap_err();
         match err {
             RpcError::Fail(v) => {
@@ -1037,5 +1226,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored, "hello");
+    }
+
+    #[test]
+    fn mcp_app_tool_visibility_and_claude_name_match_typescript() {
+        assert!(mcp_app_tool_callable_by_app(None));
+        assert!(mcp_app_tool_callable_by_app(Some(&json!({}))));
+        assert!(mcp_app_tool_callable_by_app(Some(&json!({
+            "ui": { "visibility": ["model", "app"] }
+        }))));
+        assert!(!mcp_app_tool_callable_by_app(Some(&json!({
+            "ui": { "visibility": ["model"] }
+        }))));
+        assert_eq!(
+            claude_mcp_tool_name("my.server", "refresh.weather"),
+            "mcp__my_server__refresh_weather"
+        );
+    }
+
+    #[test]
+    fn live_mcp_bridge_registers_and_unregisters_on_drop() {
+        let (guard, _rx) = register_live_mcp_bridge(vec!["sess-test-1".into()]);
+        assert!(lookup_live_mcp_bridge("sess-test-1", "other").is_some());
+        drop(guard);
+        assert!(lookup_live_mcp_bridge("sess-test-1", "other").is_none());
     }
 }
