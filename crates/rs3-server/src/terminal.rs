@@ -25,6 +25,8 @@ pub struct Session {
     pub generation: String,
     pub cols: u16,
     pub rows: u16,
+    pub stop_on_settle: bool,
+    pub has_running_subprocess: bool,
     writer: Option<mpsc::UnboundedSender<Vec<u8>>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -46,11 +48,119 @@ impl Terminals {
     }
 
     pub fn has_active_subprocess(&self, thread_id: &str) -> bool {
-        let map = self.sessions.lock().unwrap();
-        map.values().any(|session| {
-            let s = session.lock().unwrap();
-            s.thread_id == thread_id && s.status == "running"
-        })
+        self.has_active_subprocess_with(thread_id, query_process_parents)
+    }
+
+    pub fn has_active_subprocess_with<F>(&self, thread_id: &str, inspect: F) -> bool
+    where
+        F: FnOnce() -> Option<HashMap<u32, u32>>,
+    {
+        let running: Vec<(Arc<Mutex<Session>>, u32, bool)> = {
+            let map = self.sessions.lock().unwrap();
+            map.values()
+                .filter_map(|session| {
+                    let s = session.lock().unwrap();
+                    if s.thread_id == thread_id && s.status == "running" && !s.stop_on_settle {
+                        s.pid
+                            .map(|pid| (session.clone(), pid, s.has_running_subprocess))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if running.is_empty() {
+            return false;
+        }
+        let Some(parents) = inspect() else {
+            return running.iter().any(|(_, _, last_known)| *last_known);
+        };
+        let mut active = false;
+        for (session, pid, _) in running {
+            let has_child = parents
+                .iter()
+                .any(|(child, ppid)| *ppid == pid && *child != pid);
+            {
+                let mut s = session.lock().unwrap();
+                if s.status == "running" && s.pid == Some(pid) {
+                    s.has_running_subprocess = has_child;
+                }
+            }
+            if has_child {
+                active = true;
+            }
+        }
+        active
+    }
+}
+
+fn query_process_parents() -> Option<HashMap<u32, u32>> {
+    let mut map = HashMap::new();
+    if cfg!(windows) {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(Ok(pid)), Some(Ok(ppid))) = (
+                it.next().map(str::parse::<u32>),
+                it.next().map(str::parse::<u32>),
+            ) {
+                map.insert(pid, ppid);
+            }
+        }
+        (!map.is_empty()).then_some(map)
+    } else if cfg!(target_os = "linux") {
+        let procs = std::fs::read_dir("/proc").ok()?;
+        for p in procs.flatten() {
+            let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(p.path().join("stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit_once(')').map(|r| r.1) else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let state = fields.next();
+            if state == Some("Z") {
+                continue;
+            }
+            if let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) {
+                map.insert(pid, ppid);
+            }
+        }
+        (!map.is_empty()).then_some(map)
+    } else {
+        let output = std::process::Command::new("ps")
+            .args(["-axo", "pid=,ppid="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(Ok(pid)), Some(Ok(ppid))) = (
+                it.next().map(str::parse::<u32>),
+                it.next().map(str::parse::<u32>),
+            ) {
+                map.insert(pid, ppid);
+            }
+        }
+        (!map.is_empty()).then_some(map)
     }
 }
 
@@ -88,7 +198,7 @@ fn summary(s: &Session) -> Value {
         "pid": s.pid,
         "exitCode": s.exit_code,
         "exitSignal": null,
-        "hasRunningSubprocess": s.status == "running",
+        "hasRunningSubprocess": s.has_running_subprocess,
         "label": s.label,
         "updatedAt": s.updated_at,
     })
@@ -147,8 +257,11 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
         return Err("threadId is required".into());
     }
     if let Some(existing) = get(t, payload) {
-        let s = existing.lock().unwrap();
+        let mut s = existing.lock().unwrap();
         if s.status == "running" {
+            if let Some(stop_on_settle) = payload.get("stopOnSettle").and_then(Value::as_bool) {
+                s.stop_on_settle = stop_on_settle;
+            }
             return Ok(snapshot(&s));
         }
     }
@@ -217,6 +330,11 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
         generation: uuid::Uuid::new_v4().to_string(),
         cols,
         rows,
+        stop_on_settle: payload
+            .get("stopOnSettle")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        has_running_subprocess: false,
         writer: Some(in_tx),
         killer: Some(killer),
         master: Some(pair.master),
@@ -307,6 +425,7 @@ pub fn open(t: &Arc<Terminals>, payload: &Value) -> Result<Value, String> {
             }
             s.exit_code = code;
             s.pid = None;
+            s.has_running_subprocess = false;
             s.sequence += 1;
             s.updated_at = now();
             s.sequence
@@ -411,5 +530,88 @@ pub fn close(t: &Terminals, payload: &Value) {
                 .metadata
                 .send(json!({ "type": "remove", "threadId": k.0, "terminalId": k.1 }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_session(
+        thread_id: &str,
+        terminal_id: &str,
+        pid: Option<u32>,
+        stop_on_settle: bool,
+        has_running_subprocess: bool,
+    ) -> Arc<Mutex<Session>> {
+        Arc::new(Mutex::new(Session {
+            thread_id: thread_id.into(),
+            terminal_id: terminal_id.into(),
+            cwd: ".".into(),
+            worktree_path: None,
+            status: "running".into(),
+            pid,
+            history: String::new(),
+            exit_code: None,
+            label: "Terminal".into(),
+            updated_at: now(),
+            sequence: 0,
+            generation: "g".into(),
+            cols: 80,
+            rows: 24,
+            stop_on_settle,
+            has_running_subprocess,
+            writer: None,
+            killer: None,
+            master: None,
+        }))
+    }
+
+    #[test]
+    fn has_active_subprocess_ignores_stop_on_settle_and_idle_shells() {
+        let t = Terminals::new();
+        let stop = fake_session("t1", "stop", Some(100), true, true);
+        let idle = fake_session("t1", "idle", Some(200), false, false);
+        t.sessions
+            .lock()
+            .unwrap()
+            .insert(("t1".into(), "stop".into()), stop);
+        t.sessions
+            .lock()
+            .unwrap()
+            .insert(("t1".into(), "idle".into()), idle.clone());
+
+        let parents = HashMap::from([(101, 100)]);
+        assert!(!t.has_active_subprocess_with("t1", || Some(parents)));
+        assert!(!idle.lock().unwrap().has_running_subprocess);
+        assert_eq!(
+            summary(&idle.lock().unwrap())["hasRunningSubprocess"],
+            false
+        );
+    }
+
+    #[test]
+    fn has_active_subprocess_detects_child_and_falls_back_on_query_failure() {
+        let t = Terminals::new();
+        let s = fake_session("t1", "main", Some(200), false, false);
+        t.sessions
+            .lock()
+            .unwrap()
+            .insert(("t1".into(), "main".into()), s.clone());
+
+        // Child running under shell PID 200.
+        let parents = HashMap::from([(201, 200)]);
+        assert!(t.has_active_subprocess_with("t1", || Some(parents)));
+        assert!(s.lock().unwrap().has_running_subprocess);
+        assert_eq!(summary(&s.lock().unwrap())["hasRunningSubprocess"], true);
+
+        // Query failure falls back to last polled result (true).
+        assert!(t.has_active_subprocess_with("t1", || None));
+
+        // Subsequent successful query with no child clears the flag.
+        let empty = HashMap::from([(1, 0)]);
+        assert!(!t.has_active_subprocess_with("t1", || Some(empty)));
+        assert!(!s.lock().unwrap().has_running_subprocess);
+        assert!(!t.has_active_subprocess_with("t1", || None));
     }
 }
