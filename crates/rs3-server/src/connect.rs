@@ -138,6 +138,7 @@ pub fn link_state(state: &AppState) -> Value {
 }
 
 pub fn unlink(state: &AppState) -> Value {
+    stop_managed_connector();
     for name in [
         CLOUD_LINKED_USER_ID,
         RELAY_URL_SECRET,
@@ -185,26 +186,513 @@ pub fn update_live_activity_preference(state: &AppState) -> Value {
     json!({ "ok": linked && relay && !revoked })
 }
 
+const TUNNEL_EDGE_HOSTS: &[&str] = &["region1.v2.argotunnel.com", "region2.v2.argotunnel.com"];
+const TUNNEL_EDGE_PORT: u16 = 7844;
+const PUBLIC_DNS_OVER_HTTPS: &str = "https://1.1.1.1/dns-query";
+
+struct ManagedConnector {
+    child: std::process::Child,
+    metrics_port: Option<u16>,
+    hostname: Option<String>,
+}
+
+static MANAGED_CONNECTOR: std::sync::Mutex<Option<ManagedConnector>> = std::sync::Mutex::new(None);
+
+#[derive(Debug, Clone)]
+pub struct ConnectorFacts {
+    pub ready_connections: u64,
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EndpointProbe {
+    Status {
+        status: u16,
+        cloudflare_error: Option<String>,
+    },
+    DnsFailed {
+        exists_publicly: Option<bool>,
+    },
+    Timeout,
+    NetworkError,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReachabilityFacts {
+    pub managed_tunnel_configured: bool,
+    pub connector: Option<ConnectorFacts>,
+    pub endpoint: Option<EndpointProbe>,
+    pub edge_reachable: Option<bool>,
+}
+
+fn stop_managed_connector() {
+    if let Ok(mut guard) = MANAGED_CONNECTOR.lock() {
+        if let Some(mut connector) = guard.take() {
+            let _ = connector.child.kill();
+            let _ = connector.child.wait();
+        }
+    }
+}
+
+fn start_managed_connector(state: &AppState, runtime: &Value) -> Result<Value, String> {
+    let resolved = crate::cloud::resolve(&state.t3_home);
+    let binary = resolved
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "cloudflared is not installed on this machine.".to_string())?;
+    let token = runtime
+        .get("tunnelToken")
+        .or_else(|| runtime.get("token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "The managed tunnel configuration is missing a tunnel token.".to_string())?;
+    let hostname = runtime
+        .get("hostname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let metrics_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port());
+    stop_managed_connector();
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("tunnel").arg("--no-autoupdate");
+    if let Some(port) = metrics_port {
+        cmd.args(["--metrics", &format!("127.0.0.1:{port}")]);
+    }
+    cmd.arg("run")
+        .env("TUNNEL_TOKEN", token)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start cloudflared: {e}"))?;
+    let pid = child.id();
+    let mut guard = MANAGED_CONNECTOR.lock().unwrap();
+    *guard = Some(ManagedConnector {
+        child,
+        metrics_port,
+        hostname: hostname.clone(),
+    });
+    Ok(json!({
+        "status": "starting",
+        "pid": pid,
+        "hostname": hostname,
+    }))
+}
+
+fn extract_cloudflare_error(body: &str) -> Option<String> {
+    let lower = body.to_lowercase();
+    for code in ["1033", "1016", "1000", "1001", "1003", "530"] {
+        if lower.contains(&format!("error {code}"))
+            || lower.contains(&format!("error code: {code}"))
+            || lower.contains(&format!("error code {code}"))
+        {
+            return Some(code.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_metrics_ready(ready_status: u16, ready_body: &str, metrics_body: &str) -> ConnectorFacts {
+    let ready_connections = serde_json::from_str::<Value>(ready_body)
+        .ok()
+        .and_then(|v| v.get("readyConnections").and_then(Value::as_u64))
+        .unwrap_or_else(|| if ready_status == 200 { 1 } else { 0 });
+    let protocol = if metrics_body.contains("protocol=\"quic\"")
+        || metrics_body.contains("protocol=quic")
+    {
+        Some("quic".to_owned())
+    } else if metrics_body.contains("protocol=\"http2\"")
+        || metrics_body.contains("protocol=http2")
+    {
+        Some("http2".to_owned())
+    } else {
+        None
+    };
+    ConnectorFacts {
+        ready_connections,
+        protocol,
+    }
+}
+
+pub fn classify_reachability(facts: &ReachabilityFacts, checked_at: &str) -> Value {
+    let fail = |cause: &str, reason: &str, fix: &str, hint: Option<&str>| {
+        json!({
+            "status": "unreachable",
+            "checkedAt": checked_at,
+            "cause": cause,
+            "reason": reason,
+            "hint": hint,
+            "fix": fix,
+        })
+    };
+    let restart = "Restart T3 Code. If it stays, run `t3 connect` again.";
+
+    if !facts.managed_tunnel_configured {
+        return fail(
+            "not_linked",
+            "The server has not set up a T3 Connect tunnel.",
+            "Run `t3 connect`, then restart T3 Code so it applies the link.",
+            None,
+        );
+    }
+    let Some(connector) = &facts.connector else {
+        return fail(
+            "connector_not_running",
+            "The tunnel client (cloudflared) is not running.",
+            "Restart T3 Code. If it stays down, check the server log for relay client errors.",
+            None,
+        );
+    };
+    let status = match &facts.endpoint {
+        Some(EndpointProbe::Status { status, .. }) => Some(*status),
+        _ => None,
+    };
+    if status == Some(200) {
+        return json!({
+            "status": "reachable",
+            "checkedAt": checked_at,
+            "readyConnections": connector.ready_connections,
+            "protocol": connector.protocol,
+        });
+    }
+    let is_dns_failed = matches!(facts.endpoint, Some(EndpointProbe::DnsFailed { .. }));
+    if facts.edge_reachable == Some(false)
+        && status != Some(502)
+        && connector.ready_connections == 0
+        && !is_dns_failed
+    {
+        return fail(
+            "edge_unreachable",
+            &format!("Cloudflare's tunnel port ({TUNNEL_EDGE_PORT}) times out from this machine."),
+            &format!(
+                "Allow outbound TCP and UDP port {TUNNEL_EDGE_PORT}, or turn off the VPN or firewall that blocks it."
+            ),
+            Some("A VPN, proxy, or firewall may block it."),
+        );
+    }
+    if status == Some(502) {
+        return fail(
+            "origin_unreachable",
+            "The tunnel is up, but it cannot reach the T3 server on this machine.",
+            "Restart T3 Code so the tunnel uses the port the server listens on.",
+            None,
+        );
+    }
+    if facts.endpoint.is_none() || connector.ready_connections == 0 {
+        return fail(
+            "connector_not_ready",
+            "cloudflared has not connected to Cloudflare yet.",
+            "Wait a minute. If it stays, check the network and the server log.",
+            None,
+        );
+    }
+    let cf_error = match &facts.endpoint {
+        Some(EndpointProbe::Status {
+            cloudflare_error, ..
+        }) => cloudflare_error.as_deref(),
+        _ => None,
+    };
+    if status == Some(530) && (cf_error.is_none() || cf_error == Some("1033")) {
+        return fail(
+            "no_connector",
+            "Cloudflare has no live connection from this machine for the tunnel.",
+            restart,
+            None,
+        );
+    }
+    if status == Some(530) && cf_error == Some("1016") {
+        return fail(
+            "dns_failed",
+            "The T3 Connect address no longer points to this machine's tunnel (Cloudflare error 1016). T3 Connect may have removed this environment.",
+            "Link this environment again. Turn T3 Connect off and on in Settings > Sharing & access, or run `t3 connect link` and then restart T3 Code.",
+            None,
+        );
+    }
+    if let Some(code) = status {
+        let suffix = cf_error
+            .map(|c| format!(" (Cloudflare error {c})"))
+            .unwrap_or_default();
+        return fail(
+            "unexpected_response",
+            &format!("The T3 Connect address answered with HTTP {code}{suffix}."),
+            restart,
+            None,
+        );
+    }
+    if let Some(EndpointProbe::DnsFailed { exists_publicly }) = &facts.endpoint {
+        return match exists_publicly {
+            Some(true) => fail(
+                "dns_failed",
+                "The T3 Connect address resolves in public DNS, but this network's DNS still has an old cached answer that it does not exist.",
+                "Wait. The cached answer usually clears within about 30 minutes.",
+                None,
+            ),
+            Some(false) => fail(
+                "dns_failed",
+                "The T3 Connect address is missing from public DNS. The relay did not publish it.",
+                restart,
+                None,
+            ),
+            None => fail(
+                "dns_failed",
+                "The T3 Connect address does not resolve from this machine.",
+                "Check the DNS settings on this machine or its VPN.",
+                None,
+            ),
+        };
+    }
+    fail(
+        "timeout",
+        "The T3 Connect address did not answer from this machine.",
+        "Check the network, VPN, or proxy on this machine.",
+        None,
+    )
+}
+
+async fn check_public_dns(client: &reqwest::Client, host: &str) -> Option<bool> {
+    let resp = client
+        .get(PUBLIC_DNS_OVER_HTTPS)
+        .query(&[("name", host), ("type", "A")])
+        .header("accept", "application/dns-json")
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    let json: Value = resp.json().await.ok()?;
+    let status = json.get("Status").and_then(Value::as_u64)?;
+    if status == 0 {
+        Some(
+            json.get("Answer")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()),
+        )
+    } else if status == 3 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+async fn probe_edge_reachable() -> bool {
+    for host in TUNNEL_EDGE_HOSTS {
+        let addr = format!("{host}:{TUNNEL_EDGE_PORT}");
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn probe_connector_facts() -> (Option<ConnectorFacts>, Option<String>) {
+    let (metrics_port, hostname) = {
+        let mut guard = MANAGED_CONNECTOR.lock().unwrap();
+        let Some(connector) = guard.as_mut() else {
+            return (None, None);
+        };
+        if let Ok(Some(_)) = connector.child.try_wait() {
+            *guard = None;
+            return (None, None);
+        }
+        (connector.metrics_port, connector.hostname.clone())
+    };
+    let Some(port) = metrics_port else {
+        return (
+            Some(ConnectorFacts {
+                ready_connections: 0,
+                protocol: None,
+            }),
+            hostname,
+        );
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+    let (ready_status, ready_body) = match client
+        .get(format!("http://127.0.0.1:{port}/ready"))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let st = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            (st, body)
+        }
+        Err(_) => (0, String::new()),
+    };
+    let metrics_body = match client
+        .get(format!("http://127.0.0.1:{port}/metrics"))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.text().await.unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    (
+        Some(parse_metrics_ready(ready_status, &ready_body, &metrics_body)),
+        hostname,
+    )
+}
+
+pub async fn probe_reachability(state: &AppState) -> Value {
+    let checked_at = iso(now_ms());
+    let Some(raw_cfg) = read_secret_string(&state.t3_home, CLOUD_ENDPOINT_RUNTIME_CONFIG) else {
+        return classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: false,
+                connector: None,
+                endpoint: None,
+                edge_reachable: None,
+            },
+            &checked_at,
+        );
+    };
+    let cfg: Value = serde_json::from_str(&raw_cfg).unwrap_or(json!({}));
+    let (connector, live_hostname) = probe_connector_facts().await;
+    if connector.is_none() {
+        return classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: None,
+                endpoint: None,
+                edge_reachable: None,
+            },
+            &checked_at,
+        );
+    }
+    let origin = read_secret_string(&state.t3_home, CLOUD_ENDPOINT_CONFIRMED_ORIGIN)
+        .or_else(|| {
+            live_hostname
+                .or_else(|| cfg.get("hostname").and_then(Value::as_str).map(str::to_owned))
+                .map(|h| {
+                    if h.starts_with("https://") || h.starts_with("http://") {
+                        h
+                    } else {
+                        format!("https://{h}")
+                    }
+                })
+        });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    let endpoint = if let Some(origin) = origin {
+        match client
+            .get(format!("{}/.well-known/t3/environment", origin.trim_end_matches('/')))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let body = if status != 200 {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), resp.text())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Some(EndpointProbe::Status {
+                    status,
+                    cloudflare_error: extract_cloudflare_error(&body),
+                })
+            }
+            Err(err) if err.is_timeout() => Some(EndpointProbe::Timeout),
+            Err(err) => {
+                let msg = err.to_string().to_lowercase();
+                if msg.contains("dns")
+                    || msg.contains("resolve")
+                    || msg.contains("failed to lookup address")
+                {
+                    let host = url::Url::parse(&origin)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned));
+                    let exists = match host {
+                        Some(h) => check_public_dns(&client, &h).await,
+                        None => None,
+                    };
+                    Some(EndpointProbe::DnsFailed {
+                        exists_publicly: exists,
+                    })
+                } else {
+                    Some(EndpointProbe::NetworkError)
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let edge_reachable = if matches!(endpoint, Some(EndpointProbe::Status { status: 200, .. })) {
+        None
+    } else {
+        Some(probe_edge_reachable().await)
+    };
+    classify_reachability(
+        &ReachabilityFacts {
+            managed_tunnel_configured: true,
+            connector,
+            endpoint,
+            edge_reachable,
+        },
+        &checked_at,
+    )
+}
+
 pub fn reachability(state: &AppState) -> Value {
     let checked_at = iso(now_ms());
     if read_secret(&state.t3_home, CLOUD_ENDPOINT_RUNTIME_CONFIG).is_none() {
-        return json!({
-            "status": "unreachable",
-            "checkedAt": checked_at,
-            "cause": "not_linked",
-            "reason": "The server has not set up a T3 Connect tunnel.",
-            "hint": null,
-            "fix": "Run `t3 connect`, then restart T3 Code so it applies the link.",
-        });
+        return classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: false,
+                connector: None,
+                endpoint: None,
+                edge_reachable: None,
+            },
+            &checked_at,
+        );
     }
-    json!({
-        "status": "unreachable",
-        "checkedAt": checked_at,
-        "cause": "connector_not_running",
-        "reason": "The tunnel client (cloudflared) is not running.",
-        "hint": null,
-        "fix": "Restart T3 Code. If it stays down, check the server log for relay client errors.",
-    })
+    let (connector, _) = match MANAGED_CONNECTOR.lock() {
+        Ok(mut guard) => match guard.as_mut() {
+            Some(c) => match c.child.try_wait() {
+                Ok(None) => (
+                    Some(ConnectorFacts {
+                        ready_connections: 0,
+                        protocol: None,
+                    }),
+                    c.hostname.clone(),
+                ),
+                _ => {
+                    *guard = None;
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        },
+        Err(_) => (None, None),
+    };
+    classify_reachability(
+        &ReachabilityFacts {
+            managed_tunnel_configured: true,
+            connector,
+            endpoint: None,
+            edge_reachable: None,
+        },
+        &checked_at,
+    )
 }
 
 pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u16, String)> {
@@ -290,9 +778,11 @@ pub fn apply_relay_config(state: &AppState, payload: &Value) -> Result<Value, (u
                 cloud_user_id.as_bytes(),
             )
             .map_err(|e| (500, e))?;
-            return Err((503, "The managed tunnel could not be started.".into()));
+            let status = start_managed_connector(state, runtime).map_err(|e| (503, e))?;
+            return Ok(json!({ "ok": true, "endpointRuntimeStatus": status }));
         }
     }
+    stop_managed_connector();
     write_secret(
         &state.t3_home,
         CLOUD_LINKED_USER_ID,
@@ -603,4 +1093,139 @@ fn is_secure_relay_url(value: &str) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
         && url.path().chars().all(|c| c == '/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_reachability_matches_typescript_causes() {
+        let now = "2026-12-25T00:00:00.000Z";
+        let not_linked = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: false,
+                connector: None,
+                endpoint: None,
+                edge_reachable: None,
+            },
+            now,
+        );
+        assert_eq!(not_linked["cause"], "not_linked");
+
+        let no_proc = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: None,
+                endpoint: None,
+                edge_reachable: None,
+            },
+            now,
+        );
+        assert_eq!(no_proc["cause"], "connector_not_running");
+
+        let ok = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: Some(ConnectorFacts {
+                    ready_connections: 4,
+                    protocol: Some("quic".into()),
+                }),
+                endpoint: Some(EndpointProbe::Status {
+                    status: 200,
+                    cloudflare_error: None,
+                }),
+                edge_reachable: None,
+            },
+            now,
+        );
+        assert_eq!(ok["status"], "reachable");
+        assert_eq!(ok["readyConnections"], 4);
+        assert_eq!(ok["protocol"], "quic");
+
+        let cf_1033 = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: Some(ConnectorFacts {
+                    ready_connections: 1,
+                    protocol: None,
+                }),
+                endpoint: Some(EndpointProbe::Status {
+                    status: 530,
+                    cloudflare_error: Some("1033".into()),
+                }),
+                edge_reachable: Some(true),
+            },
+            now,
+        );
+        assert_eq!(cf_1033["cause"], "no_connector");
+
+        let cf_1016 = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: Some(ConnectorFacts {
+                    ready_connections: 1,
+                    protocol: None,
+                }),
+                endpoint: Some(EndpointProbe::Status {
+                    status: 530,
+                    cloudflare_error: Some("1016".into()),
+                }),
+                edge_reachable: Some(true),
+            },
+            now,
+        );
+        assert_eq!(cf_1016["cause"], "dns_failed");
+
+        let origin_502 = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: Some(ConnectorFacts {
+                    ready_connections: 2,
+                    protocol: Some("http2".into()),
+                }),
+                endpoint: Some(EndpointProbe::Status {
+                    status: 502,
+                    cloudflare_error: None,
+                }),
+                edge_reachable: Some(false),
+            },
+            now,
+        );
+        assert_eq!(origin_502["cause"], "origin_unreachable");
+
+        let edge_down = classify_reachability(
+            &ReachabilityFacts {
+                managed_tunnel_configured: true,
+                connector: Some(ConnectorFacts {
+                    ready_connections: 0,
+                    protocol: None,
+                }),
+                endpoint: Some(EndpointProbe::Timeout),
+                edge_reachable: Some(false),
+            },
+            now,
+        );
+        assert_eq!(edge_down["cause"], "edge_unreachable");
+    }
+
+    #[test]
+    fn parses_cloudflared_metrics_and_error_codes() {
+        let facts = parse_metrics_ready(
+            200,
+            r#"{"status":200,"readyConnections":4}"#,
+            r#"cloudflared_tunnel_ha_connections{protocol="quic"} 4"#,
+        );
+        assert_eq!(facts.ready_connections, 4);
+        assert_eq!(facts.protocol.as_deref(), Some("quic"));
+        assert_eq!(
+            extract_cloudflare_error("Cloudflare Tunnel error 1033").as_deref(),
+            Some("1033")
+        );
+        assert_eq!(
+            extract_cloudflare_error("Error code: 1016 origin dns").as_deref(),
+            Some("1016")
+        );
+        assert_eq!(extract_cloudflare_error("ok"), None);
+    }
 }

@@ -16,12 +16,12 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 268  | 5       | 0          | 1       |
-| HTTP endpoints                                         | 98    | 94   | 4       | 0          | 0       |
+| HTTP endpoints                                         | 98    | 96   | 2       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
 | Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
-| **Total**                                              | 474   | 432  | 41      | 0          | 1       |
+| **Total**                                              | 474   | 434  | 39      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -372,9 +372,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | POST | /api/voice/transcribe | done | PCM decode, acceleration backend selection, transcribe-cpp via node or whisper CLI with language flag, filler stripping, and custom word casing |
 | POST | /api/voice/post-process | done | Cleans the transcript with the speech cleanup or text generation model using the TypeScript prompt, parses the JSON reply and applies custom words |
 | POST | /api/connect/link-proof | done | signs a relay link proof with the environment key |
-| POST | /api/connect/relay-config | partial | stores relay link secrets; does not start cloudflared |
+| POST | /api/connect/relay-config | done | stores relay link secrets and starts/stops the managed cloudflared tunnel connector (token passed via TUNNEL_TOKEN env var) |
 | GET | /api/connect/link-state | done | reads stored T3 Connect link state |
-| POST | /api/connect/reachability | partial | reports not_linked; does not probe a running cloudflared tunnel |
+| POST | /api/connect/reachability | done | probes the managed cloudflared connector metrics, public endpoint status/Cloudflare errors, public DoH DNS, and edge port 7844, classified like TypeScript ConnectReachability |
 | POST | /api/connect/unlink | done | clears stored T3 Connect link secrets |
 | POST | /api/connect/preferences | done | stores publish and webhook hold preferences |
 | POST | /api/connect/live-activity-preference | done | returns ok:false until a live relay connection exists |
