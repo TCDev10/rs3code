@@ -26,27 +26,95 @@ pub fn list_tools(settings: &Value, providers: &[Value], input: &Value) -> Value
             .pointer(&format!("/projectSettingsOverrides/{id}/mcpServers"))
             .and_then(Value::as_object)
     });
-    let mut servers: Vec<Value> = mcp_servers
-        .iter()
-        .map(|(name, server)| {
+    let thread_mcp_overrides = input
+        .pointer("/overrides/mcpServers")
+        .and_then(Value::as_object);
+    let mut merged_servers: BTreeMap<String, (Value, bool, bool)> = BTreeMap::new();
+    for (name, server) in &mcp_servers {
+        let enabled = server
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        merged_servers.insert(name.clone(), (server.clone(), false, enabled));
+    }
+    if let Some(overrides) = project_overrides {
+        for (name, entry) in overrides {
+            if let Some(transport) = entry.get("transport") {
+                let prev_enabled = merged_servers
+                    .get(name)
+                    .map(|(_, _, enabled)| *enabled)
+                    .unwrap_or(true);
+                let enabled = entry
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(prev_enabled);
+                let mut cfg = entry.clone();
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.insert("transport".into(), transport.clone());
+                    obj.insert("enabled".into(), json!(enabled));
+                }
+                merged_servers.insert(name.clone(), (cfg, true, enabled));
+            } else if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
+                if let Some((_, _, current_enabled)) = merged_servers.get_mut(name) {
+                    *current_enabled = enabled;
+                }
+            }
+        }
+    }
+    let mut servers: Vec<Value> = merged_servers
+        .into_iter()
+        .map(|(name, (server, own, settings_enabled))| {
             let transport = server.get("transport").cloned().unwrap_or(json!({}));
-            let own = project_overrides
-                .map(|o| o.contains_key(name))
-                .unwrap_or(false)
-                && project_overrides
-                    .and_then(|o| o.get(name))
-                    .and_then(|s| s.get("transport"))
-                    .is_some();
+            let enabled = thread_mcp_overrides
+                .and_then(|o| o.get(&name))
+                .and_then(Value::as_bool)
+                .unwrap_or(settings_enabled);
             json!({
                 "name": name,
                 "summary": transport_summary(&transport),
                 "definedBy": if own { "project" } else { "settings" },
-                "settingsEnabled": server.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                "enabled": server.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "settingsEnabled": settings_enabled,
+                "enabled": enabled,
             })
         })
         .collect();
     servers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let mut project_disabled_skills: BTreeMap<String, String> = disabled_skills
+        .iter()
+        .map(|s| (s.to_lowercase(), s.clone()))
+        .collect();
+    if let Some(overrides) = project_id.and_then(|id| {
+        settings
+            .pointer(&format!("/projectSettingsOverrides/{id}/disabledSkills"))
+            .and_then(Value::as_object)
+    }) {
+        for (name, off) in overrides {
+            let key = name.to_lowercase();
+            if off.as_bool() == Some(true) {
+                project_disabled_skills
+                    .entry(key)
+                    .or_insert_with(|| name.clone());
+            } else if off.as_bool() == Some(false) {
+                project_disabled_skills.remove(&key);
+            }
+        }
+    }
+    let mut effective_disabled_skills = project_disabled_skills.clone();
+    if let Some(overrides) = input
+        .pointer("/overrides/skills")
+        .and_then(Value::as_object)
+    {
+        for (name, on) in overrides {
+            let key = name.to_lowercase();
+            if on.as_bool() == Some(false) {
+                effective_disabled_skills
+                    .entry(key)
+                    .or_insert_with(|| name.clone());
+            } else if on.as_bool() == Some(true) {
+                effective_disabled_skills.remove(&key);
+            }
+        }
+    }
     let mut skills: HashMap<String, Value> = HashMap::new();
     for provider in providers {
         let instance = provider
@@ -88,11 +156,11 @@ pub fn list_tools(settings: &Value, providers: &[Value], input: &Value) -> Value
         .into_values()
         .map(|mut skill| {
             let name = skill["name"].as_str().unwrap_or("").to_string();
-            let disabled = disabled_skills
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&name));
-            skill["settingsEnabled"] = json!(!disabled);
-            skill["enabled"] = json!(!disabled);
+            let key = name.to_lowercase();
+            let settings_disabled = project_disabled_skills.contains_key(&key);
+            let effective_disabled = effective_disabled_skills.contains_key(&key);
+            skill["settingsEnabled"] = json!(!settings_disabled);
+            skill["enabled"] = json!(!effective_disabled);
             skill
         })
         .collect();
@@ -526,5 +594,52 @@ mod tests {
         let encoded = serde_json::to_string(&servers).unwrap();
         assert!(!encoded.contains("secret-value"));
         assert!(encoded.contains("${TOKEN}"));
+    }
+
+    #[test]
+    fn lists_project_and_thread_tool_overrides() {
+        let settings = json!({
+            "mcpServers": {
+                "docs": { "enabled": true, "transport": { "type": "stdio", "command": "npx", "args": ["docs"] } }
+            },
+            "disabledSkills": ["Fmt"],
+            "projectSettingsOverrides": {
+                "p1": {
+                    "mcpServers": {
+                        "local": { "enabled": true, "transport": { "type": "http", "url": "https://local.example/mcp" } }
+                    },
+                    "disabledSkills": { "fmt": false, "lint": true }
+                }
+            }
+        });
+        let providers = vec![json!({
+            "instanceId": "codex",
+            "skills": [
+                { "name": "Fmt", "enabled": true },
+                { "name": "Lint", "enabled": true }
+            ]
+        })];
+        let listed = list_tools(
+            &settings,
+            &providers,
+            &json!({
+                "projectId": "p1",
+                "overrides": {
+                    "mcpServers": { "docs": false },
+                    "skills": { "lint": true }
+                }
+            }),
+        );
+        assert_eq!(listed["mcpServers"][0]["name"], "docs");
+        assert_eq!(listed["mcpServers"][0]["settingsEnabled"], true);
+        assert_eq!(listed["mcpServers"][0]["enabled"], false);
+        assert_eq!(listed["mcpServers"][1]["name"], "local");
+        assert_eq!(listed["mcpServers"][1]["definedBy"], "project");
+        assert_eq!(listed["skills"][0]["name"], "Fmt");
+        assert_eq!(listed["skills"][0]["settingsEnabled"], true);
+        assert_eq!(listed["skills"][0]["enabled"], true);
+        assert_eq!(listed["skills"][1]["name"], "Lint");
+        assert_eq!(listed["skills"][1]["settingsEnabled"], false);
+        assert_eq!(listed["skills"][1]["enabled"], true);
     }
 }

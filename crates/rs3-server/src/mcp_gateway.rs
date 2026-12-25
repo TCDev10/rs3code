@@ -499,12 +499,68 @@ pub fn app_update_context(state: &AppState, input: &Value) -> Result<Value, RpcE
 
 fn configured_servers(state: &AppState) -> Vec<(String, Value)> {
     let settings = state.settings.current();
-    let mut out = Vec::new();
+    effective_servers_for_thread(&settings, None)
+}
+
+fn effective_servers_for_thread(settings: &Value, thread: Option<&Value>) -> Vec<(String, Value)> {
+    let mut servers = serde_json::Map::new();
     if let Some(map) = settings.get("mcpServers").and_then(Value::as_object) {
         for (name, cfg) in map {
-            out.push((name.clone(), cfg.clone()));
+            servers.insert(name.clone(), cfg.clone());
         }
     }
+    if let Some(project_id) = thread
+        .and_then(|t| t.get("projectId"))
+        .and_then(Value::as_str)
+    {
+        if let Some(overrides) = settings
+            .pointer(&format!(
+                "/projectSettingsOverrides/{project_id}/mcpServers"
+            ))
+            .and_then(Value::as_object)
+        {
+            for (name, entry) in overrides {
+                if let Some(transport) = entry.get("transport") {
+                    let enabled = entry
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .or_else(|| {
+                            servers
+                                .get(name)
+                                .and_then(|cfg| cfg.get("enabled"))
+                                .and_then(Value::as_bool)
+                        })
+                        .unwrap_or(true);
+                    let mut cfg = entry.clone();
+                    if let Some(obj) = cfg.as_object_mut() {
+                        obj.insert("transport".into(), transport.clone());
+                        obj.insert("enabled".into(), json!(enabled));
+                    }
+                    servers.insert(name.clone(), cfg);
+                } else if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
+                    if let Some(existing) = servers.get_mut(name).and_then(Value::as_object_mut) {
+                        existing.insert("enabled".into(), json!(enabled));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(overrides) = thread
+        .and_then(|t| t.pointer("/toolOverrides/mcpServers"))
+        .and_then(Value::as_object)
+    {
+        for (name, rule) in overrides {
+            if let Some(enabled) = rule.as_bool() {
+                if let Some(existing) = servers.get_mut(name).and_then(Value::as_object_mut) {
+                    existing.insert("enabled".into(), json!(enabled));
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, Value)> = servers
+        .into_iter()
+        .filter(|(_, cfg)| cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -874,7 +930,9 @@ pub fn issue_provider_credential(
             expires_at_ms: now_ms() + 24 * 60 * 60 * 1000,
         },
     );
-    let servers = configured_servers(state)
+    let settings = state.settings.current();
+    let thread = state.db.thread_payload(thread_id);
+    let servers = effective_servers_for_thread(&settings, thread.as_ref())
         .into_iter()
         .filter_map(|(name, cfg)| {
             transport_of(&cfg)
@@ -918,7 +976,9 @@ pub(crate) fn provider_servers(state: &AppState, thread: &str, session: &str) ->
     if !setting_bool(state, "mcpGatewayEnabled") {
         return Vec::new();
     }
-    let names: Vec<_> = configured_servers(state)
+    let settings = state.settings.current();
+    let thread_payload = state.db.thread_payload(thread);
+    let names: Vec<_> = effective_servers_for_thread(&settings, thread_payload.as_ref())
         .into_iter()
         .filter(|(_, config)| transport_of(config)["url"].as_str().is_some())
         .map(|(name, _)| name)
@@ -1250,5 +1310,39 @@ mod tests {
         assert!(lookup_live_mcp_bridge("sess-test-1", "other").is_some());
         drop(guard);
         assert!(lookup_live_mcp_bridge("sess-test-1", "other").is_none());
+    }
+
+    #[test]
+    fn effective_servers_apply_project_and_thread_tool_overrides() {
+        let settings = json!({
+            "mcpServers": {
+                "global-on": { "enabled": true, "transport": { "type": "http", "url": "https://a.example/mcp" } },
+                "global-off": { "enabled": false, "transport": { "type": "http", "url": "https://b.example/mcp" } },
+                "proj-off": { "enabled": true, "transport": { "type": "http", "url": "https://c.example/mcp" } }
+            },
+            "projectSettingsOverrides": {
+                "p1": {
+                    "mcpServers": {
+                        "proj-off": { "enabled": false },
+                        "proj-only": { "enabled": true, "transport": { "type": "http", "url": "https://d.example/mcp" } }
+                    }
+                }
+            }
+        });
+        let thread = json!({
+            "projectId": "p1",
+            "toolOverrides": {
+                "mcpServers": {
+                    "global-on": false,
+                    "global-off": true,
+                    "unknown": true
+                }
+            }
+        });
+        let names: Vec<String> = effective_servers_for_thread(&settings, Some(&thread))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, vec!["global-off", "proj-only"]);
     }
 }

@@ -1489,6 +1489,26 @@ impl Database {
         };
         receipt(&tx, command, kind, id, now, sequence)?;
         tx.commit().map_err(sql)?;
+        if matches!(
+            kind,
+            "thread.snooze"
+                | "thread.unsnooze"
+                | "thread.auto-settle.set"
+                | "thread.pin"
+                | "thread.unpin"
+                | "thread.archive"
+                | "thread.unarchive"
+                | "thread.unsettle"
+                | "thread.pull-request.link"
+                | "thread.pull-request.unlink"
+                | "thread.pull-request-link.sync"
+                | "thread.pull-request.sync"
+                | "thread.pull-request.watch.cancel"
+                | "thread.guest-message.dismiss"
+                | "thread.guest-share.close"
+        ) {
+            crate::orchestration_settlement::wake();
+        }
         Ok(sequence)
     }
 }
