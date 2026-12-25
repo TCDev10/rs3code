@@ -516,16 +516,51 @@ fn update_pr(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String>
                     {
                         return Ok(());
                     }
-                    link["watch"] = if link["endedWatch"].is_object() {
-                        link["endedWatch"].clone()
+                    link["watch"] = if let Some(ended) = link["endedWatch"].as_object() {
+                        let mut next = json!({
+                            "startedAt": now,
+                            "headSha": ended.get("headSha").cloned().unwrap_or(Value::Null),
+                            "failedChecks": ended.get("failedChecks").cloned().unwrap_or_else(|| json!([])),
+                            "passed": ended.get("passed").cloned().unwrap_or_else(|| json!(false)),
+                            "passedChecks": ended.get("passedChecks").cloned().unwrap_or_else(|| json!([])),
+                            "conflicting": ended.get("conflicting").cloned().unwrap_or_else(|| json!(false)),
+                            "awaitingBaseline": ended.get("awaitingBaseline").cloned().unwrap_or_else(|| json!("all")),
+                            "remarksThrough": now,
+                            "remarkIds": [],
+                            "wakes": 0,
+                        });
+                        for field in [
+                            "rebaseRequired",
+                            "owedChecks",
+                            "awaitingApproval",
+                            "approvalAnnounced",
+                            "checksAwaitedSince",
+                        ] {
+                            if let Some(value) = ended.get(field) {
+                                next[field] = value.clone();
+                            }
+                        }
+                        if cmd.get("checksPending").is_none()
+                            && (link["snapshot"]["checksState"] == "pending"
+                                || ended.get("checksPending").and_then(Value::as_bool)
+                                    == Some(true))
+                        {
+                            next["checksPending"] = json!(true);
+                        }
+                        next
                     } else {
-                        json!({
+                        let mut next = json!({
                             "startedAt":now, "headSha":null, "failedChecks":[], "passedChecks":[],
                             "passed":false, "remarksThrough":now, "remarkIds":[], "conflicting":false,
                             "wakes":0, "awaitingBaseline":"all",
-                        })
+                        });
+                        if cmd.get("checksPending").is_none()
+                            && link["snapshot"]["checksState"] == "pending"
+                        {
+                            next["checksPending"] = json!(true);
+                        }
+                        next
                     };
-                    link["watch"]["startedAt"] = now.clone();
                 }
                 if cmd["until"] == "merged" {
                     link["watch"]["until"] = json!("merged");
@@ -1115,6 +1150,18 @@ fn group_wake_time(
     Ok(latest.map(|time| json!(crate::auth::iso(time))))
 }
 
+fn switches_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
+    let empty = serde_json::Map::new();
+    let left = left.and_then(Value::as_object).unwrap_or(&empty);
+    let right = right.and_then(Value::as_object).unwrap_or(&empty);
+    left.len() == right.len() && left.iter().all(|(k, v)| right.get(k) == Some(v))
+}
+
+fn tool_overrides_equal(left: &Value, right: &Value) -> bool {
+    switches_equal(left.get("mcpServers"), right.get("mcpServers"))
+        && switches_equal(left.get("skills"), right.get("skills"))
+}
+
 impl Database {
     pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
         let kind = required(cmd, "type")?;
@@ -1162,7 +1209,8 @@ impl Database {
                 return Err("Thread changed before pull request discovery".into());
             }
         }
-        if (kind == "thread.tool-overrides.set" && cmd["toolOverrides"] != thread["toolOverrides"])
+        if (kind == "thread.tool-overrides.set"
+            && !tool_overrides_equal(&cmd["toolOverrides"], &thread["toolOverrides"]))
             || (matches!(kind, "thread.model-selection.set" | "provider.switch")
                 && cmd["modelSelection"] != thread["modelSelection"])
         {
@@ -1866,5 +1914,90 @@ mod tests {
         assert_eq!(thread["title"], "New");
         assert_eq!(thread["branch"], "topic");
         assert_eq!(thread["updatedAt"], "2026-01-02");
+    }
+
+    #[test]
+    fn rewatch_resets_remarks_and_wakes_while_keeping_baseline() {
+        let db = Database::open_in_memory();
+        let t1 = "2026-01-01T10:00:00.000Z";
+        let t2 = "2026-01-01T11:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t","projectId":"p","title":"Test","providerInstanceId":"codex",
+                "runtimeMode":"full-access","interactionMode":"default","updatedAt":t1,
+                "pullRequests":[{
+                    "host":"github.com","repository":"org/repo","number":1,
+                    "url":"https://github.com/org/repo/pull/1","source":"manual",
+                    "snapshot":{"state":"open","checksState":"pending"},
+                    "endedWatch":{
+                        "startedAt":t1,"headSha":"abc","failedChecks":["lint"],
+                        "passedChecks":["unit"],"passed":false,"conflicting":true,
+                        "rebaseRequired":true,"awaitingBaseline":"all",
+                        "remarksThrough":t1,"remarkIds":["c1"],"wakes":10,
+                        "approvalAnnounced":true
+                    }
+                }]
+            }),
+            "create",
+            t1,
+        )
+        .unwrap();
+        db.thread_command(
+            &json!({
+                "type":"thread.pull-request.watch","commandId":"rewatch","threadId":"t",
+                "host":"github.com","repository":"org/repo","number":1,
+                "watching":true,"until":"merged","expectedEndedWatch":t1
+            }),
+            t2,
+        )
+        .unwrap();
+        let watch = db.thread_payload("t").unwrap()["pullRequests"][0]["watch"].clone();
+        assert_eq!(watch["startedAt"], t2);
+        assert_eq!(watch["headSha"], "abc");
+        assert_eq!(watch["failedChecks"], json!(["lint"]));
+        assert_eq!(watch["passedChecks"], json!(["unit"]));
+        assert_eq!(watch["conflicting"], true);
+        assert_eq!(watch["rebaseRequired"], true);
+        assert_eq!(watch["approvalAnnounced"], true);
+        assert_eq!(watch["checksPending"], true);
+        assert_eq!(watch["remarksThrough"], t2);
+        assert_eq!(watch["remarkIds"], json!([]));
+        assert_eq!(watch["wakes"], 0);
+        assert_eq!(watch["until"], "merged");
+    }
+
+    #[test]
+    fn tool_overrides_noop_is_allowed_while_busy() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t","projectId":"p","title":"Test","providerInstanceId":"codex",
+                "runtimeMode":"full-access","interactionMode":"default","updatedAt":now
+            }),
+            "create",
+            now,
+        )
+        .unwrap();
+        db.add_user_message("t", "m1", &json!({"text":"Hi"}), "msg", "running", now)
+            .unwrap();
+        assert!(db
+            .thread_command(
+                &json!({
+                    "type":"thread.tool-overrides.set","commandId":"noop","threadId":"t",
+                    "toolOverrides":{"mcpServers":{},"skills":{}}
+                }),
+                now,
+            )
+            .is_ok());
+        assert!(db
+            .thread_command(
+                &json!({
+                    "type":"thread.tool-overrides.set","commandId":"change","threadId":"t",
+                    "toolOverrides":{"skills":{"fmt":false}}
+                }),
+                now,
+            )
+            .is_err());
     }
 }
