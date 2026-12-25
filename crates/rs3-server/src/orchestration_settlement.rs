@@ -9,9 +9,150 @@ use std::time::Duration;
 
 static SETTLEMENT_WAKE: LazyLock<Arc<tokio::sync::Notify>> =
     LazyLock::new(|| Arc::new(tokio::sync::Notify::new()));
+static SETTLE_SCRIPT_SLOT: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+static SETTLE_ACTION_RUN_AT: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+const SETTLE_SCRIPT_SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn wake() {
     SETTLEMENT_WAKE.notify_one();
+}
+
+fn settle_script<'a>(settings: &'a Value, project: &'a Value) -> Option<&'a Value> {
+    let id = project["id"].as_str()?;
+    let project_scripts = &project["scripts"];
+    let defaults = &settings["defaultProjectScripts"];
+    let scripts = settings["projectSettingsOverrides"][id]
+        .get("defaultProjectScripts")
+        .or_else(|| {
+            if settings["projectSettingsFolded"] == true {
+                Some(defaults)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            settings["projectScriptOverrides"].get(id).map(|local| {
+                if local.is_null() {
+                    project_scripts
+                } else {
+                    local
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            if project_scripts
+                .as_array()
+                .is_some_and(|scripts| !scripts.is_empty())
+            {
+                project_scripts
+            } else {
+                defaults
+            }
+        });
+    scripts
+        .as_array()?
+        .iter()
+        .find(|script| script["runOnSettle"] == true)
+}
+
+fn settle_script_command(
+    thread: &Value,
+    parent: Option<&Value>,
+    settings: &Value,
+    project: &Value,
+) -> Option<(String, String)> {
+    if thread["deletedAt"].is_string()
+        || thread["settledOverride"].as_str() != Some("settled")
+        || !thread["linkOrigin"].is_null()
+        || !thread["delegatedFrom"].is_null()
+        || thread["runtimeMode"] == "read-only"
+    {
+        return None;
+    }
+    let worktree_path = thread["worktreePath"]
+        .as_str()
+        .filter(|path| !path.is_empty())?;
+    // The parent's worktree belongs to the parent; shared-worktree children skip duplicate cleanup.
+    if parent.and_then(|p| p["worktreePath"].as_str()) == Some(worktree_path) {
+        return None;
+    }
+    let script = settle_script(settings, project)?;
+    let command = script["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())?;
+    Some((worktree_path.to_owned(), command.to_owned()))
+}
+
+fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: String) {
+    {
+        let mut ran = SETTLE_ACTION_RUN_AT.lock().unwrap();
+        if ran.get(&thread_id).map(String::as_str) == Some(settled_at.as_str()) {
+            return;
+        }
+        ran.insert(thread_id.clone(), settled_at.clone());
+    }
+    tokio::spawn(async move {
+        let _permit = match SETTLE_SCRIPT_SLOT.acquire().await {
+            Ok(permit) => permit,
+            Err(_) => return,
+        };
+        let Some(thread) = state.db.thread_payload(&thread_id) else {
+            return;
+        };
+        if thread["settledAt"].as_str() != Some(settled_at.as_str()) {
+            return;
+        }
+        let parent = thread
+            .pointer("/lineage/parentThreadId")
+            .and_then(Value::as_str)
+            .and_then(|parent_id| state.db.thread_payload(parent_id));
+        let Some(project_id) = thread["projectId"].as_str() else {
+            return;
+        };
+        let Some(project) = state.db.project(project_id) else {
+            return;
+        };
+        let settings = state.settings.current();
+        let Some((cwd, cmd_text)) =
+            settle_script_command(&thread, parent.as_ref(), &settings, &project)
+        else {
+            return;
+        };
+        let mut child = if cfg!(windows) {
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &cmd_text])
+                .current_dir(&cwd);
+            cmd
+        } else {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-lc", &cmd_text]).current_dir(&cwd);
+            cmd
+        };
+        if let Ok(mut spawned) = child
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .spawn()
+        {
+            let _ = tokio::time::timeout(SETTLE_SCRIPT_SLOT_TIMEOUT, spawned.wait()).await;
+        }
+    });
+}
+
+fn on_thread_settled(state: &Arc<AppState>, thread_id: &str) {
+    state.terminals.close_on_settle(thread_id);
+    if let Some(settled_at) = state
+        .db
+        .thread_payload(thread_id)
+        .filter(|t| t["deletedAt"].is_null() && t["settledOverride"] == "settled")
+        .and_then(|t| t["settledAt"].as_str().map(str::to_owned))
+    {
+        spawn_settle_script(Arc::clone(state), thread_id.to_owned(), settled_at);
+    }
 }
 
 fn setting<'a>(settings: &'a Value, thread: &Value, key: &str) -> &'a Value {
@@ -591,8 +732,12 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
                 continue;
             }
             let command = delegated_settlement_command(thread);
-            let _ = tokio::runtime::Handle::current()
-                .block_on(crate::threads::dispatch_command(state, &command));
+            if tokio::runtime::Handle::current()
+                .block_on(crate::threads::dispatch_command(state, &command))
+                .is_ok()
+            {
+                on_thread_settled(state, id);
+            }
             continue;
         }
         if !auto_enabled {
@@ -625,8 +770,12 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
         let command = json!({"type":"thread.auto-settle","threadId":id,
             "commandId":format!("rs3:settle:{}",uuid::Uuid::new_v4()),
             "snapshotAt":thread["updatedAt"],"settledAt":crate::auth::iso(activity)});
-        let _ = tokio::runtime::Handle::current()
-            .block_on(crate::threads::dispatch_command(state, &command));
+        if tokio::runtime::Handle::current()
+            .block_on(crate::threads::dispatch_command(state, &command))
+            .is_ok()
+        {
+            on_thread_settled(state, id);
+        }
     }
     next_deadline_ms(&threads, &settings, now)
 }
@@ -1055,5 +1204,56 @@ mod tests {
         let state = load_subagent_settlement_state_from_conn(&conn, "child-1");
         assert_eq!(state.latest_run_id.as_deref(), Some("r-4"));
         assert_eq!(state.latest_run_status.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn settle_script_respects_project_settings_and_shared_parent_worktree() {
+        let project = json!({
+            "id": "p",
+            "scripts": [{"id": "local", "command": "echo cleanup", "runOnSettle": true}]
+        });
+        let override_empty = json!({
+            "defaultProjectScripts": [{"id": "default", "command": "echo default", "runOnSettle": true}],
+            "projectSettingsOverrides": {"p": {"defaultProjectScripts": []}}
+        });
+        assert!(settle_script(&override_empty, &project).is_none());
+        assert_eq!(settle_script(&json!({}), &project).unwrap()["id"], "local");
+
+        let folded = json!({
+            "projectSettingsFolded": true,
+            "defaultProjectScripts": [{"id": "default", "command": "echo default", "runOnSettle": true}]
+        });
+        assert_eq!(settle_script(&folded, &project).unwrap()["id"], "default");
+
+        let thread = json!({
+            "id": "t1",
+            "projectId": "p",
+            "worktreePath": "/wt/a",
+            "settledOverride": "settled",
+            "settledAt": "2026-01-05T10:00:00Z"
+        });
+        assert_eq!(
+            settle_script_command(&thread, None, &json!({}), &project),
+            Some(("/wt/a".to_string(), "echo cleanup".to_string()))
+        );
+
+        let shared_parent = json!({"id": "parent", "worktreePath": "/wt/a"});
+        assert_eq!(
+            settle_script_command(&thread, Some(&shared_parent), &json!({}), &project),
+            None
+        );
+
+        let other_parent = json!({"id": "parent", "worktreePath": "/wt/other"});
+        assert_eq!(
+            settle_script_command(&thread, Some(&other_parent), &json!({}), &project),
+            Some(("/wt/a".to_string(), "echo cleanup".to_string()))
+        );
+
+        let mut delegated = thread.clone();
+        delegated["delegatedFrom"] = json!({"environmentId": "e", "threadId": "p", "title": "P"});
+        assert_eq!(
+            settle_script_command(&delegated, None, &json!({}), &project),
+            None
+        );
     }
 }
