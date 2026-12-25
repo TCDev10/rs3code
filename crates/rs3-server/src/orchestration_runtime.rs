@@ -440,10 +440,10 @@ pub(crate) fn instance_driver(
     .map_err(sql)
 }
 
-pub(crate) fn detach_replaced_sessions(
+pub(crate) fn plan_replaced_sessions(
     tx: &Connection,
     switch: &SessionSwitch<'_>,
-) -> Result<Option<i64>, String> {
+) -> Result<(SessionTransition, Vec<String>), String> {
     let current_session = tx
         .query_row(
             "SELECT s.provider_session_id, COALESCE(NULLIF(s.driver, ''), NULLIF(s.provider, ''))
@@ -549,6 +549,15 @@ pub(crate) fn detach_replaced_sessions(
         }
         SessionTransition::Reuse | SessionTransition::SwitchModelInSession => Vec::new(),
     };
+
+    Ok((transition, sessions))
+}
+
+pub(crate) fn detach_replaced_sessions(
+    tx: &Connection,
+    switch: &SessionSwitch<'_>,
+) -> Result<Option<i64>, String> {
+    let (_, sessions) = plan_replaced_sessions(tx, switch)?;
 
     let mut latest = None;
     for session in sessions {

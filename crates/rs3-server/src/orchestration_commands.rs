@@ -1185,6 +1185,42 @@ fn load_settings_for_conn(conn: &Connection) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn resolve_switch_drivers_and_keys(
+    tx: &rusqlite::Connection,
+    settings: &Value,
+    current_instance: &str,
+    target_instance: &str,
+) -> Result<
+    (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+    String,
+> {
+    let current_driver =
+        crate::orchestration_runtime::instance_driver_from_settings(settings, current_instance).or(
+            crate::orchestration_runtime::instance_driver(tx, current_instance)?,
+        );
+    let target_driver =
+        crate::orchestration_runtime::instance_driver_from_settings(settings, target_instance).or(
+            crate::orchestration_runtime::instance_driver(tx, target_instance)?,
+        );
+    let current_continuation_key = current_driver.as_deref().map(|driver| {
+        crate::orchestration_runtime::provider_continuation_key(settings, current_instance, driver)
+    });
+    let target_continuation_key = target_driver.as_deref().map(|driver| {
+        crate::orchestration_runtime::provider_continuation_key(settings, target_instance, driver)
+    });
+    Ok((
+        current_driver,
+        target_driver,
+        current_continuation_key,
+        target_continuation_key,
+    ))
+}
+
 impl Database {
     pub fn thread_command(&self, cmd: &Value, now: &str) -> Result<i64, String> {
         self.thread_command_inner(cmd, None, now)
@@ -1251,10 +1287,9 @@ impl Database {
                 return Err("Thread changed before pull request discovery".into());
             }
         }
-        if (kind == "thread.tool-overrides.set"
-            && !tool_overrides_equal(&cmd["toolOverrides"], &thread["toolOverrides"]))
-            || (matches!(kind, "thread.model-selection.set" | "provider.switch")
-                && cmd["modelSelection"] != thread["modelSelection"])
+        let mut loaded_settings: Option<Value> = None;
+        if kind == "thread.tool-overrides.set"
+            && !tool_overrides_equal(&cmd["toolOverrides"], &thread["toolOverrides"])
         {
             let busy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
@@ -1265,6 +1300,73 @@ impl Database {
             ).map_err(sql)?;
             if busy {
                 return Err("Selection can change once the thread's current work finishes".into());
+            }
+        } else if matches!(kind, "thread.model-selection.set" | "provider.switch") {
+            let target_instance = required(&cmd["modelSelection"], "instanceId")?;
+            let current_instance = original["providerInstanceId"].as_str().unwrap_or_default();
+            let instance_changed = original["modelSelection"]["instanceId"]
+                .as_str()
+                .unwrap_or(current_instance)
+                != target_instance;
+            let requires_detach = if instance_changed {
+                true
+            } else {
+                let settings = match settings_override {
+                    Some(settings) => settings,
+                    None => loaded_settings.get_or_insert_with(|| load_settings_for_conn(&tx)),
+                };
+                let (
+                    current_driver,
+                    target_driver,
+                    current_continuation_key,
+                    target_continuation_key,
+                ) = resolve_switch_drivers_and_keys(
+                    &tx,
+                    settings,
+                    current_instance,
+                    target_instance,
+                )?;
+                let (_, release_ids) = crate::orchestration_runtime::plan_replaced_sessions(
+                    &tx,
+                    &crate::orchestration_runtime::SessionSwitch {
+                        thread: id,
+                        current_instance,
+                        target_instance,
+                        active_provider_thread_id: original["activeProviderThreadId"].as_str(),
+                        current_model_selection: &original["modelSelection"],
+                        target_model_selection: &cmd["modelSelection"],
+                        current_runtime_mode: original["runtimeMode"].as_str().unwrap_or_default(),
+                        target_runtime_mode: original["runtimeMode"].as_str().unwrap_or_default(),
+                        current_workspace: original["worktreePath"].as_str().unwrap_or_default(),
+                        target_workspace: original["worktreePath"].as_str().unwrap_or_default(),
+                        current_driver: current_driver.as_deref(),
+                        target_driver: target_driver.as_deref(),
+                        current_continuation_key: current_continuation_key.as_deref(),
+                        target_continuation_key: target_continuation_key.as_deref(),
+                        selection_transition: (current_instance == target_instance).then_some(
+                            crate::orchestration_runtime::SelectionTransition::ApplyOnNextTurn,
+                        ),
+                        reason: "Provider or model selection changed.",
+                        command,
+                        time: now,
+                    },
+                )?;
+                !release_ids.is_empty()
+            };
+            if requires_detach {
+                let busy: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1
+                            AND status IN ('preparing','starting','running','waiting'))",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)?;
+                if busy {
+                    return Err(
+                        "Selection can change once the thread's current work finishes".into(),
+                    );
+                }
             }
         }
         let mut ignored = false;
@@ -1544,42 +1646,12 @@ impl Database {
         )) = target_selection.as_ref()
         {
             let current_instance = original["providerInstanceId"].as_str().unwrap_or_default();
-            let loaded_settings = settings_override
-                .is_none()
-                .then(|| load_settings_for_conn(&tx));
-            let settings = settings_override
-                .or(loaded_settings.as_ref())
-                .unwrap_or(&Value::Null);
-            let current_driver = crate::orchestration_runtime::instance_driver_from_settings(
-                settings,
-                current_instance,
-            )
-            .or(crate::orchestration_runtime::instance_driver(
-                &tx,
-                current_instance,
-            )?);
-            let target_driver = crate::orchestration_runtime::instance_driver_from_settings(
-                settings,
-                target_instance,
-            )
-            .or(crate::orchestration_runtime::instance_driver(
-                &tx,
-                target_instance,
-            )?);
-            let current_continuation_key = current_driver.as_deref().map(|driver| {
-                crate::orchestration_runtime::provider_continuation_key(
-                    settings,
-                    current_instance,
-                    driver,
-                )
-            });
-            let target_continuation_key = target_driver.as_deref().map(|driver| {
-                crate::orchestration_runtime::provider_continuation_key(
-                    settings,
-                    target_instance,
-                    driver,
-                )
-            });
+            let settings = match settings_override {
+                Some(settings) => settings,
+                None => loaded_settings.get_or_insert_with(|| load_settings_for_conn(&tx)),
+            };
+            let (current_driver, target_driver, current_continuation_key, target_continuation_key) =
+                resolve_switch_drivers_and_keys(&tx, settings, current_instance, target_instance)?;
             crate::orchestration_runtime::detach_replaced_sessions(
                 &tx,
                 &crate::orchestration_runtime::SessionSwitch {
@@ -2450,5 +2522,124 @@ mod tests {
         assert_eq!(switch_session_status(&db, "s-peer"), "running");
         assert_eq!(switch_session_status(&db, "s-other"), "running");
         assert_eq!(thread_bindings(&db, "t1"), vec!["s-other", "s-peer"]);
+    }
+
+    #[test]
+    fn model_selection_same_instance_allowed_while_active_or_pending_request() {
+        let db = Database::open_in_memory();
+        let t = "2026-01-01T10:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"codex",
+                "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t
+            }),
+            "create",
+            t,
+        )
+        .unwrap();
+        seed_switch_session(&db, "s1", "t1", "codex", "codex", t);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
+                 VALUES ('r1', 't1', 1, 'codex', 'running', ?1, '{}', 'codex')",
+                [t],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runtime_requests
+                 (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+                 VALUES ('req1', 't1', 'n1', 'approval', 'pending', ?1, '{}')",
+                [t],
+            )
+            .unwrap();
+        }
+
+        let seq = db
+            .thread_command(
+                &json!({
+                    "type":"thread.model-selection.set","commandId":"ms-same","threadId":"t1",
+                    "modelSelection":{"instanceId":"codex","model":"gpt-5.1"}
+                }),
+                t,
+            )
+            .unwrap();
+        assert!(seq > 0);
+        assert_eq!(
+            db.thread_payload("t1").unwrap()["modelSelection"]["model"],
+            "gpt-5.1"
+        );
+        assert_eq!(switch_session_status(&db, "s1"), "running");
+    }
+
+    #[test]
+    fn model_selection_instance_change_rejects_active_run_but_allows_pending_request_alone() {
+        let db = Database::open_in_memory();
+        let t = "2026-01-01T10:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"codex",
+                "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t
+            }),
+            "create",
+            t,
+        )
+        .unwrap();
+        seed_switch_session(&db, "s1", "t1", "codex", "codex", t);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
+                 VALUES ('r1', 't1', 1, 'codex', 'running', ?1, '{}', 'codex')",
+                [t],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runtime_requests
+                 (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+                 VALUES ('req1', 't1', 'n1', 'approval', 'pending', ?1, '{}')",
+                [t],
+            )
+            .unwrap();
+        }
+
+        let err = db
+            .thread_command(
+                &json!({
+                    "type":"thread.model-selection.set","commandId":"ms-diff-busy","threadId":"t1",
+                    "modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-5"}
+                }),
+                t,
+            )
+            .unwrap_err();
+        assert!(err.contains("current work finishes"));
+
+        // Completing the run leaves only the pending runtime request; TS only checks isActiveRun.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE orchestration_v2_projection_runs SET status='completed' WHERE run_id='r1'",
+                [],
+            )
+            .unwrap();
+        }
+        let seq = db
+            .thread_command(
+                &json!({
+                    "type":"provider.switch","commandId":"ms-diff-after","threadId":"t1",
+                    "modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-5"}
+                }),
+                t,
+            )
+            .unwrap();
+        assert!(seq > 0);
+        assert_eq!(
+            db.thread_payload("t1").unwrap()["providerInstanceId"],
+            "claudeAgent"
+        );
     }
 }
