@@ -725,7 +725,337 @@ fn resolve_identity(cwd: &Path) -> Option<Value> {
             identity["origin"] = origin;
         }
     }
-    Some(identity)
+    Some(refine_identity(identity, root))
+}
+
+/// Runs a forge CLI with a timeout. Returns (success, stdout, stderr), or None when it
+/// cannot start or does not finish in time. Output is never logged.
+fn run_cli(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Option<(bool, String, String)> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    };
+    let out = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
+    let err = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+    Some((status.success(), out, err))
+}
+
+fn env_nonempty(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+}
+
+/// Whether a GitHub credential exists for `host`, as the gh login check reads it.
+fn github_knows_host(host: &str, cwd: &Path) -> bool {
+    let host = host.to_lowercase();
+    let dot_com = host == "github.com" || host.ends_with(".ghe.com");
+    if dot_com && (env_nonempty("GH_TOKEN") || env_nonempty("GITHUB_TOKEN")) {
+        return true;
+    }
+    if !dot_com
+        && std::env::var("GH_HOST").is_ok_and(|value| value.trim().to_lowercase() == host)
+        && (env_nonempty("GH_ENTERPRISE_TOKEN") || env_nonempty("GITHUB_ENTERPRISE_TOKEN"))
+    {
+        return true;
+    }
+    let Some((ok, out, _)) = run_cli(
+        &crate::forge::gh_bin(),
+        &["auth", "token", "--hostname", &host],
+        cwd,
+        &[
+            ("GH_DEBUG", ""),
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_ENTERPRISE_TOKEN", ""),
+            ("GITHUB_ENTERPRISE_TOKEN", ""),
+        ],
+        std::time::Duration::from_secs(10),
+    ) else {
+        return false;
+    };
+    ok && !out.trim().is_empty()
+}
+
+/// Whether glab is signed in to `host`.
+fn gitlab_knows_host(host: &str, cwd: &Path) -> bool {
+    let Some((_, out, err)) = run_cli(
+        "glab",
+        &["auth", "status", "--hostname", host],
+        cwd,
+        &[],
+        std::time::Duration::from_secs(10),
+    ) else {
+        return false;
+    };
+    let output = format!("{out}\n{err}").to_lowercase();
+    let host = host.to_lowercase();
+    output.lines().any(|line| {
+        let Some(rest) = line.split("logged in to ").nth(1) else {
+            return false;
+        };
+        let Some(logged_host) = rest.split_whitespace().next() else {
+            return false;
+        };
+        logged_host.trim_end_matches(':') == host && rest.contains(" as ")
+    })
+}
+
+#[derive(Clone)]
+struct ForgejoLogin {
+    url: String,
+    ssh_host: Option<String>,
+    default: bool,
+}
+
+fn forgejo_logins(cwd: &Path) -> Vec<ForgejoLogin> {
+    let mut logins = Vec::new();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    let base = if appdata.is_empty() {
+        Path::new(&home).join("AppData").join("Roaming")
+    } else {
+        Path::new(&appdata).to_owned()
+    };
+    for organization in ["forgejo-cli", "Cyborus"] {
+        let path = base
+            .join(organization)
+            .join("forgejo-cli")
+            .join("data")
+            .join("keys.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(keys) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(hosts) = keys["hosts"].as_object() {
+            let aliases = keys["aliases"].as_object();
+            for host in hosts.keys() {
+                let matching: Vec<String> = aliases
+                    .map(|aliases| {
+                        aliases
+                            .iter()
+                            .filter(|(_, target)| target.as_str() == Some(host.as_str()))
+                            .map(|(alias, _)| alias.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if matching.is_empty() {
+                    logins.push(ForgejoLogin {
+                        url: format!("https://{host}"),
+                        ssh_host: None,
+                        default: false,
+                    });
+                } else {
+                    for alias in matching {
+                        logins.push(ForgejoLogin {
+                            url: format!("https://{host}"),
+                            ssh_host: Some(alias),
+                            default: false,
+                        });
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if let Some((ok, out, _)) = run_cli(
+        "gt",
+        &["auth", "status", "--json", "host,user,active"],
+        cwd,
+        &[],
+        std::time::Duration::from_secs(10),
+    ) {
+        if ok {
+            if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(out.trim()) {
+                for account in accounts {
+                    if let Some(url) = account["host"].as_str() {
+                        logins.push(ForgejoLogin {
+                            url: url.to_owned(),
+                            ssh_host: None,
+                            default: account["active"].as_bool() == Some(true),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    logins
+}
+
+fn forgejo_claim(remote_url: &str, cwd: &Path) -> Option<String> {
+    let remote = parse_git_remote_repository(remote_url)?;
+    let (host, hostname) = parse_git_remote_host(remote_url)?;
+    let ssh = remote.ssh && !has_scheme(remote_url.trim());
+    let path = remote.written_path.clone();
+    let logins = forgejo_logins(cwd);
+    let mut matches: Vec<&ForgejoLogin> = logins
+        .iter()
+        .filter(|login| {
+            let Ok(url) = url::Url::parse(&login.url) else {
+                return false;
+            };
+            let login_hostname = url.host_str().unwrap_or_default().to_lowercase();
+            let login_host = login_hostname.clone()
+                + &url
+                    .port()
+                    .map(|port| format!(":{port}"))
+                    .unwrap_or_default();
+            let login_path = url.path().trim_matches('/').to_lowercase();
+            if ssh {
+                login.ssh_host.as_deref().is_some_and(|alias| {
+                    alias.eq_ignore_ascii_case(&host) || alias.eq_ignore_ascii_case(&hostname)
+                }) || login_hostname == hostname
+            } else {
+                login_host == host
+                    && (login_path.is_empty()
+                        || path == login_path
+                        || path.starts_with(&format!("{login_path}/")))
+            }
+        })
+        .collect();
+    if !ssh && !path.is_empty() && !matches.is_empty() {
+        let depth = |login: &ForgejoLogin| {
+            url::Url::parse(&login.url)
+                .map(|url| url.path().trim_matches('/').len())
+                .unwrap_or(0)
+        };
+        let deepest = matches.iter().map(|login| depth(login)).max().unwrap_or(0);
+        matches.retain(|login| depth(login) == deepest);
+    }
+    let chosen = if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        let urls: std::collections::HashSet<_> =
+            matches.iter().map(|login| login.url.clone()).collect();
+        if !matches.is_empty() && urls.len() == 1 {
+            matches.iter().copied().find(|login| login.default)
+        } else {
+            None
+        }
+    }?;
+    Some(chosen.url.trim_end_matches('/').to_owned())
+}
+
+fn forgejo_web_url(base_url: &str, remote_url: &str) -> Option<String> {
+    let remote = parse_git_remote_repository(remote_url)?;
+    let base = base_url.trim_end_matches('/');
+    let base_path = url::Url::parse(base)
+        .ok()
+        .map(|url| url.path().trim_matches('/').to_owned())
+        .unwrap_or_default();
+    let ssh = remote.ssh && !has_scheme(remote_url.trim());
+    let path = if !ssh
+        && !base_path.is_empty()
+        && remote
+            .written_path
+            .starts_with(&format!("{}/", base_path.to_lowercase()))
+    {
+        remote.written_path[base_path.len() + 1..].to_owned()
+    } else {
+        strip_git_suffix(&remote.written_path)
+    };
+    Some(format!("{base}/{path}"))
+}
+
+/// Applies the source control providers' identity refinement, as the TS resolver does.
+fn refine_identity(mut identity: Value, cwd: &Path) -> Value {
+    let Some(remote_url) = identity["locator"]["remoteUrl"].as_str().map(str::to_owned) else {
+        return identity;
+    };
+    let provider = identity["provider"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_owned();
+    if provider == "cursor-origin" {
+        if let Some(path) = repository_path_from_remote_url(&remote_url) {
+            identity["webUrl"] = json!(format!("https://cursor.com/codebase/{path}"));
+        }
+        return identity;
+    }
+    if provider == "forgejo" {
+        if parse_git_remote_repository(&remote_url).is_some() {
+            if let Some((host, _)) = parse_git_remote_host(&remote_url) {
+                let base = if remote_url.trim().to_lowercase().starts_with("http") {
+                    url::Url::parse(remote_url.trim())
+                        .map(|url| url.origin().ascii_serialization())
+                        .unwrap_or_else(|_| format!("https://{host}"))
+                } else {
+                    format!("https://{host}")
+                };
+                if let Some(web) = forgejo_web_url(&base, &remote_url) {
+                    identity["webUrl"] = json!(web);
+                }
+            }
+        }
+        return identity;
+    }
+    if provider != "unknown" {
+        return identity;
+    }
+    let Some((host, _)) = parse_git_remote_host(&remote_url) else {
+        return identity;
+    };
+    if github_knows_host(&host, cwd) {
+        identity["provider"] = json!("github");
+        return identity;
+    }
+    if gitlab_knows_host(&host, cwd) {
+        identity["provider"] = json!("gitlab");
+        return identity;
+    }
+    if let Some(base) = forgejo_claim(&remote_url, cwd) {
+        identity["provider"] = json!("forgejo");
+        if let Some(web) = forgejo_web_url(&base, &remote_url) {
+            identity["webUrl"] = json!(web);
+        }
+    }
+    identity
 }
 
 struct CachedIdentity {
