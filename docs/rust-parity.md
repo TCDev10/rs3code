@@ -19,9 +19,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 9    | 1       | 0          | 0       |
+| Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 427  | 47      | 0          | 0       |
+| **Total**                                              | 474   | 428  | 46      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -493,7 +493,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Claude              | ClaudeDriver      | done        | Runs Claude Code over stream-json: sessions, streaming, approvals, questions, MCP elicitation, resume, interrupt, queueing, steering, attachments, models, skills, usage limits, reset credits and CLI auth. |
 | Cursor | CursorDriver | done | Runs the native SDK worker for sessions and streaming, applies the SDK review and sandbox settings, reports account usage limits, and rewinds native conversation checkpoints. |
 | Fx | FxDriver | done | Probes CLI status and models, runs ACP sessions, streams tools and reasoning, resolves native approvals, and projects subagent tasks and results into child threads. |
-| OpenCode            | OpenCodeDriver    | partial     | probes the CLI or configured server and runs OpenCode HTTP sessions; no permission prompts, questions or live event projection                                                                                                                             |
+| OpenCode | OpenCodeDriver | done | Runs local or configured HTTP sessions, projects v1 and v2 SSE updates, forwards native approvals and questions, and rewinds native conversation history. |
 | Antigravity | AntigravityDriver | done | Runs agy ACP with instance authentication and permission modes. Streams native tool items, resolves approvals and choice prompts, and reads model quota buckets and reset times. |
 | Kiro | KiroDriver | done | Runs Kiro ACP v3 with model, effort and permission modes. Streams native tools, resolves approvals, handles steering and projects subagent child threads. |
 | Pi | PiDriver | done | Streams Pi RPC tool items and extension requests, injects scoped HTTP MCP tools, resumes native sessions and rolls back by forking at the stored prompt boundary. |
