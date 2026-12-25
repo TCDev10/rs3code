@@ -13,11 +13,37 @@ static SETTLE_SCRIPT_SLOT: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
 static SETTLE_ACTION_RUN_AT: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static PENDING_SETTLED: LazyLock<std::sync::Mutex<Vec<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 const SETTLE_SCRIPT_SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn wake() {
     SETTLEMENT_WAKE.notify_one();
+}
+
+pub(crate) fn notify_settled(thread_id: &str) {
+    PENDING_SETTLED.lock().unwrap().push(thread_id.to_owned());
+    wake();
+}
+
+fn drain_pending_settled(state: &Arc<AppState>) {
+    let ids: Vec<String> = {
+        let mut pending = PENDING_SETTLED.lock().unwrap();
+        std::mem::take(&mut *pending)
+    };
+    let mut seen = HashSet::new();
+    for id in ids {
+        if seen.insert(id.clone()) {
+            on_thread_settled(state, &id);
+        }
+    }
+}
+
+fn link_origin_is_fenced(origin: &Value) -> bool {
+    origin.is_object()
+        && origin["access"].as_str() != Some("full-access")
+        && origin["adopted"] != true
 }
 
 fn settle_script<'a>(settings: &'a Value, project: &'a Value) -> Option<&'a Value> {
@@ -36,7 +62,7 @@ fn settle_script<'a>(settings: &'a Value, project: &'a Value) -> Option<&'a Valu
         .or_else(|| {
             settings["projectScriptOverrides"].get(id).map(|local| {
                 if local.is_null() {
-                    project_scripts
+                    defaults
                 } else {
                     local
                 }
@@ -66,9 +92,7 @@ fn settle_script_command(
 ) -> Option<(String, String)> {
     if thread["deletedAt"].is_string()
         || thread["settledOverride"].as_str() != Some("settled")
-        || !thread["linkOrigin"].is_null()
-        || !thread["delegatedFrom"].is_null()
-        || thread["runtimeMode"] == "read-only"
+        || link_origin_is_fenced(&thread["linkOrigin"])
     {
         return None;
     }
@@ -87,6 +111,63 @@ fn settle_script_command(
     Some((worktree_path.to_owned(), command.to_owned()))
 }
 
+fn ensure_pending_settle_scripts_table(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_settle_scripts (
+            thread_id TEXT PRIMARY KEY,
+            settled_at TEXT NOT NULL
+        )",
+    )
+}
+
+pub(crate) fn enqueue_pending_settle_script_tx(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    thread: &Value,
+) {
+    if thread["deletedAt"].is_string() || thread["settledOverride"].as_str() != Some("settled") {
+        return;
+    }
+    let has_worktree = thread["worktreePath"]
+        .as_str()
+        .is_some_and(|path| !path.is_empty());
+    let Some(settled_at) = thread["settledAt"].as_str() else {
+        return;
+    };
+    if !has_worktree {
+        return;
+    }
+    let _ = ensure_pending_settle_scripts_table(conn);
+    let _ = conn.execute(
+        "INSERT INTO pending_settle_scripts (thread_id, settled_at)
+         VALUES (?1, ?2)
+         ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at",
+        rusqlite::params![thread_id, settled_at],
+    );
+}
+
+fn dequeue_pending_settle_script(conn: &rusqlite::Connection, thread_id: &str, settled_at: &str) {
+    let _ = ensure_pending_settle_scripts_table(conn);
+    let _ = conn.execute(
+        "DELETE FROM pending_settle_scripts WHERE thread_id = ?1 AND settled_at = ?2",
+        rusqlite::params![thread_id, settled_at],
+    );
+}
+
+fn load_pending_settle_scripts(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    if ensure_pending_settle_scripts_table(conn).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn
+        .prepare("SELECT thread_id, settled_at FROM pending_settle_scripts ORDER BY settled_at")
+    else {
+        return Vec::new();
+    };
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
 fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: String) {
     {
         let mut ran = SETTLE_ACTION_RUN_AT.lock().unwrap();
@@ -100,10 +181,16 @@ fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: Stri
             Ok(permit) => permit,
             Err(_) => return,
         };
+        let dequeue = |state: &AppState| {
+            let conn = state.db.conn.lock().unwrap();
+            dequeue_pending_settle_script(&conn, &thread_id, &settled_at);
+        };
         let Some(thread) = state.db.thread_payload(&thread_id) else {
+            dequeue(&state);
             return;
         };
         if thread["settledAt"].as_str() != Some(settled_at.as_str()) {
+            dequeue(&state);
             return;
         }
         let parent = thread
@@ -111,17 +198,24 @@ fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: Stri
             .and_then(Value::as_str)
             .and_then(|parent_id| state.db.thread_payload(parent_id));
         let Some(project_id) = thread["projectId"].as_str() else {
+            dequeue(&state);
             return;
         };
         let Some(project) = state.db.project(project_id) else {
+            dequeue(&state);
             return;
         };
         let settings = state.settings.current();
         let Some((cwd, cmd_text)) =
             settle_script_command(&thread, parent.as_ref(), &settings, &project)
         else {
+            dequeue(&state);
             return;
         };
+        if !Path::new(&cwd).exists() {
+            dequeue(&state);
+            return;
+        }
         let mut child = if cfg!(windows) {
             let mut cmd = tokio::process::Command::new("powershell.exe");
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &cmd_text])
@@ -132,13 +226,19 @@ fn spawn_settle_script(state: Arc<AppState>, thread_id: String, settled_at: Stri
             cmd.args(["-lc", &cmd_text]).current_dir(&cwd);
             cmd
         };
-        if let Ok(mut spawned) = child
+        match child
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .stdin(std::process::Stdio::null())
             .spawn()
         {
-            let _ = tokio::time::timeout(SETTLE_SCRIPT_SLOT_TIMEOUT, spawned.wait()).await;
+            Ok(mut spawned) => {
+                dequeue(&state);
+                let _ = tokio::time::timeout(SETTLE_SCRIPT_SLOT_TIMEOUT, spawned.wait()).await;
+            }
+            Err(_) => {
+                dequeue(&state);
+            }
         }
     });
 }
@@ -678,6 +778,13 @@ fn lookup_live_pr(
 }
 
 pub(crate) fn start(state: &Arc<AppState>) {
+    let pending = {
+        let conn = state.db.conn.lock().unwrap();
+        load_pending_settle_scripts(&conn)
+    };
+    for (thread_id, settled_at) in pending {
+        spawn_settle_script(Arc::clone(state), thread_id, settled_at);
+    }
     let weak = Arc::downgrade(state);
     tokio::spawn(async move {
         let mut quiet_open = HashMap::new();
@@ -705,6 +812,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
 }
 
 fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
+    drain_pending_settled(state);
     let settings = state.settings.current();
     let enabled = |settings: &Value| {
         settings["sidebarAutoSettleAfterDays"].is_number()
@@ -1251,9 +1359,71 @@ mod tests {
 
         let mut delegated = thread.clone();
         delegated["delegatedFrom"] = json!({"environmentId": "e", "threadId": "p", "title": "P"});
+        delegated["runtimeMode"] = json!("read-only");
         assert_eq!(
             settle_script_command(&delegated, None, &json!({}), &project),
+            Some(("/wt/a".to_string(), "echo cleanup".to_string()))
+        );
+
+        let legacy_null = json!({
+            "defaultProjectScripts": [{"id": "default", "command": "echo default", "runOnSettle": true}],
+            "projectScriptOverrides": {"p": null}
+        });
+        assert_eq!(
+            settle_script(&legacy_null, &project).unwrap()["id"],
+            "default"
+        );
+
+        let mut fenced_link = thread.clone();
+        fenced_link["linkOrigin"] = json!({"sessionId": "s1", "label": "Peer"});
+        assert_eq!(
+            settle_script_command(&fenced_link, None, &json!({}), &project),
             None
         );
+
+        let mut full_access_link = thread.clone();
+        full_access_link["linkOrigin"] =
+            json!({"sessionId": "s1", "label": "Peer", "access": "full-access"});
+        assert_eq!(
+            settle_script_command(&full_access_link, None, &json!({}), &project),
+            Some(("/wt/a".to_string(), "echo cleanup".to_string()))
+        );
+
+        let mut adopted_link = thread.clone();
+        adopted_link["linkOrigin"] = json!({"sessionId": "s1", "label": "Peer", "adopted": true});
+        assert_eq!(
+            settle_script_command(&adopted_link, None, &json!({}), &project),
+            Some(("/wt/a".to_string(), "echo cleanup".to_string()))
+        );
+    }
+
+    #[test]
+    fn pending_settle_scripts_round_trip_and_match_settled_at() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let thread = json!({
+            "id": "t1",
+            "worktreePath": "/wt/a",
+            "settledOverride": "settled",
+            "settledAt": "2026-01-05T10:00:00Z"
+        });
+        enqueue_pending_settle_script_tx(&conn, "t1", &thread);
+        let mut no_wt = thread.clone();
+        no_wt["worktreePath"] = Value::Null;
+        enqueue_pending_settle_script_tx(&conn, "t2", &no_wt);
+        let mut deleted = thread.clone();
+        deleted["deletedAt"] = json!("2026-01-05T11:00:00Z");
+        enqueue_pending_settle_script_tx(&conn, "t3", &deleted);
+
+        assert_eq!(
+            load_pending_settle_scripts(&conn),
+            vec![("t1".to_string(), "2026-01-05T10:00:00Z".to_string())]
+        );
+
+        // Stale dequeue must leave the newer settlement queued.
+        dequeue_pending_settle_script(&conn, "t1", "2026-01-05T09:00:00Z");
+        assert_eq!(load_pending_settle_scripts(&conn).len(), 1);
+
+        dequeue_pending_settle_script(&conn, "t1", "2026-01-05T10:00:00Z");
+        assert!(load_pending_settle_scripts(&conn).is_empty());
     }
 }

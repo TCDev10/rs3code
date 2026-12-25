@@ -1471,6 +1471,11 @@ impl Database {
                 }
                 _ => thread,
             };
+            if event == "thread.settled" {
+                crate::orchestration_settlement::enqueue_pending_settle_script_tx(
+                    &tx, id, &payload,
+                );
+            }
             Database::append_thread_event(&tx, id, event, command, now, &payload).map_err(sql)?
         } else {
             sequence(&tx).map_err(sql)?
@@ -1489,7 +1494,9 @@ impl Database {
         };
         receipt(&tx, command, kind, id, now, sequence)?;
         tx.commit().map_err(sql)?;
-        if matches!(
+        if matches!(kind, "thread.settle" | "thread.auto-settle") {
+            crate::orchestration_settlement::notify_settled(id);
+        } else if matches!(
             kind,
             "thread.snooze"
                 | "thread.unsnooze"
