@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 266  | 7       | 0          | 1       |
+| RPC methods and streams                                | 274   | 268  | 5       | 0          | 1       |
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 2    | 8       | 0          | 0       |
-| Feature areas                                          | 24    | 20   | 4       | 0          | 0       |
-| **Total**                                              | 474   | 425  | 48      | 0          | 1       |
+| Feature areas                                          | 24    | 21   | 3       | 0          | 0       |
+| **Total**                                              | 474   | 428  | 45      | 0          | 1       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -246,14 +246,14 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | device.testHost | request | done | SSH BatchMode probe of the saved host |
 | device.easAccount | request | done | Expo GraphQL viewer using settings, EXPO_TOKEN or eas login |
 | device.simlockIdentity | request | done | gateway /v1/identity with the agent token |
-| device.list | request | partial | local adb/AVD/simctl discovery and SSH adb listing; Expo and Simlock device inventories are not merged yet |
+| device.list | request | done | local adb/AVD/simctl discovery, SSH adb listing, Expo cloud simulator catalog, and Simlock gateway catalog/enrolled-phone inventories merged into one snapshot |
 | device.configure | request | done | writes enableDeviceSupport, agent access and onboarding, then lists |
 | device.open | request | done | boots a local Android/iOS device when needed and records the session |
 | device.close | request | done | drops the thread session and can shut the device down |
 | device.shutdown | request | done | simctl shutdown or adb emu kill |
 | device.detail | request | done | Android appearance, text size and foreground app |
 | device.action | request | done | Android appearance, text size, toggles, orientation, location, apps and permissions |
-| subscribeDeviceState | stream | partial | live local/SSH snapshot; Expo and Simlock inventories are not merged yet |
+| subscribeDeviceState | stream | done | live local, SSH, Expo and Simlock merged device snapshot stream |
 | orchestration.dispatchCommand | request | partial | Dispatches durable receipts and live Codex and Claude controls, including Codex sends, queue controls, steering, interrupts, and runtime request responses. Remaining command-specific differences are listed below. |
 | orchestration.getTurnDiff | request | partial | Compares scoped Git refs, collapses binary changes, excludes nested repositories and filters reflog-proven imports. Without readable reflogs every recent commit stays attributed. Import proof walks reflogs, merge paths and nested-scope selection follow TypeScript; remaining differences are unverified. |
 | orchestration.getFullThreadDiff | request | partial | Compares the baseline and selected turn across recorded scopes with the same import filtering as turn diffs. Remaining range and import-proof differences match getTurnDiff. |
@@ -513,7 +513,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | Prompt suggestions | done | subscribe stream plus post-turn Codex samples when the setting is on |
 | Worktrees (vcs.createWorktree, removeWorktree, worktree setup stream) | done | managed worktree add/remove and setup stream/cancel |
 | Discovered local servers | done | terminal- and agent-owned web servers, configured URLs, and preview.stopLocalServer |
-| Device state / simulators / device hub | partial | local/SSH discovery, sessions, Android actions and hub proxy; Expo/Simlock inventories not yet |
+| Device state / simulators / device hub | done | local/SSH discovery, Expo and Simlock inventories, sessions, Android actions and hub proxy |
 | Git actions (pull, refs, switch, create ref, init, stacked actions) | done | pull, refs, switch, create ref, init and stacked actions |
 | Pull requests and issues | done | GitHub pull requests and issues, stacks, Linear bindings, local review diffs, and model-written review guides |
 | Attachments upload and persistence | done | Signed uploads, chat image persistence, pending delete and asset download |

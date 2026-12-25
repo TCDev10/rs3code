@@ -216,10 +216,14 @@ impl Devices {
                 }
                 let listed = discover_local_devices();
                 let (remote_devices, _) = discover_ssh_devices(state);
+                let (eas_devices, _) = discover_eas_devices(state);
+                let (simlock_devices, _) = discover_simlock_devices(state);
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.devices = listed.devices;
                     inner.devices.extend(remote_devices);
+                    inner.devices.extend(eas_devices);
+                    inner.devices.extend(simlock_devices);
                 }
                 return Ok(self.publish(state));
             }
@@ -232,6 +236,10 @@ impl Devices {
         let mut devices = listed.devices;
         let (remote_devices, remote_statuses) = discover_ssh_devices(state);
         devices.extend(remote_devices);
+        let (eas_devices, eas_statuses) = discover_eas_devices(state);
+        devices.extend(eas_devices);
+        let (simlock_devices, simlock_statuses) = discover_simlock_devices(state);
+        devices.extend(simlock_devices);
         let _ = self.ensure_hub(state);
         {
             let mut inner = self.inner.lock().unwrap();
@@ -247,9 +255,11 @@ impl Devices {
             }
             let mut statuses = json!({ LOCAL_HOST_ID: status });
             if let Some(map) = statuses.as_object_mut() {
-                if let Some(remote) = remote_statuses.as_object() {
-                    for (id, value) in remote {
-                        map.insert(id.clone(), value.clone());
+                for extra in [remote_statuses, eas_statuses, simlock_statuses] {
+                    if let Some(obj) = extra.as_object() {
+                        for (id, value) in obj {
+                            map.insert(id.clone(), value.clone());
+                        }
                     }
                 }
             }
@@ -1279,6 +1289,302 @@ fn probe_ssh(input: &Value) -> Result<Value, String> {
     }))
 }
 
+fn simlock_catalog_id(platform: &str, model: &str, os_version: Option<&str>) -> String {
+    match os_version.filter(|v| !v.is_empty()) {
+        Some(v) => format!("simlock:{platform}@{}:{model}", urlencoding_simple(v)),
+        None => format!("simlock:{platform}:{model}"),
+    }
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn simlock_platform_version(platform: &str, raw: Option<&str>) -> String {
+    let prefix = if platform == "ios" { "iOS" } else { "Android" };
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => format!("{prefix} {v}"),
+        None => prefix.to_owned(),
+    }
+}
+
+fn parse_simlock_catalog(host_id: &str, catalog: &Value) -> Vec<Value> {
+    let mut devices = Vec::new();
+    let Some(platforms) = catalog.get("platforms").and_then(Value::as_array) else {
+        return devices;
+    };
+    for entry in platforms {
+        let Some(platform) = entry.get("platform").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(platform, "ios" | "android")
+            || entry.get("virtualDevices").and_then(Value::as_bool) == Some(false)
+        {
+            continue;
+        }
+        let Some(model_runtimes) = entry.get("modelRuntimes").and_then(Value::as_object) else {
+            continue;
+        };
+        let model_classes = entry.get("modelClasses").and_then(Value::as_object);
+        let model_workers = entry.get("modelWorkers").and_then(Value::as_object);
+        for (model, runtimes_val) in model_runtimes {
+            let Some(runtimes) = runtimes_val.as_array() else {
+                continue;
+            };
+            if runtimes.is_empty() {
+                continue;
+            }
+            if let Some(workers) = model_workers
+                .and_then(|m| m.get(model))
+                .and_then(Value::as_array)
+            {
+                if workers.is_empty() {
+                    continue;
+                }
+            }
+            if let Some(kind) = model_classes
+                .and_then(|m| m.get(model))
+                .and_then(Value::as_str)
+            {
+                if kind != "phone" && kind != "tablet" {
+                    continue;
+                }
+            }
+            let latest = runtimes.last().and_then(Value::as_str);
+            devices.push(json!({
+                "id": simlock_catalog_id(platform, model, None),
+                "platform": platform,
+                "name": model,
+                "version": simlock_platform_version(platform, latest),
+                "booted": false,
+                "physical": false,
+                "hostId": host_id,
+            }));
+        }
+    }
+    devices
+}
+
+fn parse_simlock_phones(host_id: &str, status: &Value) -> Vec<Value> {
+    let usable_workers: std::collections::HashSet<&str> = status
+        .get("workers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|w| {
+            w.get("connection").and_then(Value::as_str) == Some("connected")
+                && w.get("drained").and_then(Value::as_bool) != Some(true)
+        })
+        .filter_map(|w| w.get("id").and_then(Value::as_str))
+        .collect();
+    let mut by_id = std::collections::BTreeMap::<String, Value>::new();
+    for device in status
+        .get("devices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if device.get("physical").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let spec = &device["spec"];
+        let Some(platform) = spec.get("platform").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(platform, "ios" | "android") {
+            continue;
+        }
+        if let Some(class) = device.get("class").and_then(Value::as_str) {
+            if class != "phone" && class != "tablet" {
+                continue;
+            }
+        }
+        let state = device.get("state").and_then(Value::as_str).unwrap_or("");
+        if !matches!(state, "ready" | "available" | "idle" | "online") {
+            continue;
+        }
+        if let Some(worker_id) = device.get("workerId").and_then(Value::as_str) {
+            if !usable_workers.contains(worker_id) {
+                continue;
+            }
+        }
+        let Some(model) = spec.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        let os_version = spec.get("osVersion").and_then(Value::as_str);
+        let id = simlock_catalog_id(platform, model, os_version);
+        by_id.insert(
+            id.clone(),
+            json!({
+                "id": id,
+                "platform": platform,
+                "name": model,
+                "version": simlock_platform_version(platform, os_version),
+                "booted": false,
+                "physical": true,
+                "hostId": host_id,
+            }),
+        );
+    }
+    by_id.into_values().collect()
+}
+
+fn discover_eas_devices(state: &AppState) -> (Vec<Value>, Value) {
+    let mut devices = Vec::new();
+    let mut statuses = json!({});
+    let settings = state.settings.current();
+    let Some(list) = settings.get("easDeviceHosts").and_then(Value::as_array) else {
+        return (devices, statuses);
+    };
+    for host in list {
+        let Some(id) = host.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if host.get("enabled").and_then(Value::as_bool) == Some(false) {
+            statuses[id] = json!({ "status": "disabled" });
+            continue;
+        }
+        let has_token = secret_string(host.get("accessToken")).is_some()
+            || std::env::var("EXPO_TOKEN").is_ok_and(|t| !t.trim().is_empty())
+            || eas_login_token().is_some();
+        if !has_token {
+            statuses[id] = json!({
+                "status": "failed",
+                "detail": "Sign in to Expo to use cloud simulators.",
+            });
+            continue;
+        }
+        devices.push(json!({
+            "id": "eas-ios",
+            "platform": "ios",
+            "name": "iPhone (Expo Simulator)",
+            "version": "Cloud",
+            "booted": false,
+            "physical": false,
+            "hostId": id,
+        }));
+        devices.push(json!({
+            "id": "eas-android",
+            "platform": "android",
+            "name": "Android (Expo Simulator)",
+            "version": "Cloud",
+            "booted": false,
+            "physical": false,
+            "hostId": id,
+        }));
+        statuses[id] = json!({ "status": "ready" });
+    }
+    (devices, statuses)
+}
+
+fn discover_simlock_devices(state: &AppState) -> (Vec<Value>, Value) {
+    let mut devices = Vec::new();
+    let mut statuses = json!({});
+    let settings = state.settings.current();
+    if !settings
+        .get("simlockDeviceHostsEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return (devices, statuses);
+    }
+    let Some(list) = settings.get("simlockDeviceHosts").and_then(Value::as_array) else {
+        return (devices, statuses);
+    };
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return (devices, statuses),
+    };
+    for host in list {
+        let Some(id) = host.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if host.get("enabled").and_then(Value::as_bool) == Some(false) {
+            statuses[id] = json!({ "status": "disabled" });
+            continue;
+        }
+        let gateway = host
+            .get("gatewayUrl")
+            .and_then(Value::as_str)
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("AGENT_DEVICE_GATEWAY_URL").ok());
+        let Some(gateway) = gateway else {
+            statuses[id] = json!({
+                "status": "failed",
+                "detail": "This Simlock host has no gateway URL.",
+            });
+            continue;
+        };
+        let token = secret_string(host.get("agentToken"))
+            .or_else(|| {
+                std::env::var("AGENT_DEVICE_DAEMON_AUTH_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty())
+            });
+        let Some(token) = token else {
+            statuses[id] = json!({
+                "status": "failed",
+                "detail": "No agent token for this Simlock gateway.",
+            });
+            continue;
+        };
+        let catalog_res = client
+            .get(format!("{gateway}/v1/catalog"))
+            .header("authorization", format!("Bearer {token}"))
+            .send();
+        let catalog = match catalog_res {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>() {
+                Ok(v) => v,
+                Err(e) => {
+                    statuses[id] = json!({ "status": "failed", "detail": e.to_string() });
+                    continue;
+                }
+            },
+            Ok(resp) => {
+                statuses[id] = json!({
+                    "status": "failed",
+                    "detail": format!("Simlock gateway returned HTTP {}.", resp.status().as_u16()),
+                });
+                continue;
+            }
+            Err(_) => {
+                statuses[id] = json!({
+                    "status": "failed",
+                    "detail": format!("Could not reach the Simlock gateway at {gateway}."),
+                });
+                continue;
+            }
+        };
+        let mut found = parse_simlock_catalog(id, &catalog);
+        if let Ok(resp) = client
+            .get(format!("{gateway}/v1/status"))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(status_json) = resp.json::<Value>() {
+                    found.extend(parse_simlock_phones(id, &status_json));
+                }
+            }
+        }
+        devices.extend(found);
+        statuses[id] = json!({ "status": "ready" });
+    }
+    (devices, statuses)
+}
+
 fn discover_ssh_devices(state: &AppState) -> (Vec<Value>, Value) {
     let mut devices = Vec::new();
     let mut statuses = json!({});
@@ -2022,5 +2328,66 @@ mod tests {
             hub_path_allowed("/api/devices", false, &Method::POST).unwrap_err(),
             StatusCode::METHOD_NOT_ALLOWED
         );
+    }
+
+    #[test]
+    fn parses_simlock_catalog_and_enrolled_phones() {
+        let catalog = json!({
+            "platforms": [
+                {
+                    "platform": "ios",
+                    "modelRuntimes": {
+                        "iPhone 17 Pro": ["26.0", "27.0"],
+                        "Apple TV": ["26.0"]
+                    },
+                    "modelClasses": {
+                        "iPhone 17 Pro": "phone",
+                        "Apple TV": "tv"
+                    },
+                    "modelWorkers": {
+                        "iPhone 17 Pro": ["w1"]
+                    }
+                },
+                {
+                    "platform": "android",
+                    "virtualDevices": false,
+                    "modelRuntimes": { "Pixel 9": ["36"] }
+                }
+            ]
+        });
+        let virtual_devices = parse_simlock_catalog("sim-1", &catalog);
+        assert_eq!(virtual_devices.len(), 1);
+        assert_eq!(virtual_devices[0]["id"], "simlock:ios:iPhone 17 Pro");
+        assert_eq!(virtual_devices[0]["version"], "iOS 27.0");
+        assert_eq!(virtual_devices[0]["physical"], false);
+        assert_eq!(virtual_devices[0]["hostId"], "sim-1");
+
+        let status = json!({
+            "workers": [
+                { "id": "w1", "connection": "connected", "drained": false },
+                { "id": "w2", "connection": "connected", "drained": true }
+            ],
+            "devices": [
+                {
+                    "physical": true,
+                    "class": "phone",
+                    "state": "ready",
+                    "workerId": "w1",
+                    "spec": { "platform": "android", "model": "Pixel 9", "osVersion": "15" }
+                },
+                {
+                    "physical": true,
+                    "class": "phone",
+                    "state": "ready",
+                    "workerId": "w2",
+                    "spec": { "platform": "android", "model": "Pixel 8", "osVersion": "14" }
+                }
+            ]
+        });
+        let phones = parse_simlock_phones("sim-1", &status);
+        assert_eq!(phones.len(), 1);
+        assert_eq!(phones[0]["id"], "simlock:android@15:Pixel 9");
+        assert_eq!(phones[0]["physical"], true);
+        assert_eq!(phones[0]["version"], "Android 15");
     }
 }
