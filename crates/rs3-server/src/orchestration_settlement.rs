@@ -107,16 +107,60 @@ fn subagent_ready_to_settle(
     child_done && !subagent_state.has_blocking_task
 }
 
+fn pending_background_blocks_settlement(thread: &Value) -> bool {
+    list(thread, "pendingBackgroundTasks").iter().any(|task| {
+        task["awaited"] == true
+            || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
+            || task["taskId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("pull-request-watch:"))
+    })
+}
+
 fn load_subagent_settlement_state(
     state: &AppState,
     child_thread_id: &str,
 ) -> SubagentSettlementState {
     let conn = state.db.conn.lock().unwrap();
+    load_subagent_settlement_state_from_conn(&conn, child_thread_id)
+}
+
+fn load_subagent_settlement_state_from_conn(
+    conn: &rusqlite::Connection,
+    child_thread_id: &str,
+) -> SubagentSettlementState {
     let latest_run: Option<(String, String)> = conn
         .query_row(
-            "SELECT run_id, status FROM orchestration_v2_projection_runs
-             WHERE thread_id = ?1
-             ORDER BY ordinal DESC, run_id DESC
+            "SELECT r.run_id, r.status FROM orchestration_v2_projection_runs r
+             WHERE r.thread_id = ?1
+               AND NOT (
+                 r.status <> 'failed'
+                 AND EXISTS (
+                   SELECT 1 FROM orchestration_v2_projection_messages prompt
+                   WHERE prompt.message_id = json_extract(r.payload_json, '$.userMessageId')
+                     AND prompt.role = 'user'
+                     AND lower(trim(json_extract(prompt.payload_json, '$.text'),
+                       char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
+                         8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)
+                     )) = '/compact'
+                     AND coalesce(json_array_length(prompt.payload_json, '$.attachments'), 0) = 0
+                     AND (
+                       json_extract(prompt.payload_json, '$.idleCompaction') IS NOT NULL
+                       OR (
+                         json_extract(prompt.payload_json, '$.createdBy') = 'agent'
+                         AND json_extract(prompt.payload_json, '$.creationSource') = 'server'
+                       )
+                     )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM orchestration_v2_projection_turn_items compaction
+                   WHERE compaction.thread_id = r.thread_id
+                     AND compaction.run_id = r.run_id
+                     AND compaction.type = 'compaction'
+                     AND compaction.status = 'failed'
+                 )
+               )
+             ORDER BY r.ordinal DESC, r.run_id DESC
              LIMIT 1",
             rusqlite::params![child_thread_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -177,7 +221,7 @@ fn delegated_can_settle(
         || !thread["pendingRuntimeRequest"].is_null()
         || pending_guest(thread)
         || !thread["activityRunStatus"].is_null()
-        || !list(thread, "pendingBackgroundTasks").is_empty()
+        || pending_background_blocks_settlement(thread)
         || has_queued_turn_start(thread, now)
         || epoch(&thread["snoozedUntil"]).is_some_and(|until| until > now)
     {
@@ -207,7 +251,7 @@ fn settlement_at_with_pr(
         || !thread["pendingRuntimeRequest"].is_null()
         || pending_guest(thread)
         || !thread["activityRunStatus"].is_null()
-        || !list(thread, "pendingBackgroundTasks").is_empty()
+        || pending_background_blocks_settlement(thread)
         || has_queued_turn_start(thread, now)
     {
         return None;
@@ -317,7 +361,7 @@ fn next_deadline_ms(threads: &[Value], settings: &Value, now: i64) -> i64 {
             || !thread["pendingRuntimeRequest"].is_null()
             || pending_guest(thread)
             || !thread["activityRunStatus"].is_null()
-            || !list(thread, "pendingBackgroundTasks").is_empty()
+            || pending_background_blocks_settlement(thread)
         {
             continue;
         }
@@ -543,6 +587,9 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
             if !delegated_can_settle(thread, &threads, &subagent_state, now) {
                 continue;
             }
+            if state.terminals.has_active_subprocess(id) {
+                continue;
+            }
             let command = delegated_settlement_command(thread);
             let _ = tokio::runtime::Handle::current()
                 .block_on(crate::threads::dispatch_command(state, &command));
@@ -572,6 +619,9 @@ fn sweep(state: &Arc<AppState>, quiet_open: &mut HashMap<String, i64>) -> i64 {
         let Some(activity) = activity else {
             continue;
         };
+        if state.terminals.has_active_subprocess(id) {
+            continue;
+        }
         let command = json!({"type":"thread.auto-settle","threadId":id,
             "commandId":format!("rs3:settle:{}",uuid::Uuid::new_v4()),
             "snapshotAt":thread["updatedAt"],"settledAt":crate::auth::iso(activity)});
@@ -743,8 +793,66 @@ mod tests {
         assert!(!delegated_can_settle(&snoozed, &[], &no_subagent, now));
 
         let mut pr_watch = delegated.clone();
-        pr_watch["pendingBackgroundTasks"] = json!([{ "kind": "pull_request_watch" }]);
+        pr_watch["pendingBackgroundTasks"] =
+            json!([{ "taskId": "pull-request-watch:github.com/org/repo#1", "kind": "monitor" }]);
         assert!(!delegated_can_settle(&pr_watch, &[], &no_subagent, now));
+
+        let mut unawaited_cmd = delegated.clone();
+        unawaited_cmd["pendingBackgroundTasks"] = json!([{ "taskId": "cmd-1", "kind": "command" }]);
+        assert!(delegated_can_settle(&unawaited_cmd, &[], &no_subagent, now));
+
+        let mut awaited_cmd = delegated.clone();
+        awaited_cmd["pendingBackgroundTasks"] =
+            json!([{ "taskId": "cmd-2", "kind": "command", "awaited": true }]);
+        assert!(!delegated_can_settle(&awaited_cmd, &[], &no_subagent, now));
+
+        let mut unawaited_monitor = delegated.clone();
+        unawaited_monitor["pendingBackgroundTasks"] =
+            json!([{ "taskId": "mon-1", "kind": "monitor" }]);
+        assert!(delegated_can_settle(
+            &unawaited_monitor,
+            &[],
+            &no_subagent,
+            now
+        ));
+
+        let mut awaited_monitor = delegated.clone();
+        awaited_monitor["pendingBackgroundTasks"] =
+            json!([{ "taskId": "mon-2", "kind": "monitor", "awaited": true }]);
+        assert!(!delegated_can_settle(
+            &awaited_monitor,
+            &[],
+            &no_subagent,
+            now
+        ));
+
+        let mut bg_subagent = delegated.clone();
+        bg_subagent["pendingBackgroundTasks"] = json!([{ "taskId": "sub-1", "kind": "subagent" }]);
+        assert!(!delegated_can_settle(&bg_subagent, &[], &no_subagent, now));
+
+        let mut bg_task = delegated.clone();
+        bg_task["pendingBackgroundTasks"] =
+            json!([{ "taskId": "bg-1", "kind": "background_task" }]);
+        assert!(!delegated_can_settle(&bg_task, &[], &no_subagent, now));
+
+        let settings = json!({"sidebarAutoSettleAfterDays": 0});
+        let mut normal = json!({
+            "id": "norm-1",
+            "projectId": "p",
+            "createdAt": "2026-01-01T10:00:00Z",
+            "pendingBackgroundTasks": [{ "taskId": "cmd-1", "kind": "command" }]
+        });
+        assert!(settlement_at(&normal, &settings, now).is_some());
+        normal["pendingBackgroundTasks"] = json!([{ "taskId": "mon-1", "kind": "monitor" }]);
+        assert!(settlement_at(&normal, &settings, now).is_some());
+        normal["pendingBackgroundTasks"] =
+            json!([{ "taskId": "mon-2", "kind": "monitor", "awaited": true }]);
+        assert_eq!(settlement_at(&normal, &settings, now), None);
+        normal["pendingBackgroundTasks"] =
+            json!([{ "taskId": "pull-request-watch:github.com/org/repo#9", "kind": "monitor" }]);
+        assert_eq!(settlement_at(&normal, &settings, now), None);
+        normal["pendingBackgroundTasks"] = json!([{ "taskId": "bg-1", "kind": "background_task" }]);
+        assert_eq!(settlement_at(&normal, &settings, now), None);
 
         let subagent = json!({
             "id": "sub-1",
@@ -828,5 +936,124 @@ mod tests {
             &blocked_delivery,
             now
         ));
+    }
+
+    #[test]
+    fn subagent_latest_run_skips_silent_idle_compaction_runs() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_turn_items (
+                thread_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_subagents (
+                child_thread_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                completion_delivery_state TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2, ?3)",
+            rusqlite::params!["m-real", "user", r#"{"text":"hello","createdBy":"user"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "m-compact",
+                "user",
+                r#"{"text":"  /Compact \n","idleCompaction":"onReturn"}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "m-legacy-compact",
+                "user",
+                r#"{"text":"/compact","createdBy":"agent","creationSource":"server"}"#
+            ],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "r-1",
+                "child-1",
+                1,
+                "completed",
+                r#"{"userMessageId":"m-real"}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "r-2",
+                "child-1",
+                2,
+                "running",
+                r#"{"userMessageId":"m-compact"}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "r-3",
+                "child-1",
+                3,
+                "completed",
+                r#"{"userMessageId":"m-legacy-compact"}"#
+            ],
+        )
+        .unwrap();
+
+        let state = load_subagent_settlement_state_from_conn(&conn, "child-1");
+        assert_eq!(state.latest_run_id.as_deref(), Some("r-1"));
+        assert_eq!(state.latest_run_status.as_deref(), Some("completed"));
+
+        // A failed compaction turn item makes the idle compaction run non-silent.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["child-1", "r-2", "compaction", "failed"],
+        )
+        .unwrap();
+        let state = load_subagent_settlement_state_from_conn(&conn, "child-1");
+        assert_eq!(state.latest_run_id.as_deref(), Some("r-2"));
+        assert_eq!(state.latest_run_status.as_deref(), Some("running"));
+
+        // A failed run itself is never silent even without a failed compaction turn item.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "r-4",
+                "child-1",
+                4,
+                "failed",
+                r#"{"userMessageId":"m-compact"}"#
+            ],
+        )
+        .unwrap();
+        let state = load_subagent_settlement_state_from_conn(&conn, "child-1");
+        assert_eq!(state.latest_run_id.as_deref(), Some("r-4"));
+        assert_eq!(state.latest_run_status.as_deref(), Some("failed"));
     }
 }

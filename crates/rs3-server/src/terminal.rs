@@ -44,6 +44,14 @@ impl Terminals {
             metadata: broadcast::channel(256).0,
         }
     }
+
+    pub fn has_active_subprocess(&self, thread_id: &str) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.values().any(|session| {
+            let s = session.lock().unwrap();
+            s.thread_id == thread_id && s.status == "running"
+        })
+    }
 }
 
 fn now() -> String {
