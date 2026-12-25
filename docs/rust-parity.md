@@ -17,11 +17,11 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
 | RPC methods and streams                                | 274   | 269  | 5       | 0          | 0       |
 | HTTP endpoints                                         | 98    | 95   | 3       | 0          | 0       |
-| Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
+| Orchestration commands (orchestration.dispatchCommand) | 65    | 51   | 14      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 21   | 3       | 0          | 0       |
-| **Total**                                              | 474   | 441  | 33      | 0          | 0       |
+| **Total**                                              | 474   | 449  | 25      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -413,10 +413,10 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ---------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
 | checkpoint.rollback | partial | Restores scoped Git worktrees with guards and rewinds Codex history when native IDs are available. Other native rollback and legacy checkpoint recovery remain. |
 | defer_start | partial | Persists the workspace strategy and preparation card and runs the configured setup script in synchronous or asynchronous mode. Setup terminal integration remains. |
-| delegated_task.completion-delivery.acknowledge | partial | Records observations idempotently, defers unobserved acks while the parent run is live, and updates or cancels an outstanding notification for the cohort. Cross-environment delivery remains. |
-| delegated_task.completion-delivery.dispose | partial | Disposes the task result with observedByRunId cleared and removes it from the queued cohort notification. Cross-environment delivery remains. |
-| delegated_task.request | partial | Atomically creates child thread, task and first queued turn for Codex or Claude. Provider-wide delivery cohort coordination remains. |
-| delegated_task.wake-policy | partial | Reconciles pending results only for terminal tasks on live parent runs when completionWake is always, combining them with the current queued cohort notification. Cross-environment delivery remains. |
+| delegated_task.completion-delivery.acknowledge | done | Records observations idempotently, defers unobserved acks while the parent run is live, and updates or cancels an outstanding notification for the cohort, matching TS (cross-environment tasks are separate `delegated_task.remote.*` commands in TS). |
+| delegated_task.completion-delivery.dispose | done | Disposes the task result with `observedByRunId` cleared and updates or cancels the queued cohort notification, matching TS (cross-environment tasks are separate `delegated_task.remote.*` commands in TS). |
+| delegated_task.request | done | Atomically creates child thread, subagent execution node (`countsForRun: false`), subagent task, subagent turn item, and first queued turn for any enabled provider instance, matching TS. |
+| delegated_task.wake-policy | done | Rejects duplicate policies, updates `completionWake`, and reconciles pending results only for terminal tasks on live parent runs when `completionWake` is `always`, combining them with the current queued cohort notification, matching TS. |
 | message.dispatch | done | Starts, queues, steers and restarts local Codex and Claude turns, claims pending attachments and remaps composer context. Accepts Codex attachments, client deliveryIntent steering and restart, queued follow-ups, and a persisted queue. Deferred sends wait for the workspace coordinator to release the run. Other provider runtimes remain. |
 | notification.delivery.accept | partial | Updates the notification card, ignores late acceptance after a completed run whose notification card is still pending or cancelled, and correlates delegated delivery by cohort generation. Linked-provider late unread delivery remains. |
 | prepared-run.fail | done | Persists the failure, completes the preparation card and displays a separate error card. Settles a Codex run whose workspace preparation failed. TypeScript workspace repair hooks remain. |
@@ -426,7 +426,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | provider-session.detach | partial | Removes the binding, clears its owned resume ID and interrupts the matching local turn. Shared-session last-binding retirement remains. |
 | provider.switch | partial | Resumes provider-specific history and supplies transcript changes since that provider last ran. Provider account isolation and shared session retirement remain. |
 | queue.resume | done | Persists queue release and recovers eligible queued runs after restart. Releases held Codex runs in delivery order. Provider-account limits and cross-provider delivery remain. |
-| queue_after_active | partial | Preserves queue order across preparation, active turns and recovery, and observes recorded usage limits. Provider-specific queue delivery remains. |
+| queue_after_active | partial | Preserves queue order across preparation, active turns and recovery, dispatches all 10 providers via `spawn()`/`OTHER_DRIVERS`, and observes recorded usage limits. Provider-specific queue delivery differences remain. |
 | queued-message.promote-to-steer | done | Delivers a queued Codex message to the active native turn and then cancels its separate run. Restores the original queue entry on native rejection or loss of the active turn. Provider-specific steering fallback remains. |
 | queued-run.cancel | done | Cancels the queued run, attempt and root node, dismisses a queued guest send and reconciles the delegated delivery and its notification card. |
 | queued-run.edit | done | Updates queued user text, attachments, context and model selection, with upload claiming and cleanup. Rejects edits to guest and notification messages. Provider goal and structured output rules remain. |
@@ -435,9 +435,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | restart_active | partial | Atomically commits the replacement at the head of the queue and signals the active turn after commit. Background-work cancellation and handoff policies remain. |
 | run.interrupt | done | Interrupts the owning Codex or Claude turn, retires its process tree and closes active command output with optional queue hold. |
 | runtime-request.respond | done | Delivers live approvals, elicitation and user input answers, and resolves message-backed input using the native request ID. Provider-specific variants and delivery recovery remain. |
-| start_immediately | partial | Starts an idle Codex or Claude turn after claiming pending attachments. Other drivers remain. |
+| start_immediately | done | Starts an idle turn across Codex, Claude, and all other drivers in `OTHER_DRIVERS` after claiming pending attachments, rejecting when busy, matching TS. |
 | steer_active | partial | Sends steering through the active Codex app-server or Claude session. Cancel/restart fallback and provider recovery differences remain. |
-| subagent.stop | partial | Interrupts an app-owned child thread or requests stop for a native Claude task. Other native provider task transports remain. |
+| subagent.stop | done | Interrupts an app-owned child thread via `thread.stop` or requests stop for a native Claude task; TS `Orchestrator.ts` likewise only supports `claudeAgent` with `nativeTaskRef.strength === "strong"` for native task stops. |
 | thread.active.reorder | done | Sets the active order key and timestamp without changing thread activity |
 | thread.archive | done | applied to the projection |
 | thread.auto-settle | partial | Runs an inactivity (ignoring lastVisitedAt, tracking latestRunStartedAt) and stored pull request settlement sweep with watermark and queue-start guards. Live pull request lookups and event-driven deadlines remain. |
@@ -453,8 +453,8 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.issue.link | done | Adds a normalized issue linkage without duplicate links |
 | thread.issue.unlink | done | Removes the issue matching the normalized tracker key |
 | thread.mark-unread | done | Rewinds the visit watermark to just before the latest completion and retires an expired snooze |
-| thread.merge_back | partial | Records a portable transfer to the parent and adds fork conversation to its next supported turn. Native merge-back and summaries remain. |
-| thread.metadata.update | partial | Persists compare-and-set metadata, atomic continuation and title regeneration through the configured text generation backend. Title provider fallback is done and initial titles retry like TypeScript; limit-recovery validation depends on provider failure items Rust does not record yet. |
+| thread.merge_back | done | Records a portable transfer to the parent and formats the merge-back handoff summary matching TS `makeForkDeltaSummary` (user/assistant messages, commands, file changes, checkpoints, handoffs, and empty-delta handling). |
+| thread.metadata.update | done | Persists compare-and-set metadata, atomic continuation, title regeneration with provider fallback and retries, and validates `limitRecovery` against reset time, settled/archived state, pending runtime requests, and the latest failed run's root `usage_limit` error item, matching TS. |
 | thread.model-selection.set | partial | Checks provider availability and changes selection with compatible native resume or portable context. Live reuse and recovery across provider/model changes remain. |
 | thread.pin | done | applied to the projection |
 | thread.pin.reorder | done | Persists the requested pin order key and avoids bumping unchanged keys |
@@ -462,7 +462,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | thread.pull-request.link | done | Preserves legacy branch links and matches GitCafe, TanStack Source, GitLab, Bitbucket and Azure DevOps aliases. Forgejo and Azure DevOps links keep their authority with the port, re-linking a dismissed stack member moves it to the end, and a stale legacy linked pull request is cleared. Legacy linked and branch pull requests take their key from the URL as the TypeScript legacyThreadPullRequestKey does, and Azure DevOps links on a port keep it. |
 | thread.pull-request.sync | done | Guards workspace, branch, legacy links and thread sequence before applying discovery and replacing the matching legacy link. |
 | thread.pull-request.unlink | done | Folds known forge aliases and preserves branch and stack tombstones, including when the unlinked link is already dismissed. Forgejo and Azure DevOps links keep their authority with the port. Legacy linked and branch pull requests take their key from the URL as the TypeScript legacyThreadPullRequestKey does, and Azure DevOps links on a port keep it. |
-| thread.pull-request.watch | partial | Polls GitHub CLI checks (including ACTION_REQUIRED approval wakes and 15-minute no-checks tracking), comments/remarks (skipping self and CodeRabbit acknowledgements with a 10-wake cap), merge state and conflicts, and creates guarded, durable wake messages. Merge queues and other forge transports remain. |
+| thread.pull-request.watch | partial | Polls GitHub CLI checks (including ACTION_REQUIRED approval wakes and 15-minute no-checks tracking), comments/remarks (skipping self and CodeRabbit acknowledgements with a 10-wake cap), merge state, conflicts, merge-queue removal, and `BEHIND`/needs-rebase wakes, and creates guarded, durable wake messages. Other forge transports remain. |
 | thread.runtime-mode.set | done | Updates the thread projection and indexed runtime mode |
 | thread.settle | done | applied to the projection |
 | thread.snooze | partial | Validates the wake time, blocks pending approvals and permits queued work held behind a recorded usage limit. Queue recovery handles expiry; provider-specific limit effects remain. |
@@ -523,7 +523,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | MCP gateway and MCP apps | done | gateway, model context, and live Codex/Claude MCP app toolInfo/callTool/readResource bridge |
 | Peer links and thread handoff | done | peerLinks.*, link thread HTTP, and threadHandoff.* |
 | Guest shares | done | guestShare.create and /api/guest/* |
-| Workflows and delegated tasks | partial | workflows.* RPCs; no JS engine to start runs; delegated_task commands remain partial |
+| Workflows and delegated tasks | partial | workflows.* RPCs and `delegated_task.*` commands match TS; no JS engine to start workflow runs |
 | Usage, diagnostics, resource telemetry | done |  |
 | Keybindings (server.upsertKeybinding, server.removeKeybinding) | done |  |
 | Text generation (titles, commit messages, branch names) | done | Thread titles use the TypeScript prompts and JSON replies through text generators, Codex, Claude, Cursor, Pi, Antigravity, OpenCode and Muse, with the TypeScript conversation context formatting, fork source history, attachment metadata, linked GitHub pull request and issue lookups, and the thread worktree or project cwd. Commit messages, feature branch names, pull request title and body, and launch-time worktree branch renaming follow the configured writer model and writing style. When the selected provider is disabled, not installed, signed out, cannot generate text or has an exhausted usage window, generation falls back to another ready provider, then to another model of the same provider, in the TypeScript driver order and respecting project overrides. |

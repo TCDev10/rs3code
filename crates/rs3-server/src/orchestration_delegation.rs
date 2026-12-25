@@ -115,6 +115,18 @@ fn start(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             "completionWake":cmd["completionWake"].as_str().unwrap_or("settled_only"),
             "status":"running","result":null,"startedAt":time,"completedAt":null,"updatedAt":time,
         });
+        let parent_root = list(&parent, "runs")
+            .iter()
+            .find(|run| run["id"] == run_id)
+            .and_then(|run| run["rootNodeId"].as_str())
+            .unwrap_or(node_id);
+        let task_node = json!({
+            "id":task_id,"threadId":parent_id,"runId":run_id,"parentNodeId":node_id,"rootNodeId":parent_root,
+            "kind":"subagent","status":"running","countsForRun":false,
+            "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"runtimeRequestId":null,
+            "checkpointScopeId":null,"startedAt":time,"completedAt":null,
+        });
+        let item_id = format!("turn-item:rs3:delegate:{digest}");
         let mut connection = state.db.conn.lock().unwrap();
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -129,7 +141,41 @@ fn start(state: &Arc<AppState>, cmd: &Value) -> Result<i64, String> {
             &child,
         )
         .map_err(error)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO orchestration_v2_projection_nodes
+             (node_id,thread_id,run_id,parent_node_id,root_node_id,kind,status,runtime_request_id,started_at,payload_json)
+             VALUES (?1,?2,?3,?4,?5,'subagent','running',NULL,?6,?7)",
+            params![task_id,parent_id,run_id,node_id,parent_root,time,task_node.to_string()],
+        ).map_err(error)?;
+        crate::db::Database::append_thread_event(
+            &tx,
+            parent_id,
+            "node.updated",
+            command,
+            &time,
+            &task_node,
+        )
+        .map_err(error)?;
         write_task(&tx, &task, command, &time)?;
+        let task_item = json!({
+            "id":item_id,"threadId":parent_id,"runId":run_id,"nodeId":task_id,
+            "providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,
+            "ordinal":crate::db::Database::next_turn_ordinal(&tx, parent_id),
+            "status":"running","title":title,"startedAt":time,"completedAt":null,"updatedAt":time,
+            "type":"subagent","subagentId":task_id,"origin":"app_owned",
+            "driver":task["driver"],"providerInstanceId":instance,"childThreadId":child_id,
+            "prompt":required(cmd,"task")?,"result":null,
+        });
+        crate::orchestration_runtime::add_item(&tx, &task_item)?;
+        crate::db::Database::append_thread_event(
+            &tx,
+            parent_id,
+            "turn-item.updated",
+            command,
+            &time,
+            &task_item,
+        )
+        .map_err(error)?;
         let message =
             json!({"text":required(cmd,"task")?,"creationSource":"server","attachments":[]});
         let (seq, _) = crate::db::Database::insert_user_turn(
@@ -427,4 +473,109 @@ pub(crate) fn command(state: &Arc<AppState>, cmd: &Value) -> Result<Option<i64>,
         _ => return Ok(None),
     };
     Ok(Some(seq))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrations::test_state;
+
+    #[tokio::test]
+    async fn delegated_task_request_creates_child_node_and_turn_item_and_wake_policy_reconciles() {
+        let (_home, state) = test_state();
+        let now = "2026-01-01T10:00:00Z";
+        state
+            .db
+            .create_thread(
+                &json!({
+                    "id":"parent","projectId":"proj","title":"Parent",
+                    "runtimeMode":"full-access","interactionMode":"default",
+                    "providerInstanceId":"codex","updatedAt":now
+                }),
+                "create",
+                now,
+            )
+            .unwrap();
+        let (_, parent_run) = state
+            .db
+            .add_user_message("parent", "m0", &json!({"text":"Go"}), "go", "running", now)
+            .unwrap();
+        let proj = state.db.thread_projection("parent").unwrap();
+        let root_node = proj["runs"][0]["rootNodeId"].as_str().unwrap().to_owned();
+        let req_cmd = json!({
+            "type":"delegated_task.request",
+            "commandId":"cmd-delegate-1",
+            "parentThreadId":"parent",
+            "parentRunId":parent_run,
+            "parentNodeId":root_node,
+            "task":"Investigate bug",
+            "title":"Bug hunt",
+            "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+            "runtimeMode":"full-access",
+            "interactionMode":"default",
+            "completionWake":"settled_only"
+        });
+        let seq = start(&state, &req_cmd).unwrap();
+        assert!(seq > 0);
+        let proj = state.db.thread_projection("parent").unwrap();
+        let task = list(&proj, "subagents")
+            .iter()
+            .find(|t| t["title"] == "Bug hunt")
+            .cloned()
+            .expect("subagent task created");
+        let task_id = task["id"].as_str().unwrap().to_owned();
+        let child_id = task["childThreadId"].as_str().unwrap().to_owned();
+        assert!(list(&proj, "nodes")
+            .iter()
+            .any(|n| n["id"] == task_id && n["kind"] == "subagent" && n["countsForRun"] == false));
+        assert!(list(&proj, "turnItems")
+            .iter()
+            .any(|i| i["type"] == "subagent"
+                && i["subagentId"] == task_id
+                && i["childThreadId"] == child_id));
+
+        // Duplicate wake policy is rejected.
+        let dup = update(
+            &state,
+            &json!({
+                "type":"delegated_task.wake-policy",
+                "commandId":"cmd-wake-dup",
+                "parentThreadId":"parent",
+                "taskId":task_id,
+                "completionWake":"settled_only"
+            }),
+        );
+        assert!(dup.is_err());
+
+        // Mark task finished with pending delivery while parent is still live.
+        finished(&state, &child_id, "completed", Some("found it"), now);
+        let proj = state.db.thread_projection("parent").unwrap();
+        let task_after = list(&proj, "subagents")
+            .iter()
+            .find(|t| t["id"] == task_id)
+            .unwrap();
+        assert_eq!(task_after["completionDelivery"]["state"], "pending");
+
+        // Changing wake policy to always reconciles and queues a completion notification.
+        update(
+            &state,
+            &json!({
+                "type":"delegated_task.wake-policy",
+                "commandId":"cmd-wake-always",
+                "parentThreadId":"parent",
+                "taskId":task_id,
+                "completionWake":"always"
+            }),
+        )
+        .unwrap();
+        let proj = state.db.thread_projection("parent").unwrap();
+        let task_woken = list(&proj, "subagents")
+            .iter()
+            .find(|t| t["id"] == task_id)
+            .unwrap();
+        assert_eq!(task_woken["completionDelivery"]["state"], "claimed");
+        assert!(list(&proj, "runs")
+            .iter()
+            .any(|r| r["status"] == "queued" && r["id"] != parent_run));
+    }
 }

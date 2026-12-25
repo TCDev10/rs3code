@@ -194,12 +194,27 @@ fn read_changes(link: &Value, response: &Value, now: &str) -> Option<Change> {
     }
 
     let old_wakes = old["wakes"].as_u64().unwrap_or(0);
+    let merge_queue_removed_at = response["mergeQueueRemoval"]["removedAt"]
+        .as_str()
+        .or_else(|| response["mergeQueueRemoval"].as_str());
+    let old_queue_removed = old["mergeQueueRemovedAt"].as_str();
+    let merge_queue_removed =
+        merge_queue_removed_at.is_some() && merge_queue_removed_at != old_queue_removed && !initial;
+    let rebase_required = response["rebaseRequired"] == true
+        || response["mergeStateStatus"].as_str() == Some("BEHIND");
+    let new_rebase_required =
+        rebase_required && (!same_head || old["rebaseRequired"] != true) && !initial;
+
     let core_wake = if status == "merged" {
         Some(("completed", "Pull request merged"))
     } else if status == "closed" {
         Some(("completed", "Pull request closed"))
+    } else if merge_queue_removed {
+        Some(("failed", "Pull request removed from merge queue"))
     } else if conflicting && (!same_head || old["conflicting"] != true) && !initial {
         Some(("failed", "Pull request has merge conflicts"))
+    } else if new_rebase_required {
+        Some(("failed", "Pull request needs rebase"))
     } else if new_failure && (!initial || old["checksPending"] == true) {
         Some(("failed", "Pull request checks failed"))
     } else if new_approval {
@@ -232,6 +247,10 @@ fn read_changes(link: &Value, response: &Value, now: &str) -> Option<Change> {
     watch["passed"] = json!(all_passed);
     watch["checksPending"] = json!(pending);
     watch["conflicting"] = json!(conflicting);
+    watch["rebaseRequired"] = json!(rebase_required);
+    if let Some(removed_at) = merge_queue_removed_at {
+        watch["mergeQueueRemovedAt"] = json!(removed_at);
+    }
     watch["approvalAnnounced"] = json!(approval_announced || !awaiting_approval.is_empty());
     watch["awaitingApproval"] = json!(awaiting_approval);
     watch["checksAwaitedSince"] = match checks_awaited_since {
@@ -538,5 +557,34 @@ mod tests {
         link["watch"] = first.watch;
         let second = read_changes(&link, &response, now).unwrap();
         assert!(second.wake.is_none());
+    }
+
+    #[test]
+    fn merge_queue_removal_and_rebase_wake_once() {
+        let now = "2026-01-01T10:00:00Z";
+        let mut link = json!({"watch":{"startedAt":now,"headSha":"a"}});
+        let removed = json!({
+            "state":"OPEN","title":"Test","headRefName":"topic","baseRefName":"main","headRefOid":"a",
+            "statusCheckRollup":[],
+            "mergeQueueRemoval":{"removedAt":"2026-01-01T09:55:00Z"}
+        });
+        let first = read_changes(&link, &removed, now).unwrap();
+        assert_eq!(
+            first.wake,
+            Some(("failed", "Pull request removed from merge queue"))
+        );
+        link["watch"] = first.watch;
+        assert!(read_changes(&link, &removed, now).unwrap().wake.is_none());
+
+        let behind = json!({
+            "state":"OPEN","title":"Test","headRefName":"topic","baseRefName":"main","headRefOid":"a",
+            "statusCheckRollup":[],
+            "mergeStateStatus":"BEHIND",
+            "mergeQueueRemoval":{"removedAt":"2026-01-01T09:55:00Z"}
+        });
+        let rebase = read_changes(&link, &behind, now).unwrap();
+        assert_eq!(rebase.wake, Some(("failed", "Pull request needs rebase")));
+        link["watch"] = rebase.watch;
+        assert!(read_changes(&link, &behind, now).unwrap().wake.is_none());
     }
 }

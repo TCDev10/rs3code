@@ -1199,6 +1199,89 @@ impl Database {
                 return Err("Thread has a newer run".into());
             }
         }
+        if kind == "thread.metadata.update" && cmd["limitRecovery"].is_object() {
+            let recovery = &cmd["limitRecovery"];
+            let reset_str = recovery["resetAt"].as_str().unwrap_or_default();
+            let reset_ms = chrono::DateTime::parse_from_rfc3339(reset_str)
+                .ok()
+                .map(|dt| dt.timestamp_millis());
+            let now_ms = chrono::DateTime::parse_from_rfc3339(now)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            if recovery["snooze"] == true && reset_ms.is_some_and(|ms| ms <= now_ms) {
+                return Err("The reset time has passed. Retry the thread manually.".into());
+            }
+            if thread["settledOverride"] == "settled" {
+                return Err("The thread is settled. Un-settle it to resume at the reset.".into());
+            }
+            let pending_req: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                      WHERE thread_id=?1 AND status='pending')",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            let latest_run: Option<(String, String, Option<String>, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT run_id, status, completed_at, json_extract(payload_json,'$.requestedAt'),
+                      json_extract(payload_json,'$.rootNodeId')
+                      FROM orchestration_v2_projection_runs
+                      WHERE thread_id=?1 AND json_extract(payload_json,'$.startedAt') IS NOT NULL
+                      ORDER BY ordinal DESC LIMIT 1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()
+                .map_err(sql)?;
+            let run_ok = latest_run
+                .as_ref()
+                .is_some_and(|(run_id, status, _, _, _)| {
+                    status == "failed" && recovery["runId"].as_str() == Some(run_id.as_str())
+                });
+            let run_anchor_ms = latest_run
+                .as_ref()
+                .and_then(|(_, _, completed, requested, _)| {
+                    completed.as_deref().or(requested.as_deref())
+                })
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| dt.timestamp_millis());
+            let failure_item: Option<String> = if let Some((run_id, _, _, _, Some(root_node))) =
+                &latest_run
+            {
+                tx.query_row(
+                    "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                      WHERE thread_id=?1 AND run_id=?2 AND node_id=?3 AND type='error' AND status='failed'
+                      ORDER BY updated_at DESC, ordinal DESC, turn_item_id DESC LIMIT 1",
+                    params![id, run_id, root_node],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql)?
+            } else {
+                None
+            };
+            let failure_ok = failure_item
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .is_some_and(|item| {
+                    item["failure"]["class"] == "usage_limit"
+                        && item["failure"]["resetAt"].as_str() == Some(reset_str)
+                });
+            if reset_ms.is_none()
+                || !thread["archivedAt"].is_null()
+                || !run_ok
+                || !failure_ok
+                || reset_ms
+                    .zip(run_anchor_ms)
+                    .is_some_and(|(reset, anchor)| reset <= anchor)
+                || pending_req
+            {
+                return Err(
+                    "The provider limit changed before recovery could be configured.".into(),
+                );
+            }
+        }
         if kind == "thread.snooze" {
             let time = chrono::DateTime::parse_from_rfc3339(required(cmd, "snoozedUntil")?)
                 .map_err(|_| "Invalid snooze timestamp")?;
@@ -1358,6 +1441,97 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_recovery_validation_checks_reset_settled_and_usage_limit_failure() {
+        let db = Database::open_in_memory();
+        let now = "2026-01-01T10:00:00Z";
+        db.create_thread(
+            &json!({"id":"t","projectId":"p","title":"Test","runtimeMode":"full-access",
+            "interactionMode":"default","providerInstanceId":"codex","updatedAt":now}),
+            "create",
+            now,
+        )
+        .unwrap();
+        let (_, run_id) = db
+            .add_user_message("t", "m1", &json!({"text":"Hi"}), "hi", "running", now)
+            .unwrap();
+        // Mark run failed with a structured usage_limit error item.
+        {
+            let conn = db.conn.lock().unwrap();
+            let root_node: String = conn
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.rootNodeId') FROM orchestration_v2_projection_runs WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE orchestration_v2_projection_runs SET status='failed', completed_at=?2,
+                  payload_json=json_set(payload_json,'$.status','failed','$.completedAt',?2,'$.startedAt',?2)
+                  WHERE run_id=?1",
+                params![run_id, now],
+            )
+            .unwrap();
+            let err_item = json!({
+                "id":"err-1","threadId":"t","runId":run_id,"nodeId":root_node,"ordinal":99,"type":"error","status":"failed",
+                "updatedAt":now,"failure":{"class":"usage_limit","resetAt":"2026-01-01T12:00:00Z"}
+            });
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items
+                  (turn_item_id,thread_id,run_id,node_id,ordinal,type,status,updated_at,payload_json)
+                 VALUES ('err-1','t',?1,?2,99,'error','failed',?3,?4)",
+                params![run_id, root_node, now, err_item.to_string()],
+            )
+            .unwrap();
+        }
+        // Past reset time with snooze=true is rejected.
+        let past = db.thread_command(
+            &json!({
+                "type":"thread.metadata.update","commandId":"c-past","threadId":"t",
+                "limitRecovery":{"runId":run_id,"resetAt":"2026-01-01T09:00:00Z","snooze":true}
+            }),
+            now,
+        );
+        assert!(past.unwrap_err().contains("reset time has passed"));
+
+        // Mismatched reset time is rejected.
+        let mismatch = db.thread_command(
+            &json!({
+                "type":"thread.metadata.update","commandId":"c-mismatch","threadId":"t",
+                "limitRecovery":{"runId":run_id,"resetAt":"2026-01-01T13:00:00Z","snooze":true}
+            }),
+            now,
+        );
+        assert!(mismatch.unwrap_err().contains("provider limit changed"));
+
+        // Valid recovery succeeds and snoozes until reset.
+        let ok = db.thread_command(
+            &json!({
+                "type":"thread.metadata.update","commandId":"c-ok","threadId":"t",
+                "limitRecovery":{"runId":run_id,"resetAt":"2026-01-01T12:00:00Z","snooze":true,"autoResume":true}
+            }),
+            now,
+        );
+        assert!(ok.is_ok());
+        let thread = db.thread_payload("t").unwrap();
+        assert_eq!(thread["snoozedUntil"], "2026-01-01T12:00:00Z");
+
+        // Settled thread rejects limit recovery.
+        db.thread_command(
+            &json!({"type":"thread.settle","commandId":"c-settle","threadId":"t"}),
+            now,
+        )
+        .unwrap();
+        let settled = db.thread_command(
+            &json!({
+                "type":"thread.metadata.update","commandId":"c-settled","threadId":"t",
+                "limitRecovery":{"runId":run_id,"resetAt":"2026-01-01T12:00:00Z","snooze":false}
+            }),
+            now,
+        );
+        assert!(settled.unwrap_err().contains("thread is settled"));
+    }
 
     #[test]
     fn pin_promotes_settled_thread_and_clears_snooze() {

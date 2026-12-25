@@ -436,6 +436,123 @@ pub(crate) fn record_created(state: &AppState, cmd: &Value) -> Result<i64, Strin
     Ok(seq)
 }
 
+fn compact_text(text: &str, max_len: usize) -> String {
+    let compacted = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = compacted.chars().collect();
+    if chars.len() <= max_len {
+        return compacted;
+    }
+    let keep = max_len.saturating_sub(3);
+    format!("{}...", chars[..keep].iter().collect::<String>())
+}
+
+fn summarize_delta_item(item: &Value) -> Option<String> {
+    match item["type"].as_str()? {
+        "user_message" => Some(format!(
+            "- User: {}",
+            compact_text(item["text"].as_str().unwrap_or_default(), 240)
+        )),
+        "assistant_message" => Some(format!(
+            "- Assistant: {}",
+            compact_text(item["text"].as_str().unwrap_or_default(), 240)
+        )),
+        "command_execution" => Some(format!(
+            "- Command: {}",
+            compact_text(item["input"].as_str().unwrap_or_default(), 240)
+        )),
+        "file_change" => {
+            let paths = item["changes"]
+                .as_array()
+                .filter(|changes| !changes.is_empty())
+                .map(|changes| {
+                    changes
+                        .iter()
+                        .filter_map(|change| change["path"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .or_else(|| item["fileName"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            Some(format!("- File change: {}", compact_text(&paths, 240)))
+        }
+        "checkpoint" => Some(format!(
+            "- Checkpoint: {} files",
+            item["files"].as_array().map_or(0, Vec::len)
+        )),
+        "handoff" => Some(format!(
+            "- Handoff: {}",
+            compact_text(
+                item["summary"]
+                    .as_str()
+                    .or_else(|| item["strategy"].as_str())
+                    .unwrap_or_default(),
+                240
+            )
+        )),
+        _ => None,
+    }
+}
+
+fn format_merge_back_summary(payload: &Value) -> String {
+    let source = payload["sourceThreadId"].as_str().unwrap_or_default();
+    let target = payload["targetThreadId"].as_str().unwrap_or_default();
+    let items = list(payload, "rs3InheritedTurnItems");
+    let mut item_lines = Vec::new();
+    let mut from = u64::MAX;
+    let mut to = 0u64;
+    for row in items {
+        let item = &row["item"];
+        if let Some(ordinal) = item["ordinal"].as_u64() {
+            from = from.min(ordinal);
+            to = to.max(ordinal);
+        }
+        if let Some(line) = summarize_delta_item(item) {
+            item_lines.push(line);
+        }
+    }
+    let (from, to) = if from == u64::MAX { (1, 1) } else { (from, to) };
+    let mut lines = vec![
+        "Merge-back context from forked conversation.".to_owned(),
+        format!("Source thread: {source}"),
+        format!("Target thread: {target}"),
+        format!("Covered fork runs: {from}-{to}"),
+        String::new(),
+        "Fork delta:".to_owned(),
+    ];
+    if item_lines.is_empty() {
+        lines.push("- No user-visible delta items.".to_owned());
+    } else {
+        lines.extend(item_lines);
+    }
+    lines.join("\n")
+}
+
+fn format_fork_context(payload: &Value, remaining: &mut usize) -> String {
+    let mut parts = Vec::new();
+    for row in list(payload, "rs3InheritedTurnItems").iter().rev() {
+        let item = &row["item"];
+        let role = match item["type"].as_str() {
+            Some("user_message") => "User",
+            Some("assistant_message") => "Assistant",
+            _ => continue,
+        };
+        let Some(text) = item["text"].as_str() else {
+            continue;
+        };
+        let mut end = text.len().min(*remaining);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            break;
+        }
+        parts.push(format!("{role}: {}", &text[..end]));
+        *remaining = remaining.saturating_sub(end);
+    }
+    parts.reverse();
+    parts.join("\n\n")
+}
+
 pub(crate) fn pending_context(state: &AppState, thread: &str) -> (String, Vec<String>) {
     let conn = state.db.conn.lock().unwrap();
     let Ok(mut statement) = conn.prepare(
@@ -446,8 +563,8 @@ pub(crate) fn pending_context(state: &AppState, thread: &str) -> (String, Vec<St
         return (String::new(), Vec::new());
     };
     let mut ids = Vec::new();
-    let mut parts = Vec::new();
-    let mut count = 0;
+    let mut blocks = Vec::new();
+    let mut remaining = 64_000usize;
     for raw in records.flatten() {
         let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
             continue;
@@ -456,29 +573,19 @@ pub(crate) fn pending_context(state: &AppState, thread: &str) -> (String, Vec<St
             continue;
         };
         ids.push(id.to_owned());
-        for row in list(&payload, "rs3InheritedTurnItems").iter().rev() {
-            let item = &row["item"];
-            let role = match item["type"].as_str() {
-                Some("user_message") => "User",
-                Some("assistant_message") => "Assistant",
-                _ => continue,
-            };
-            let Some(text) = item["text"].as_str() else {
-                continue;
-            };
-            let mut end = text.len().min(64_000usize.saturating_sub(count));
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == 0 {
-                break;
-            }
-            parts.push(format!("{role}: {}", &text[..end]));
-            count += end;
+        let block = if payload["type"] == "merge_back" {
+            let summary = format_merge_back_summary(&payload);
+            remaining = remaining.saturating_sub(summary.len());
+            summary
+        } else {
+            format_fork_context(&payload, &mut remaining)
+        };
+        if !block.is_empty() {
+            blocks.push(block);
         }
     }
-    parts.reverse();
-    (parts.join("\n\n"), ids)
+    blocks.reverse();
+    (blocks.join("\n\n"), ids)
 }
 
 pub(crate) fn consume_context(
@@ -499,4 +606,55 @@ pub(crate) fn consume_context(
         ).map_err(err)?;
     }
     tx.commit().map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_back_summary_matches_typescript_format() {
+        let payload = json!({
+            "type": "merge_back",
+            "sourceThreadId": "fork-1",
+            "targetThreadId": "main-1",
+            "rs3InheritedTurnItems": [
+                {"item": {"ordinal": 2, "type": "user_message", "text": "Fix the   parser"}},
+                {"item": {"ordinal": 3, "type": "command_execution", "input": "cargo test"}},
+                {"item": {"ordinal": 4, "type": "file_change", "changes": [{"path": "src/a.rs"}, {"path": "src/b.rs"}]}},
+                {"item": {"ordinal": 5, "type": "checkpoint", "files": ["a", "b"]}},
+                {"item": {"ordinal": 6, "type": "assistant_message", "text": "Done!"}},
+            ]
+        });
+        let summary = format_merge_back_summary(&payload);
+        assert_eq!(
+            summary,
+            [
+                "Merge-back context from forked conversation.",
+                "Source thread: fork-1",
+                "Target thread: main-1",
+                "Covered fork runs: 2-6",
+                "",
+                "Fork delta:",
+                "- User: Fix the parser",
+                "- Command: cargo test",
+                "- File change: src/a.rs, src/b.rs",
+                "- Checkpoint: 2 files",
+                "- Assistant: Done!",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn merge_back_summary_handles_empty_delta() {
+        let payload = json!({
+            "type": "merge_back",
+            "sourceThreadId": "fork-1",
+            "targetThreadId": "main-1",
+            "rs3InheritedTurnItems": []
+        });
+        let summary = format_merge_back_summary(&payload);
+        assert!(summary.contains("- No user-visible delta items."));
+    }
 }
