@@ -230,22 +230,17 @@ async fn thread_view(
             Json(body).into_response()
         }
         "bounded" => {
-            let Some(projection) = state.db.thread_projection_window(&thread, Some(502)) else {
+            let Some(mut projection) = state.db.thread_projection(&thread) else {
                 return missing_thread();
             };
-            bounded(projection, sequence, &headers, &query)
+            annotate_attempts(&state, &mut projection);
+            bounded(projection, sequence, &headers, &query, &state)
         }
         "history" => {
-            let windowed = state.db.thread_projection_window(&thread, Some(1202));
-            let Some(mut projection) = windowed.or_else(|| state.db.thread_projection(&thread))
-            else {
+            let Some(mut projection) = state.db.thread_projection(&thread) else {
                 return missing_thread();
             };
-            if history_needs_full(&projection, &query) {
-                if let Some(full) = state.db.thread_projection(&thread) {
-                    projection = full;
-                }
-            }
+            annotate_attempts(&state, &mut projection);
             match history(&projection, sequence, &query) {
                 Ok(page) => Json(page).into_response(),
                 Err(()) => error(
@@ -990,22 +985,260 @@ fn row_window(
     start
 }
 
-fn history_needs_full(projection: &Value, query: &Options) -> bool {
-    let Some(encoded) = query.get("cursor") else {
-        return false;
+/// Turn rows carry the attempt their node's latest attempt names, and whether their work
+/// output stays inline, as the TS history index joins them.
+fn annotate_attempts(state: &AppState, projection: &mut Value) {
+    let conn = state.db.conn.lock().unwrap();
+    let mut attempts: HashMap<(String, String), Vec<(i64, String, String)>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT run_id, root_node_id, attempt_ordinal, attempt_id, status FROM orchestration_v2_projection_run_attempts",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        }) {
+            for (run, root, ordinal, id, status) in rows.flatten() {
+                attempts.entry((run, root)).or_default().push((ordinal, id, status));
+            }
+        }
+    }
+    let mut roots: HashMap<String, String> = HashMap::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT node_id, root_node_id FROM orchestration_v2_projection_nodes")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (node, root) in rows.flatten() {
+                roots.insert(node, root);
+            }
+        }
+    }
+    let mut inline: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE inline_work_output = 1",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            inline.extend(rows.flatten());
+        }
+    }
+    drop(conn);
+    let Some(rows) = projection["visibleTurnItems"].as_array_mut() else {
+        return;
     };
-    let Ok(decoded) = URL_SAFE_NO_PAD.decode(encoded) else {
-        return false;
-    };
-    let Ok(cursor) = serde_json::from_slice::<Value>(&decoded) else {
-        return false;
-    };
-    !list(projection, "visibleTurnItems")
-        .iter()
-        .any(|row| row["sourceItemId"] == cursor["si"] && row["sourceThreadId"] == cursor["st"])
+    for row in rows {
+        let id = row["sourceItemId"].as_str().unwrap_or_default().to_owned();
+        let run = row["item"]["runId"].as_str().map(str::to_owned);
+        let node = row["item"]["nodeId"].as_str().map(str::to_owned);
+        if inline.contains(&id) {
+            row["item"]["persistentOutput"] = json!(true);
+        }
+        let Some(run) = run else { continue };
+        let root = node
+            .as_ref()
+            .and_then(|node| roots.get(node).cloned())
+            .or(node);
+        let Some(root) = root else { continue };
+        if let Some(list) = attempts.get(&(run, root)) {
+            if let Some((_, attempt, status)) = list.iter().max_by_key(|(ordinal, _, _)| *ordinal) {
+                row["item"]["attemptId"] = json!(attempt);
+                row["item"]["attemptStatus"] = json!(status);
+            }
+        }
+    }
 }
 
-fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap, query: &Options) -> Response {
+fn message_order(left: &Value, right: &Value, field: &str) -> std::cmp::Ordering {
+    left[field]
+        .as_str()
+        .unwrap_or_default()
+        .cmp(right[field].as_str().unwrap_or_default())
+        .then_with(|| {
+            left["id"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(right["id"].as_str().unwrap_or_default())
+        })
+}
+
+/// Messages a bounded snapshot keeps, as the TS bounded projection retains them.
+fn retain_bounded_messages(projection: &mut Value, window: &[Value], prune: bool) {
+    let runs = list(projection, "runs").to_vec();
+    let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut retained_runs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let latest = runs
+        .iter()
+        .max_by_key(|run| run["ordinal"].as_i64().unwrap_or(0))
+        .and_then(|run| run["id"].as_str())
+        .map(str::to_owned);
+    for run in &runs {
+        let id = run["id"].as_str().unwrap_or_default();
+        let active = matches!(
+            run["status"].as_str(),
+            Some("preparing" | "starting" | "running" | "waiting" | "queued")
+        );
+        if latest.as_deref() == Some(id) || active {
+            retained_runs.insert(id.to_owned());
+            if let Some(user) = run["userMessageId"].as_str() {
+                wanted.insert(user.to_owned());
+            }
+        }
+    }
+    if !prune {
+        if let Some(messages) = projection["messages"].as_array_mut() {
+            messages.retain(|message| {
+                message["id"].as_str().is_some_and(|id| wanted.contains(id))
+                    || message["runId"]
+                        .as_str()
+                        .is_some_and(|run| retained_runs.contains(run))
+                    || message.get("delegatedCompletion").is_some()
+                    || message["workflowScript"] == true
+            });
+        }
+        return;
+    }
+    for row in window {
+        if let Some(id) = row["item"]["messageId"].as_str() {
+            wanted.insert(id.to_owned());
+        }
+    }
+    let turn_runs: std::collections::HashSet<String> = window
+        .iter()
+        .filter(|row| row["visibility"] == "local")
+        .filter_map(|row| row["item"]["runId"].as_str().map(str::to_owned))
+        .collect();
+    let mut latest_assistant_runs = retained_runs.clone();
+    for provider_thread in list(projection, "providerThreads") {
+        for task in list(provider_thread, "pendingBackgroundTasks") {
+            if let Some(run) = task["runId"].as_str() {
+                latest_assistant_runs.insert(run.to_owned());
+            }
+        }
+    }
+    for checkpoint in list(projection, "checkpoints") {
+        if let Some(run) = checkpoint["runId"].as_str() {
+            latest_assistant_runs.insert(run.to_owned());
+        }
+    }
+    for handoff in list(projection, "contextHandoffs") {
+        if let Some(id) = handoff["summaryMessageId"].as_str() {
+            wanted.insert(id.to_owned());
+        }
+    }
+    for run in &runs {
+        if let Some(id) = run["delegatedCompletion"]["delivery"]["messageId"].as_str() {
+            wanted.insert(id.to_owned());
+        }
+        let id = run["id"].as_str().unwrap_or_default();
+        if (latest_assistant_runs.contains(id) || turn_runs.contains(id))
+            && run["userMessageId"].as_str().is_some()
+        {
+            wanted.insert(run["userMessageId"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    let messages = list(projection, "messages").to_vec();
+    if let Some(latest_user) = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .max_by(|a, b| message_order(a, b, "updatedAt"))
+    {
+        if let Some(id) = latest_user["id"].as_str() {
+            wanted.insert(id.to_owned());
+        }
+    }
+    let thread = &projection["thread"];
+    if thread["lineage"]["relationshipToParent"] == "subagent"
+        && thread["creationSource"] == "provider"
+    {
+        if let Some(first_user) = messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .min_by(|a, b| message_order(a, b, "createdAt"))
+        {
+            if let Some(id) = first_user["id"].as_str() {
+                wanted.insert(id.to_owned());
+            }
+        }
+    }
+    for run in &latest_assistant_runs {
+        if let Some(message) = messages
+            .iter()
+            .filter(|message| {
+                message["runId"].as_str() == Some(run.as_str())
+                    && message["role"] == "assistant"
+                    && message["streaming"] != true
+            })
+            .max_by(|a, b| message_order(a, b, "createdAt"))
+        {
+            if let Some(id) = message["id"].as_str() {
+                wanted.insert(id.to_owned());
+            }
+        }
+    }
+    if let Some(messages) = projection["messages"].as_array_mut() {
+        messages.retain(|message| {
+            message["id"].as_str().is_some_and(|id| wanted.contains(id))
+                || message["streaming"] == true
+                || (message["role"] == "user"
+                    && message["runId"]
+                        .as_str()
+                        .is_some_and(|run| latest_assistant_runs.contains(run)))
+                || message["workflowScript"] == true
+        });
+    }
+}
+
+/// Pending approval and question cards outlive their turn's window, as the TS bounded snapshot keeps them.
+fn pending_cards(
+    state: &AppState,
+    thread: &str,
+    retained: &std::collections::HashSet<String>,
+) -> Vec<Value> {
+    let conn = state.db.conn.lock().unwrap();
+    let mut cards = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT item.payload_json, item.ordinal, item.turn_item_id
+         FROM orchestration_v2_projection_runtime_requests AS request
+         CROSS JOIN orchestration_v2_projection_turn_items AS item
+           ON item.node_id = request.node_id
+           AND item.type IN ('approval_request', 'user_input_request')
+           AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
+         WHERE request.thread_id = ?1 AND request.status = 'pending'
+           AND item.thread_id = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![thread], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }) {
+            for (payload, ordinal, id) in rows.flatten() {
+                if retained.contains(&id) {
+                    continue;
+                }
+                if let Ok(item) = serde_json::from_str::<Value>(&payload) {
+                    cards.push((ordinal, id, item));
+                }
+            }
+        }
+    }
+    cards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    cards.into_iter().map(|(_, _, item)| item).collect()
+}
+
+fn bounded(
+    mut projection: Value,
+    sequence: i64,
+    headers: &HeaderMap,
+    query: &Options,
+    state: &AppState,
+) -> Response {
     if let Some(plans) = projection["plans"].as_array_mut() {
         let latest = plans
             .iter()
@@ -1019,7 +1252,14 @@ fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap, query: &Op
     if let Some(handoffs) = projection["contextHandoffs"].as_array_mut() {
         handoffs.retain(|handoff| matches!(handoff["status"].as_str(), Some("pending" | "ready")));
     }
-    let items = list(&projection, "visibleTurnItems");
+    let unfolded = list(&projection, "visibleTurnItems");
+    // Folding happens before the window is chosen, so the window counts the rows that stay.
+    let folded = if flag(query, "deferWork") {
+        defer_rows(unfolded, &projection, flag(query, "deferTurns"), None)
+    } else {
+        unfolded.to_vec()
+    };
+    let items = folded.as_slice();
     let start = row_window(items, 75, 500, 10, 150, true, 1_048_576);
     let next = if start > 0 {
         items.get(start).map(|row| cursor(row, sequence))
@@ -1031,51 +1271,63 @@ fn bounded(mut projection: Value, sequence: i64, headers: &HeaderMap, query: &Op
         .rev()
         .find(|row| row["visibility"] == "local")
         .and_then(|row| row["item"]["ordinal"].as_u64());
-    let window = if flag(query, "deferWork") {
-        defer_rows(
-            &items[start..],
-            &projection,
-            flag(query, "deferTurns"),
-            None,
-        )
-    } else {
-        items[start..].to_vec()
-    };
-    let selected: std::collections::HashSet<_> = window
-        .iter()
-        .filter_map(|row| row["item"]["messageId"].as_str().map(str::to_owned))
-        .collect();
-    let keep_runs: std::collections::HashSet<_> = list(&projection, "runs")
-        .iter()
-        .rev()
-        .enumerate()
-        .filter(|(index, run)| {
-            *index == 0
-                || matches!(
-                    run["status"].as_str(),
-                    Some("preparing" | "queued" | "starting" | "running" | "waiting")
-                )
-        })
-        .filter_map(|(_, run)| run["id"].as_str().map(str::to_owned))
-        .collect();
-    if let Some(messages) = projection["messages"].as_array_mut() {
-        messages.retain(|message| {
-            message["id"]
-                .as_str()
-                .is_some_and(|id| selected.contains(id))
-                || message["runId"]
-                    .as_str()
-                    .is_some_and(|run| keep_runs.contains(run))
-                || message["workflowScript"] == true
-                || message.get("delegatedCompletion").is_some()
-                || (flag(query, "pruneOffWindowMessages") && message["role"] == "user")
-        });
-    }
-    projection["turnItems"] = json!(window
+    let window = items[start..].to_vec();
+    retain_bounded_messages(
+        &mut projection,
+        &window,
+        flag(query, "pruneOffWindowMessages"),
+    );
+    let mut turn_items: Vec<Value> = window
         .iter()
         .filter(|row| row["visibility"] == "local")
-        .map(|row| &row["item"])
-        .collect::<Vec<_>>());
+        .map(|row| row["item"].clone())
+        .collect();
+    let retained: std::collections::HashSet<String> = turn_items
+        .iter()
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    let thread_id = projection["thread"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let mut pending = pending_cards(state, &thread_id, &retained);
+    let pending_ids: std::collections::HashSet<String> = list(&projection, "runtimeRequests")
+        .iter()
+        .filter(|request| request["status"] == "pending")
+        .filter_map(|request| request["id"].as_str().map(str::to_owned))
+        .collect();
+    for item in list(&projection, "turnItems") {
+        let id = item["id"].as_str().unwrap_or_default();
+        if retained.contains(id) || pending.iter().any(|card| card["id"] == id) {
+            continue;
+        }
+        let dependency = item["type"] == "run_interrupt_request"
+            || (matches!(
+                item["type"].as_str(),
+                Some("user_input_request" | "approval_request")
+            ) && item["requestId"]
+                .as_str()
+                .is_some_and(|request| pending_ids.contains(request)));
+        if dependency {
+            pending.push(item.clone());
+        }
+    }
+    if !pending.is_empty() {
+        turn_items.extend(pending);
+        turn_items.sort_by(|left, right| {
+            left["ordinal"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&right["ordinal"].as_i64().unwrap_or(0))
+                .then_with(|| {
+                    left["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(right["id"].as_str().unwrap_or_default())
+                })
+        });
+    }
+    projection["turnItems"] = json!(turn_items);
     projection["visibleTurnItems"] = json!(window);
     let mut result = json!({
         "snapshotSequence":sequence, "projection":projection, "historyCursor":next,
@@ -1134,7 +1386,17 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
     {
         return Err(());
     }
-    let rows = list(projection, "visibleTurnItems");
+    let original = list(projection, "visibleTurnItems");
+    let through = query.get("throughEntryId").map(String::as_str);
+    let view = query.get("view").map(String::as_str);
+    // Deferred history folds the whole timeline before paging, as the TS history does.
+    let fold_first = view.is_none() && flag(query, "deferWork");
+    let folded = if fold_first {
+        defer_rows(original, projection, flag(query, "deferTurns"), through)
+    } else {
+        original.to_vec()
+    };
+    let rows = original;
     let end = rows
         .iter()
         .position(|row| {
@@ -1170,13 +1432,34 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
             }
         });
 
-    let through = query.get("throughEntryId").map(String::as_str);
+    let end = if !fold_first || end >= original.len() {
+        if fold_first && end >= original.len() {
+            folded.len()
+        } else {
+            end
+        }
+    } else {
+        let boundary = &original[end];
+        folded
+            .iter()
+            .position(|row| {
+                row["sourceItemId"] == boundary["sourceItemId"]
+                    && row["sourceThreadId"] == boundary["sourceThreadId"]
+            })
+            .unwrap_or_else(|| {
+                let position = boundary["position"].as_u64().unwrap_or(0);
+                folded
+                    .iter()
+                    .position(|row| row["position"].as_u64().unwrap_or(0) >= position)
+                    .unwrap_or(folded.len())
+            })
+    };
+    let rows = folded.as_slice();
     let anchor = through.and_then(|id| {
         rows[..end]
             .iter()
             .position(|row| row["sourceItemId"] == id || row["item"]["messageId"] == id)
     });
-    let view = query.get("view").map(String::as_str);
     let mut detached = false;
     let mut end = end;
     let start = if view == Some("work") {
@@ -1209,7 +1492,7 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
     } else {
         None
     };
-    let mut items: Vec<_> = rows[start..end]
+    let items: Vec<_> = rows[start..end]
         .iter()
         .filter(|row| match view {
             Some("conversation") => conversation(&row["item"]),
@@ -1233,9 +1516,6 @@ fn history(projection: &Value, sequence: i64, query: &Options) -> Result<Value, 
         })
         .cloned()
         .collect();
-    if view.is_none() && flag(query, "deferWork") {
-        items = defer_rows(&items, projection, flag(query, "deferTurns"), through);
-    }
     let messages: Vec<_> = list(projection, "messages")
         .iter()
         .filter(|message| {
