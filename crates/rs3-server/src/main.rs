@@ -37,6 +37,7 @@ mod http_auth;
 mod integrations;
 mod issues;
 mod keybindings;
+mod local_synthesis;
 mod maintenance;
 mod mcp_gateway;
 mod mcp_oauth;

@@ -821,7 +821,7 @@ const fs = require('fs');
     }
 }
 
-fn which_cli(names: &[&str]) -> Option<String> {
+pub(crate) fn which_cli(names: &[&str]) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     for name in names {
         for dir in std::env::split_paths(&path) {
@@ -1437,54 +1437,44 @@ async fn openrouter_models() -> Response {
 }
 
 fn local_synth_models() -> Vec<Value> {
-    vec![
-        json!({
-            "id": "kokoro-82m",
-            "name": "Kokoro",
-            "description": "Natural voices, most of them English.",
-            "filename": "Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf",
-            "repo": "audio-cpp/audio.cpp-gguf",
-            "revision": "dac3915042a8ddfbb79f87b108214fda57e4b753",
-            "size": 189550976,
-            "sha256": "9a4ca6176460cdc8c7845b804c0bbe85a4791ee3ffff568a3fdadbb708c63f47",
-            "voices": ["af_heart", "af_alloy", "am_adam", "bf_emma"],
-            "languages": ["en", "es", "fr", "hi", "it", "pt"],
-            "recommended": true,
-            "appliesSpeed": true
-        }),
-        json!({
-            "id": "piper-lessac",
-            "name": "Piper",
-            "description": "One English voice. Tiny, and fast on any computer.",
-            "filename": "Piper-TTS-GGUF/piper-en-us-lessac-medium-orig.gguf",
-            "repo": "audio-cpp/audio.cpp-gguf",
-            "revision": "dac3915042a8ddfbb79f87b108214fda57e4b753",
-            "size": 62662016,
-            "sha256": "12432fab389024e7f839fbc0d989afba46e74bf0d2fa75495642b3ae44a4b093",
-            "voices": ["lessac"],
-            "languages": ["en"],
-            "appliesSpeed": true
-        }),
-        json!({
-            "id": "qwen3-tts-1.7b",
-            "name": "Qwen3-TTS 1.7B",
-            "description": "The most natural voices, and the most accurate. Needs a GPU and about 7 GB of memory.",
-            "filename": "Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
-            "repo": "audio-cpp/audio.cpp-gguf",
-            "revision": "dac3915042a8ddfbb79f87b108214fda57e4b753",
-            "size": 2817055200u64,
-            "sha256": "c8ac3f94b6e73f137c0e7ecc9270bc8faec7a476ff799b87e48844d1d0987ac3",
-            "voices": ["Ryan", "Aiden", "Vivian"],
-            "languages": ["en", "zh"],
-            "recommended": true
-        }),
-    ]
+    crate::local_synthesis::catalog_models()
+        .iter()
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "name": model.name,
+                "description": model.description,
+                "filename": model.file.filename,
+                "repo": model.file.id,
+                "revision": model.file.revision,
+                "size": model.file.size,
+                "sha256": model.file.sha256,
+                "voices": model.voices.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+                "languages": model.languages,
+                "recommended": model.recommended,
+                "appliesSpeed": model.applies_speed
+            })
+        })
+        .collect()
 }
 
 fn local_synth_model(id: &str) -> Option<Value> {
-    local_synth_models()
-        .into_iter()
-        .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+    crate::local_synthesis::model_by_id(id).map(|model| {
+        json!({
+            "id": model.id,
+            "name": model.name,
+            "description": model.description,
+            "filename": model.file.filename,
+            "repo": model.file.id,
+            "revision": model.file.revision,
+            "size": model.file.size,
+            "sha256": model.file.sha256,
+            "voices": model.voices.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            "languages": model.languages,
+            "recommended": model.recommended,
+            "appliesSpeed": model.applies_speed
+        })
+    })
 }
 
 fn synth_dir(state: &AppState) -> PathBuf {
@@ -1504,34 +1494,7 @@ fn synth_path(state: &AppState, model: &Value) -> PathBuf {
 }
 
 fn local_synth_catalog(state: &AppState) -> Value {
-    let models: Vec<Value> = local_synth_models()
-        .into_iter()
-        .map(|model| {
-            let ready = synth_path(state, &model).is_file();
-            json!({
-                "id": model["id"],
-                "name": model["name"],
-                "description": model["description"],
-                "voices": model["voices"],
-                "languages": model["languages"],
-                "recommended": model.get("recommended").cloned().unwrap_or(json!(false)),
-                "install": {
-                    "state": if ready { "installed" } else { "downloadable" },
-                    "size": model["size"]
-                },
-                "speedAppliedByProvider": model.get("appliesSpeed").cloned().unwrap_or(json!(false))
-            })
-        })
-        .collect();
-    json!({
-        "defaultModel": "kokoro-82m",
-        "apiKeyProvider": null,
-        "supportsModelSelection": true,
-        "supportsVoiceSelection": true,
-        "speedAppliedByProvider": true,
-        "wordTimings": "estimated",
-        "models": models
-    })
+    crate::local_synthesis::catalog_json(state)
 }
 
 async fn synthesis_models(state: &AppState, provider: &str) -> Response {
@@ -1699,20 +1662,73 @@ async fn download_local_synth(state: &AppState, body: &Bytes) -> Response {
     json_response(StatusCode::OK, local_synth_catalog(state))
 }
 
-async fn start_synthesis(state: &AppState, provider: &str, body: &Bytes) -> Response {
+fn valid_synthesis_request(request: &Value) -> bool {
+    let Some(text) = request.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    let text_utf16 = text.encode_utf16().count();
+    if text_utf16 == 0 || text_utf16 > 32_000 {
+        return false;
+    }
+    if let Some(model) = request.get("model") {
+        let Some(s) = model.as_str() else {
+            return false;
+        };
+        if s.encode_utf16().count() > 160 {
+            return false;
+        }
+    }
+    if let Some(voice) = request.get("voice") {
+        let Some(s) = voice.as_str() else {
+            return false;
+        };
+        if s.encode_utf16().count() > 160 {
+            return false;
+        }
+    }
+    if let Some(speed) = request.get("speed") {
+        let Some(n) = speed.as_f64() else {
+            return false;
+        };
+        if !n.is_finite() || !(0.7..=1.5).contains(&n) {
+            return false;
+        }
+    }
+    if let Some(language) = request.get("language") {
+        let Some(s) = language.as_str() else {
+            return false;
+        };
+        let len = s.encode_utf16().count();
+        if !(2..=16).contains(&len) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn start_synthesis(state: &Arc<AppState>, provider: &str, body: &Bytes) -> Response {
     let request: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return invalid("invalid_command"),
     };
-    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-    if text.is_empty() {
+    if !valid_synthesis_request(&request) {
         return invalid("invalid_command");
     }
+    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
     let audio = match provider {
-        "local" => match synthesize_local(state, &request) {
-            Ok(bytes) => bytes,
-            Err(reason) => return synthesis_error("local", &reason),
-        },
+        "local" => {
+            let state_c = Arc::clone(state);
+            let req_c = request.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::local_synthesis::synthesize(&state_c, &req_c)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(reason)) => return synthesis_error("local", &reason),
+                Err(_) => return synthesis_error("local", "unavailable"),
+            }
+        }
         "xai" | "openrouter" | "elevenlabs" => {
             match synthesize_cloud(state, provider, &request).await {
                 Ok(bytes) => bytes,
@@ -1722,8 +1738,8 @@ async fn start_synthesis(state: &AppState, provider: &str, body: &Bytes) -> Resp
         _ => return synthesis_error(provider, "unavailable"),
     };
     let token = uuid::Uuid::new_v4().to_string();
-    let words = estimate_words(text, 0.0, audio_duration_guess(&audio));
     let duration = audio_duration_guess(&audio);
+    let words = estimate_words(text, 0.0, duration);
     state.voice.synthesis.lock().unwrap().insert(
         token.clone(),
         SynthJob {
@@ -1734,66 +1750,6 @@ async fn start_synthesis(state: &AppState, provider: &str, body: &Bytes) -> Resp
         },
     );
     json_response(StatusCode::OK, json!({ "token": token }))
-}
-
-fn synthesize_local(state: &AppState, request: &Value) -> Result<Vec<u8>, String> {
-    let model_id = request
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("kokoro-82m");
-    let model = local_synth_model(model_id).ok_or_else(|| "model-unavailable".to_string())?;
-    let path = synth_path(state, &model);
-    if !path.is_file() {
-        return Err("missing-model".into());
-    }
-    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
-    let speed = request.get("speed").and_then(Value::as_f64).unwrap_or(1.0);
-    if let Some(wav) = synthesize_with_local_cli(&path, text, speed) {
-        return Ok(wav);
-    }
-    os_tts_mp3(text)
-}
-
-fn synthesize_with_local_cli(model_path: &Path, text: &str, speed: f64) -> Option<Vec<u8>> {
-    let cli = which_cli(&["kokoro", "piper"])?;
-    let dir = std::env::temp_dir().join(format!("rs3-tts-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).ok()?;
-    let out_wav = dir.join("out.wav");
-    let mut cmd = std::process::Command::new(&cli);
-    if cli.to_lowercase().contains("piper") {
-        cmd.args([
-            "--model",
-            model_path.to_str()?,
-            "--output_file",
-            out_wav.to_str()?,
-            "--length_scale",
-            &format!("{:.2}", (1.0 / speed.clamp(0.5, 2.0))),
-        ]);
-    } else {
-        cmd.args([
-            "--model",
-            model_path.to_str()?,
-            "--output",
-            out_wav.to_str()?,
-            "--speed",
-            &format!("{:.2}", speed.clamp(0.5, 2.0)),
-        ]);
-    }
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    use std::io::Write;
-    child.stdin.as_mut()?.write_all(text.as_bytes()).ok()?;
-    let status = child.wait().ok()?;
-    let result = if status.success() {
-        std::fs::read(&out_wav).ok()
-    } else {
-        None
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    result
 }
 
 async fn synthesize_cloud(
@@ -1863,62 +1819,6 @@ async fn synthesize_cloud(
         .await
         .map_err(|_| "unavailable".to_string())?
         .to_vec())
-}
-
-fn os_tts_mp3(text: &str) -> Result<Vec<u8>, String> {
-    let dir = std::env::temp_dir().join(format!("rs3-tts-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let wav = dir.join("out.wav");
-    let mp3 = dir.join("out.mp3");
-    #[cfg(windows)]
-    {
-        let escaped = text.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile('{}'); $s.Speak('{}'); $s.Dispose();",
-            wav.display(),
-            escaped
-        );
-        let status = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .status()
-            .map_err(|_| "unavailable".to_string())?;
-        if !status.success() {
-            return Err("unavailable".into());
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let status = std::process::Command::new("espeak")
-            .args(["-w", wav.to_str().unwrap_or("out.wav"), text])
-            .status()
-            .map_err(|_| "unavailable".to_string())?;
-        if !status.success() {
-            return Err("unavailable".into());
-        }
-    }
-    if let Some(ffmpeg) = which_cli(&["ffmpeg"]) {
-        let status = std::process::Command::new(ffmpeg)
-            .args([
-                "-y",
-                "-i",
-                wav.to_str().unwrap_or(""),
-                "-codec:a",
-                "libmp3lame",
-                "-q:a",
-                "4",
-                mp3.to_str().unwrap_or(""),
-            ])
-            .status()
-            .map_err(|_| "unavailable".to_string())?;
-        if status.success() {
-            let bytes = std::fs::read(&mp3).map_err(|_| "unavailable".to_string())?;
-            let _ = std::fs::remove_dir_all(&dir);
-            return Ok(bytes);
-        }
-    }
-    let bytes = std::fs::read(&wav).map_err(|_| "unavailable".to_string())?;
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(bytes)
 }
 
 fn estimate_words(text: &str, start: f64, duration: f64) -> Vec<Value> {
@@ -2384,6 +2284,81 @@ mod tests {
         assert_eq!(
             finalize_transcript("um open t3code and rustserver uh now", &opts),
             "open T3Code and RustServer now"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_synthesis_returns_ts_speech_synthesis_error_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let db = crate::db::Database::open(&home).unwrap();
+        let auth = crate::auth::Auth::load(&home, None).unwrap();
+        let settings = crate::settings::SettingsStore::load(&home).unwrap();
+        let state = Arc::new(AppState::new(
+            crate::bootstrap::Bootstrap::from_env(),
+            home,
+            db,
+            auth,
+            settings,
+            None,
+        ));
+
+        let body = Bytes::from(
+            json!({
+                "text": "Hello world",
+                "model": "kokoro-82m",
+                "voice": "af_heart",
+                "speed": 1.0,
+                "language": "en"
+            })
+            .to_string(),
+        );
+        let res = start_synthesis(&state, "local", &body).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "_tag": "SpeechSynthesisError",
+                "provider": "local",
+                "reason": "missing-model"
+            })
+        );
+
+        let unknown_body = Bytes::from(
+            json!({
+                "text": "Hello world",
+                "model": "unknown-model",
+                "voice": "",
+                "speed": 1.0,
+                "language": "en"
+            })
+            .to_string(),
+        );
+        let res = start_synthesis(&state, "local", &unknown_body).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "_tag": "SpeechSynthesisError",
+                "provider": "local",
+                "reason": "model-unavailable"
+            })
         );
     }
 }

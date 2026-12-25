@@ -342,7 +342,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | PATCH | /api/hooks/:hookId/:token | done | scheduled-task webhook; token and optional HMAC |
 | POST | /api/pull-requests/diff | done | authenticated pull request patch |
 | GET | /api/voice/synthesis/:provider/models | done | local catalog and cloud voice lists |
-| POST | /api/voice/synthesis/:provider/stream | partial | cloud TTS APIs; local speech uses the OS voice after the model file exists |
+| POST | /api/voice/synthesis/:provider/stream | partial | Cloud TTS APIs; local synthesis loads native audio.cpp (no kokoro/piper CLI or OS voice fallback) with the 37-model TS catalog, eSpeak env vars, voice files/clips, peak limiter, and TS 422 SpeechSynthesisError bodies. Still waits for full MP3 (via ffmpeg instead of lamejs) rather than live chunk streaming, runs in-process instead of an isolated worker, and omits the forced word-timing aligner. |
 | POST | /api/voice/synthesis/timings | done | estimated word timings for a synthesis token |
 | POST | /api/voice/synthesis/math | done | KaTeX plus Speech Rule Engine through node, or null words if unavailable |
 | POST | /api/voice/synthesis/local/prepare | done | 204 after local synthesis prepare |
