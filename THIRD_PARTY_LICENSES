@@ -4,7 +4,7 @@
 
 crates/rs3-server/src/orchestration_palette.rs is adapted from Ferrum's thread search (src/thread_search/scoring.rs and src/thread_search/older.rs, https://github.com/ttulttul/Ferrum), used under the MIT License.
 
-The Rust provider update runner and installer resolution under crates/rs3-server/src/providers are adapted from Ferrum's src/provider_status at commit 0372af95a2a951b730cfd4b1ca1a9980d728d671.
+The Rust provider update runner and installer resolution under crates/rs3-server/src/providers are adapted from Ferrum's src/provider_status at commit 0372af95a2a951b730cfd4b1ca1a9980d728d671. Provider protocol handling also uses that revision of src/local_services/provider_turns as a reference.
 
 MIT License
 

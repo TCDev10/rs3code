@@ -68,12 +68,14 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, owner: Strin
                         .unwrap_or("")
                         .to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    if matches!(
-                        method.as_str(),
-                        "secrets.answerRequest"
-                            | "server.checkSecretSource"
-                            | "server.updateProvider"
-                    ) {
+                    if payload["type"] == "runtime-request.respond"
+                        || matches!(
+                            method.as_str(),
+                            "secrets.answerRequest"
+                                | "server.checkSecretSource"
+                                | "server.updateProvider"
+                        )
+                    {
                         eprintln!("[rs3-server] rpc request {}: {method}", id.0);
                     } else {
                         eprintln!(

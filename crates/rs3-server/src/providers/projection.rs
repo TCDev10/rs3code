@@ -36,6 +36,22 @@ impl<'a> Projection<'a> {
             .set_native_thread_id(self.thread, &self.turn.run, native, &self.turn.cwd);
     }
 
+    pub fn set_native_turn(&self, native: &str) -> Result<(), String> {
+        self.state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE orchestration_v2_projection_runs
+             SET payload_json=json_set(payload_json,'$.rs3NativeTurnId',?3)
+             WHERE thread_id=?1 AND run_id=?2 AND status IN ('starting','running','waiting')",
+                params![self.thread, self.turn.run, native],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     pub fn item(&mut self, key: &str, status: &str, fields: Value) -> Result<(), String> {
         let run = &self.turn.run;
         let id = format!("turn-item:rs3:{run}:provider:{key}");
@@ -93,31 +109,53 @@ impl<'a> Projection<'a> {
             Database::append_thread_event(&tx, self.thread, "message.updated", "", &time, &message)
                 .map_err(|e| e.to_string())?;
         }
-        if item["type"] == "subagent" {
+        let child_message = if item["type"] == "subagent" {
+            let child = item["childThreadId"]
+                .as_str()
+                .ok_or("Missing subagent thread ID.")?;
+            Self::subagent_thread(&tx, self.thread, child, &item, &time)?;
+
             let task = json!({
                 "id":item["subagentId"],"threadId":self.thread,"runId":run,"parentNodeId":root,
                 "origin":"provider_native","createdBy":"agent","driver":self.turn.driver,"providerInstanceId":self.turn.instance,
-                "providerThreadId":null,"childThreadId":null,"nativeTaskRef":null,"prompt":item["prompt"],
+                "providerThreadId":null,"childThreadId":child,"nativeTaskRef":null,"prompt":item["prompt"],
                 "title":item["title"],"model":null,"status":status,"result":item["result"],
                 "startedAt":item["startedAt"],"updatedAt":time,"completedAt":item["completedAt"],
             });
             tx.execute(
                 "INSERT INTO orchestration_v2_projection_subagents
-                 (subagent_id,thread_id,run_id,parent_node_id,provider,provider_thread_id,origin,status,started_at,completed_at,updated_at,payload_json,driver,provider_instance_id)
-                 VALUES (?1,?2,?3,?4,?5,NULL,'provider_native',?6,?7,?8,?9,?10,?5,?11)
+                 (subagent_id,thread_id,run_id,parent_node_id,provider,provider_thread_id,origin,status,started_at,completed_at,updated_at,payload_json,driver,provider_instance_id,child_thread_id)
+                 VALUES (?1,?2,?3,?4,?5,NULL,'provider_native',?6,?7,?8,?9,?10,?5,?11,?12)
                  ON CONFLICT(subagent_id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at,
                     updated_at=excluded.updated_at,payload_json=excluded.payload_json",
                 params![item["subagentId"].as_str(),self.thread,run,root,self.turn.driver,status,
-                    item["startedAt"].as_str(),item["completedAt"].as_str(),time,task.to_string(),self.turn.instance],
+                    item["startedAt"].as_str(),item["completedAt"].as_str(),time,task.to_string(),self.turn.instance,child],
             ).map_err(|error| error.to_string())?;
             Database::append_thread_event(&tx, self.thread, "subagent.updated", "", &time, &task)
                 .map_err(|error| error.to_string())?;
-        }
+            terminal.then(|| {
+                (
+                    child.to_owned(),
+                    item["result"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+        } else {
+            None
+        };
         let seq =
             Database::append_thread_event(&tx, self.thread, "turn-item.updated", "", &time, &item)
                 .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         drop(connection);
+        if let Some((child, text)) = child_message {
+            let run = format!("run:thread:{child}:ordinal:1");
+            let child_seq = self
+                .state
+                .db
+                .add_assistant_message(&child, &run, &text, status, &time)?;
+            publish_shell(self.state, &child, child_seq);
+            publish_thread(self.state, &child);
+        }
         if terminal {
             self.items.remove(key);
         } else {
@@ -132,6 +170,51 @@ impl<'a> Projection<'a> {
         Ok(())
     }
 
+    fn subagent_thread(
+        conn: &rusqlite::Connection,
+        parent: &str,
+        child: &str,
+        item: &Value,
+        time: &str,
+    ) -> Result<(), String> {
+        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?1)",
+            [child],|row|row.get(0)).map_err(|error|error.to_string())?;
+        if exists {
+            return Ok(());
+        }
+        let parent_row: String = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+                [parent],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let root: Value = serde_json::from_str(&parent_row).map_err(|error| error.to_string())?;
+        let thread = json!({
+            "id":child,"projectId":root["projectId"],"title":item["title"].as_str().unwrap_or("Subagent"),
+            "providerInstanceId":item["providerInstanceId"],"modelSelection":root["modelSelection"],"runtimeMode":root["runtimeMode"],
+            "interactionMode":"default","branch":root["branch"],"worktreePath":root["worktreePath"],
+            "activeProviderThreadId":null,"createdBy":"agent","creationSource":"provider","createdAt":time,"updatedAt":time,
+            "lineage":{"parentThreadId":parent,"relationshipToParent":"subagent","rootThreadId":root["lineage"]["rootThreadId"].as_str().unwrap_or(parent)},
+            "forkedFrom":{"type":"node","nodeId":item["subagentId"]},"archivedAt":null,"deletedAt":null,"settledAt":null,
+            "settledOverride":null,"lastVisitedAt":null,
+        });
+        Database::insert_thread(conn, &thread, child, time)?;
+        Database::append_thread_event(conn, child, "thread.created", "", time, &thread)
+            .map_err(|error| error.to_string())?;
+        Database::insert_user_turn(
+            conn,
+            &thread,
+            child,
+            &format!("message:{child}:prompt"),
+            &json!({"text":item["prompt"],"attachments":[],"createdBy":"agent","creationSource":"provider"}),
+            "",
+            "running",
+            time,
+        )?;
+        Ok(())
+    }
+
     pub fn subagent(
         &mut self,
         key: &str,
@@ -143,7 +226,7 @@ impl<'a> Projection<'a> {
         self.item(&format!("subagent:{key}"), status, json!({
             "type":"subagent","subagentId":format!("node:rs3:{}:subagent:{key}",self.turn.run),
             "origin":"provider_native","driver":self.turn.driver,"providerInstanceId":self.turn.instance,
-            "childThreadId":null,"title":title,"prompt":prompt,"result":result,
+            "childThreadId":format!("thread:rs3:{}:subagent:{key}",self.turn.run),"title":title,"prompt":prompt,"result":result,
         }))
     }
 
@@ -203,5 +286,9 @@ impl Drop for Projection<'_> {
     fn drop(&mut self) {
         self.settle("interrupted");
         orchestration_runtime::session_ended(self.state, self.thread, &self.turn.run);
+        crate::mcp_gateway::revoke_provider_session(
+            self.state,
+            &format!("session:rs3:{}", self.turn.run),
+        );
     }
 }

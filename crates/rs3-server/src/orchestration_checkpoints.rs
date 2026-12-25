@@ -1330,7 +1330,7 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
         .unwrap_or_default();
     let driver = crate::orchestration::provider_driver(state, instance);
     let native = state.db.native_thread_id(thread).filter(|native| {
-        matches!(driver, Some("codex" | "pi"))
+        matches!(driver, Some("codex" | "cursor" | "opencode" | "pi"))
             && runs
                 .iter()
                 .any(|run| run["rs3NativeThreadId"] == native.as_str())
@@ -1380,6 +1380,12 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
     let native_cwd = native
         .as_ref()
         .map(|_| crate::threads::thread_cwd(state, &projection["thread"]));
+    let cursor_key = if driver == Some("cursor") && !known_removed.is_empty() {
+        let config = crate::providers::instance_config(state, instance, "cursor");
+        crate::providers::cursor_api_key(state, &config)
+    } else {
+        None
+    };
     let _workspace = state.turns.checkpoints.lock().unwrap();
     let mut conn = state.db.conn.lock().unwrap();
     let tx = conn
@@ -1465,6 +1471,11 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
                     let cfg = crate::providers::instance_config(state, instance,"pi");
                     runtime.block_on(crate::providers::rewind_pi(&cfg.binary("pi"),cwd,native,first_removed))
                         .map(Some)
+                } else if driver == Some("opencode") {
+                    let cfg = crate::providers::instance_config(state, instance,"opencode");
+                    runtime.block_on(crate::providers::rewind_opencode(&cfg,cwd,native,first_removed))
+                } else if driver == Some("cursor") {
+                    runtime.block_on(crate::providers::rewind_cursor(cwd,thread,instance,cursor_key,native,kept))
                 } else {
                     runtime.block_on(crate::codex_session::rewind(cwd,native,kept,&known_removed))
                         .map(|_| None)

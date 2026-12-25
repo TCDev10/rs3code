@@ -647,7 +647,12 @@ fn needs_opencode_server_restart(row: &Value) -> bool {
 // The command
 
 async fn run_command(update: &Update) -> Result<Option<i32>, String> {
-    let mut command = super::process::command_for(&update.executable);
+    let resolved = update
+        .env
+        .as_ref()
+        .and_then(|env| maintenance::resolve_command_path(&update.executable, env));
+    let mut command =
+        super::process::command_for(resolved.as_deref().unwrap_or(&update.executable));
     command
         .args(&update.args)
         .stdin(std::process::Stdio::null())

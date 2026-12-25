@@ -221,6 +221,7 @@ pub(super) async fn run(
     if admitted["turnId"] != native_turn {
         return Err("Muse returned an unrelated turn.".into());
     }
+    projection.set_native_turn(&native_turn)?;
     let mut stream = Turn::default();
     let text = tokio::time::timeout(
         Duration::from_secs(600),
@@ -261,7 +262,7 @@ impl Turn {
                 tokio::select! {
                     frame = host.read() => frame?,
                     Some(control) = controls.recv() => {
-                        self.respond(host, control).await?;
+                        self.respond(projection, host, turn_id, control).await?;
                         continue;
                     }
                 }
@@ -304,6 +305,25 @@ impl Turn {
                             let key = match params["field"].as_str() {
                                 None | Some("text") => "text",
                                 Some("output" | "visibleOutput") => "visibleOutput",
+                                Some(field) if field.starts_with("summary.") => {
+                                    let Some(index) = field[8..]
+                                        .parse::<usize>()
+                                        .ok()
+                                        .filter(|index| *index < 100)
+                                    else {
+                                        continue;
+                                    };
+                                    let mut summary =
+                                        item["summary"].as_array().cloned().unwrap_or_default();
+                                    if summary.len() <= index {
+                                        summary.resize_with(index + 1, || json!(""));
+                                    }
+                                    let current = summary[index].as_str().unwrap_or_default();
+                                    summary[index] = json!(format!("{current}{delta}"));
+                                    item["summary"] = json!(summary);
+                                    self.project(projection, id)?;
+                                    continue;
+                                }
                                 _ => continue,
                             };
                             let mut value = item[key].as_str().unwrap_or_default().to_owned();
@@ -318,16 +338,60 @@ impl Turn {
                 }
                 Some("userInput/requested") => {
                     if let Some(id) = params["userInputId"].as_str() {
+                        if self
+                            .requests
+                            .values()
+                            .any(|request| request["userInputId"] == id)
+                        {
+                            continue;
+                        }
                         let id = json!(format!("question:{id}"));
+                        let mut data = params.clone();
+                        if let Some(questions) = data["questions"].as_array_mut() {
+                            for question in questions {
+                                question["isOther"] = json!(true);
+                                question["required"] = json!(true);
+                                for field in ["minSelections", "maxSelections"] {
+                                    if let Some(value) = question["selection"].get(field).cloned() {
+                                        question[field] = value;
+                                    }
+                                }
+                            }
+                        }
                         let request = orchestration_runtime::begin(
                             projection.state,
                             projection.thread,
                             &projection.turn.run,
                             "user_input",
-                            params,
+                            &data,
                             &id,
                         )?;
                         self.requests.insert(request, params.clone());
+                    }
+                }
+                Some("approval/resolved" | "userInput/settled") => {
+                    let key = if frame["method"] == "approval/resolved" {
+                        "approvalId"
+                    } else {
+                        "userInputId"
+                    };
+                    if let Some(request) = params[key].as_str().and_then(|native| {
+                        self.requests
+                            .iter()
+                            .find(|(_, value)| value[key] == native)
+                            .map(|(id, _)| id.clone())
+                    }) {
+                        self.requests.remove(&request);
+                        let accepted = !matches!(
+                            params["decision"].as_str(),
+                            Some("denied" | "abort" | "deniedPolicyAmendment")
+                        ) && params["status"] != "cancelled";
+                        orchestration_runtime::provider_closed_request(
+                            projection.state,
+                            projection.thread,
+                            &request,
+                            accepted,
+                        )?;
                     }
                 }
                 Some("turn/completed") if params["turnId"] == turn_id => {
@@ -397,14 +461,6 @@ impl Turn {
         let Some(id) = params["approvalId"].as_str() else {
             return Ok(());
         };
-        if let Some(existing) = self
-            .requests
-            .values_mut()
-            .find(|request| request["approvalId"] == id)
-        {
-            *existing = params.clone();
-            return Ok(());
-        }
         let options: Vec<_> = params["availableChoices"]
             .as_array()
             .into_iter()
@@ -425,6 +481,20 @@ impl Turn {
         } else {
             "permission"
         };
+        if let Some((request, existing)) = self
+            .requests
+            .iter_mut()
+            .find(|(_, request)| request["approvalId"] == id)
+        {
+            orchestration_runtime::revise_approval(
+                projection.state,
+                projection.thread,
+                request,
+                &json!({"options":options,"prompt":launch["command"]}),
+            )?;
+            *existing = params.clone();
+            return Ok(());
+        }
         let request = orchestration_runtime::begin(
             projection.state,
             projection.thread,
@@ -437,7 +507,13 @@ impl Turn {
         Ok(())
     }
 
-    async fn respond(&mut self, host: &mut Host, control: Control) -> Result<(), String> {
+    async fn respond(
+        &mut self,
+        projection: &Projection<'_>,
+        host: &mut Host,
+        turn_id: &str,
+        control: Control,
+    ) -> Result<(), String> {
         match control {
             Control::Reply { request_id, reply } => {
                 let Some(request) = self.requests.remove(&request_id) else {
@@ -513,7 +589,27 @@ impl Turn {
             Control::StopTask { confirmed, .. } => {
                 let _ = confirmed.send(false);
             }
-            Control::Steer { .. } => {}
+            Control::Steer { message, item_id } => {
+                let accepted = if let Some(text) = message["text"].as_str() {
+                    host.call(
+                        "turn/steer",
+                        json!({
+                            "expectedTurnId":turn_id,"input":[{"type":"text","text":text}],
+                        }),
+                        None,
+                    )
+                    .await
+                    .is_ok_and(|result| result["turnId"] == turn_id)
+                } else {
+                    false
+                };
+                orchestration_runtime::finish_steer(
+                    projection.state,
+                    projection.thread,
+                    &item_id,
+                    accepted,
+                );
+            }
         }
         Ok(())
     }
@@ -528,5 +624,49 @@ fn decision(choice: &Value) -> Option<&'static str> {
         "denied" | "deniedPolicyAmendment" => Some("decline"),
         "abort" => Some("cancel"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_muse_permission_retains_vendor_choice_and_requirement() {
+        let tape=include_str!("../../../../apps/server/src/orchestration-v2/testkit/fixtures/muse_permission/muse_transcript.ndjson");
+        let rows: Vec<_> = tape
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect();
+        let approval = rows
+            .iter()
+            .find(|row| row["frame"]["method"] == "approval/requested")
+            .unwrap();
+        let decision_frame = rows
+            .iter()
+            .find(|row| row["frame"]["method"] == "approval/decide")
+            .unwrap();
+        let payload = &approval["frame"]["params"];
+        let chosen = &decision_frame["frame"]["params"];
+        assert_eq!(chosen["requirementId"], payload["currentRequirementId"]);
+        let choice = payload["availableChoices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|choice| choice["choiceId"] == chosen["choiceId"])
+            .unwrap();
+        assert!(decision(choice).is_some());
+        let (state, home) = super::super::tests::test_state();
+        let turn = super::super::tests::turn_fixture(&state, &home, "muse");
+        let projection = Projection::new(&state, "provider-replay", &turn).unwrap();
+        let mut stream = Turn::default();
+        stream.approval(&projection, payload).unwrap();
+        let projected = state.db.thread_projection("provider-replay").unwrap();
+        assert_eq!(projected["runtimeRequests"][0]["status"], "pending");
+        assert!(projected["turnItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "approval_request"));
     }
 }

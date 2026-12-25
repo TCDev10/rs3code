@@ -41,6 +41,11 @@ async fn drive(
 ) -> Result<String, String> {
     let turn = projection.turn;
     let init = client.initialize_for(Some(turn.driver)).await?;
+    let mut stream = Stream {
+        fx_steering: init.pointer("/agentCapabilities/_meta/fx/steering")
+            == Some(&Value::Bool(true)),
+        ..Stream::default()
+    };
     let mcp_servers = super::provider_mcp_servers(projection, &init);
     let params = json!({"cwd": cwd, "mcpServers": mcp_servers});
     let resume_method = if init["agentCapabilities"]["loadSession"] == true {
@@ -56,10 +61,12 @@ async fn drive(
     let session = if let (Some(native), Some(method)) = (&turn.native, resume_method) {
         let mut resume = params.clone();
         resume["sessionId"] = json!(native);
-        client.request(method, resume, 30_000).await?;
+        stream.attach(projection, client, method, resume).await?;
         native.clone()
     } else {
-        let session = client.request("session/new", params, 30_000).await?;
+        let session = stream
+            .attach(projection, client, "session/new", params)
+            .await?;
         session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -71,7 +78,6 @@ async fn drive(
     let id = client
         .send_request("session/prompt", prompt_params(&session, &turn.text))
         .await?;
-    let mut stream = Stream::default();
     let result = tokio::time::timeout(
         Duration::from_secs(600),
         stream.collect(projection, client, &session, id, controls),
@@ -93,6 +99,10 @@ async fn configure(
         ("fx", _) => Some(("mode", &["ask"][..])),
         ("kiro", "full-access") => Some(("autopilot", &["on"][..])),
         ("kiro", _) => Some(("autopilot", &["off"][..])),
+        ("antigravity", "auto") => Some(("mode", &["auto", "default"][..])),
+        ("antigravity", "full-access") => Some(("mode", &["yolo", "default"][..])),
+        ("antigravity", "auto-accept-edits") => Some(("mode", &["auto_edit", "default"][..])),
+        ("antigravity", _) => Some(("mode", &["default"][..])),
         _ => None,
     };
     if let Some((id, options)) = requested {
@@ -101,7 +111,8 @@ async fn configure(
             .find(|value| offered(&client.config_options, id, value));
         if let Some(value) = selected {
             set_option(client, session, id, value).await?;
-        } else if turn.driver == "kiro" || !client.config_options.is_null() {
+        } else if turn.driver == "kiro" || (turn.driver == "fx" && !client.config_options.is_null())
+        {
             return Err("The agent did not advertise the requested permission mode.".into());
         }
     }
@@ -187,13 +198,18 @@ async fn set_option(
         .map(|_| ())
 }
 
+type UrlAcceptance = Pin<Box<dyn Future<Output = (Value, bool)> + Send>>;
+
 #[derive(Default)]
 struct Stream {
     answer: String,
     thought: String,
     tools: HashMap<String, Map<String, Value>>,
+    fx_steering: bool,
+    steering: HashMap<u64, String>,
+    awaiting_injection: HashMap<String, String>,
     pending: HashMap<String, Pending>,
-    auth: FuturesUnordered<Pin<Box<dyn Future<Output = (Value, bool)> + Send>>>,
+    auth: FuturesUnordered<UrlAcceptance>,
 }
 
 struct UrlAction {
@@ -234,6 +250,40 @@ enum Pending {
 }
 
 impl Stream {
+    async fn attach(
+        &mut self,
+        projection: &Projection<'_>,
+        client: &mut AcpClient,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        let id = client.send_request(method, params).await?;
+        tokio::time::timeout(Duration::from_secs(if projection.turn.driver=="acpRegistry"{330}else{30}), async {
+            loop {
+                let frame=tokio::select! {
+                    frame=client.next_frame()=>frame?,
+                    Some((id,accepted))=self.auth.next(), if !self.auth.is_empty()=>{
+                        let action=if accepted{"accept"}else{"decline"};
+                        client.send(json!({"jsonrpc":"2.0","id":id,"result":{"action":action}})).await?;
+                        continue;
+                    }
+                };
+                if frame["method"]=="elicitation/create" && frame["params"]["mode"]=="url" && !frame["id"].is_null() {
+                    self.request(projection,client,&session,"elicitation/create",&frame).await?;
+                } else if frame["method"].is_string() && !frame["id"].is_null() {
+                    client.reject_request(&frame).await?;
+                } else if frame.pointer("/params/update/sessionUpdate")==Some(&json!("config_option_update")) {
+                    client.config_options=frame["params"]["update"]["configOptions"].clone();
+                } else if frame["id"]==id {
+                    let result=response(&frame)?;
+                    if result["configOptions"].is_array(){client.config_options=result["configOptions"].clone();}
+                    return Ok(result);
+                }
+            }
+        }).await.map_err(|_|format!("ACP {method} timed out."))?
+    }
+
     async fn collect(
         &mut self,
         projection: &mut Projection<'_>,
@@ -251,7 +301,7 @@ impl Stream {
                     continue;
                 }
                 Some(control) = controls.recv() => {
-                    self.control(client, control).await?;
+                    self.control(projection, client, session, control).await?;
                     continue;
                 }
             };
@@ -272,12 +322,47 @@ impl Stream {
                     Some("cancelled") => Err("The ACP agent cancelled the request.".into()),
                     _ => Ok(std::mem::take(&mut self.answer)),
                 };
+            } else if let Some(item) = frame["id"]
+                .as_u64()
+                .and_then(|id| self.steering.remove(&id))
+            {
+                if projection.turn.driver == "kiro" && frame["result"]["queued"] == true {
+                    if let Some(native) = frame["result"]["messageId"].as_str() {
+                        self.awaiting_injection.insert(native.to_owned(), item);
+                        continue;
+                    }
+                }
+                orchestration_runtime::finish_steer(
+                    projection.state,
+                    projection.thread,
+                    &item,
+                    frame["result"].is_object(),
+                );
             }
         }
     }
 
     fn update(&mut self, projection: &mut Projection<'_>, frame: &Value) -> Result<(), String> {
         let update = &frame["params"]["update"];
+        let kiro = &update["_meta"]["kiro"];
+        if projection.turn.driver == "kiro" {
+            if let Some(native) = kiro["messageId"]
+                .as_str()
+                .filter(|_| kiro["kind"] == "steering_injected")
+            {
+                if let Some(item) = self.awaiting_injection.remove(native) {
+                    orchestration_runtime::finish_steer(
+                        projection.state,
+                        projection.thread,
+                        &item,
+                        true,
+                    );
+                }
+            }
+            if kiro["agentSubtaskId"].is_string() && kiro["kind"] != "agent-subtask" {
+                return Ok(());
+            }
+        }
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk" | "agent_message") => {
                 if let Some(text) = acp_update_text(frame) {
@@ -307,6 +392,9 @@ impl Stream {
                         );
                     }
                     if projection.turn.driver == "fx" && fx_subagent(projection, id, tool)? {
+                        return Ok(());
+                    }
+                    if projection.turn.driver == "kiro" && kiro_subagent(projection, id, tool)? {
                         return Ok(());
                     }
                     let (status, data) = tool_item(tool);
@@ -496,7 +584,13 @@ impl Stream {
         client.reject_request(frame).await
     }
 
-    async fn control(&mut self, client: &mut AcpClient, control: Control) -> Result<(), String> {
+    async fn control(
+        &mut self,
+        projection: &Projection<'_>,
+        client: &mut AcpClient,
+        session: &str,
+        control: Control,
+    ) -> Result<(), String> {
         match control {
             Control::Reply { request_id, reply } => {
                 if let Some(pending) = self.pending.remove(&request_id) {
@@ -552,7 +646,34 @@ impl Stream {
             Control::StopTask { confirmed, .. } => {
                 let _ = confirmed.send(false);
             }
-            Control::Steer { .. } => {}
+            Control::Steer { message, item_id } => {
+                let Some(text) = message["text"].as_str() else {
+                    return Ok(());
+                };
+                let request = match projection.turn.driver {
+                    "kiro" => Some((
+                        "_session/steer",
+                        json!({"sessionId":session,"message":text}),
+                    )),
+                    "fx" if self.fx_steering => {
+                        let mut params = prompt_params(session, text);
+                        params["_meta"] = json!({"fx":{"steer":true}});
+                        Some(("session/prompt", params))
+                    }
+                    _ => None,
+                };
+                if let Some((method, params)) = request {
+                    let id = client.send_request(method, params).await?;
+                    self.steering.insert(id, item_id);
+                } else {
+                    orchestration_runtime::finish_steer(
+                        projection.state,
+                        projection.thread,
+                        &item_id,
+                        false,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -601,6 +722,35 @@ fn fx_subagent(
     Ok(true)
 }
 
+fn kiro_subagent(
+    projection: &mut Projection<'_>,
+    id: &str,
+    tool: &Map<String, Value>,
+) -> Result<bool, String> {
+    let get = |key| tool.get(key).unwrap_or(&Value::Null);
+    if get("_meta")["kiro"]["kind"] != "agent-subtask" {
+        return Ok(false);
+    }
+    let status = match get("status").as_str() {
+        Some("failed") => "failed",
+        Some("completed") => "completed",
+        _ => "running",
+    };
+    let input = get("rawInput");
+    let prompt = input["prompt"]
+        .as_str()
+        .or_else(|| get("title").as_str())
+        .unwrap_or("Kiro sub-agent");
+    projection.subagent(
+        id,
+        status,
+        input["name"].as_str(),
+        prompt,
+        get("rawOutput").as_str(),
+    )?;
+    Ok(true)
+}
+
 fn tool_item(tool: &Map<String, Value>) -> (&'static str, Value) {
     let get = |key| tool.get(key).unwrap_or(&Value::Null);
     let status = match get("status").as_str() {
@@ -615,11 +765,26 @@ fn tool_item(tool: &Map<String, Value>) -> (&'static str, Value) {
         .as_str()
         .filter(|title| !title.trim().is_empty());
     let data = match get("kind").as_str() {
-        Some("execute") => json!({
-            "type":"command_execution","title":title,
-            "input":input["command"].as_str().or_else(|| input.as_str()).or(title).unwrap_or(""),
-            "output":output.map(content_text).unwrap_or_default(),
-        }),
+        Some("execute") => {
+            let input = input["command"]
+                .as_str()
+                .or_else(|| input["CommandLine"].as_str())
+                .or_else(|| input["commandLine"].as_str())
+                .or_else(|| input.as_str())
+                .or(title)
+                .unwrap_or_default();
+            let text = output.map(content_text).unwrap_or_default();
+            let mut item =
+                json!({"type":"command_execution","title":title,"input":input,"output":text});
+            if let Some(code) = output.and_then(|value| {
+                value["exitCode"]
+                    .as_i64()
+                    .or_else(|| value["exit_code"].as_i64())
+            }) {
+                item["exitCode"] = json!(code);
+            }
+            item
+        }
         Some("edit" | "delete" | "move") if get("locations")[0]["path"].as_str().is_some() => {
             json!({
                 "type":"file_change","title":title,"fileName":get("locations")[0]["path"],
@@ -633,7 +798,12 @@ fn tool_item(tool: &Map<String, Value>) -> (&'static str, Value) {
 }
 
 fn content_text(value: &Value) -> String {
-    if let Some(text) = value.as_str().or_else(|| value["output"].as_str()) {
+    if let Some(text) = value
+        .as_str()
+        .or_else(|| value["output"].as_str())
+        .or_else(|| value["combinedOutput"].as_str())
+        .or_else(|| value["combined_output"].as_str())
+    {
         return text.to_owned();
     }
     let parts: Vec<_> = value
@@ -1029,5 +1199,113 @@ mod tests {
                 item["type"].as_str(),
                 Some("dynamic_tool" | "file_change" | "command_execution")
             )));
+    }
+    #[test]
+    fn recorded_kiro_subagent_has_a_child_thread() {
+        let tape=include_str!("../../../../apps/server/src/orchestration-v2/testkit/fixtures/subagent/kiro_transcript.ndjson");
+        let (state, home) = super::super::tests::test_state();
+        let turn = super::super::tests::turn_fixture(&state, &home, "kiro");
+        let mut projection = Projection::new(&state, "provider-replay", &turn).unwrap();
+        let mut stream = Stream::default();
+        for row in tape
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            let frame = &row["frame"];
+            if row["type"] == "emit_inbound" && frame["method"] == "session/update" {
+                stream.update(&mut projection, frame).unwrap();
+            }
+        }
+        projection.settle("completed");
+        let parent = state.db.thread_projection("provider-replay").unwrap();
+        let task = parent["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["childThreadId"].is_string())
+            .unwrap();
+        let child = state
+            .db
+            .thread_projection(task["childThreadId"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            child["thread"]["lineage"]["parentThreadId"],
+            "provider-replay"
+        );
+        assert!(child["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "user"));
+    }
+
+    #[tokio::test]
+    async fn registry_url_elicitation_uses_the_live_acceptance_rpc() {
+        let (state, home) = super::super::tests::test_state();
+        let turn = super::super::tests::turn_fixture(&state, &home, "acpRegistry");
+        let projection = Projection::new(&state, "provider-replay", &turn).unwrap();
+        let mut stream = Stream::default();
+        let (mut client, _peer) = AcpClient::pair();
+        let frame = json!({"jsonrpc":"2.0","id":"browser-auth","method":"elicitation/create","params":{
+            "mode":"url","elicitationId":"provider-auth","url":"https://example.test/authorize","message":"Sign in to the test agent."
+        }});
+        stream
+            .request(
+                &projection,
+                &mut client,
+                "native",
+                "elicitation/create",
+                &frame,
+            )
+            .await
+            .unwrap();
+        let mut row = json!({"driver":"acpRegistry","auth":{"status":"unauthenticated"}});
+        state.providers.apply_live_state("acpRegistry", &mut row);
+        assert!(row["auth"]["action"]["elicitationId"].is_string());
+        assert_eq!(
+            row["auth"]["action"]["url"],
+            "https://example.test/authorize"
+        );
+        let result = super::super::manage::accept_acp_url_auth(
+            &state.providers,
+            &json!({
+                "instanceId":"acpRegistry","elicitationId":row["auth"]["action"]["elicitationId"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["accepted"], true);
+        assert_eq!(
+            stream.auth.next().await,
+            Some((json!("browser-auth"), true))
+        );
+    }
+    #[test]
+    fn recorded_fx_subagent_publishes_task_and_result() {
+        let tape=include_str!("../../../../apps/server/src/orchestration-v2/testkit/fixtures/fx_subagent/fx_transcript.ndjson");
+        let (state, home) = super::super::tests::test_state();
+        let turn = super::super::tests::turn_fixture(&state, &home, "fx");
+        let mut projection = Projection::new(&state, "provider-replay", &turn).unwrap();
+        let mut stream = Stream::default();
+        for row in tape
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            let frame = &row["frame"];
+            if row["type"] == "emit_inbound" && frame["method"] == "session/update" {
+                stream.update(&mut projection, frame).unwrap();
+            }
+        }
+        projection.settle("completed");
+        let parent = state.db.thread_projection("provider-replay").unwrap();
+        let task = parent["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["status"] == "completed")
+            .unwrap();
+        assert!(task["result"]
+            .as_str()
+            .is_some_and(|result| !result.is_empty()));
     }
 }

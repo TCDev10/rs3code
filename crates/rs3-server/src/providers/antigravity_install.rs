@@ -622,3 +622,24 @@ fn map_usage(data: &Value, checked: &str) -> Option<Value> {
     }
     (!windows.is_empty()).then(|| json!({"checkedAt":checked,"windows":windows}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_quota_preserves_bucket_identity_and_ignores_epoch_reset() {
+        let checked = "2026-12-01T10:00:00.000Z";
+        let data = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
+            "name":"Gemini","buckets":[
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:00Z"},
+                {"id":"gemini-week","window":"weekly","remaining_fraction":0.2,"reset_time":"2026-12-07T10:00:00Z"}
+            ]
+        }]}}});
+        let usage = map_usage(&data, checked).unwrap();
+        assert_eq!(usage["windows"][0]["id"], "gemini-5h");
+        assert_eq!(usage["windows"][0]["usedPercent"], json!(25.0));
+        assert!(usage["windows"][0].get("resetsAt").is_none());
+        assert_eq!(usage["windows"][1]["resetsAt"], "2026-12-07T10:00:00.000Z");
+    }
+}

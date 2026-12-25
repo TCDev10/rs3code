@@ -3,7 +3,7 @@ use crate::codex_session::Control;
 use crate::orchestration_runtime;
 use reqwest::{Client, Method, Response, Url};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -26,7 +26,7 @@ impl Host {
             .extend(path);
         let mut request = self.http.request(method, url);
         request = if self.v2 {
-            request.header("x-opencode-directory", &self.cwd)
+            request.query(&[("location[directory]", &self.cwd)])
         } else {
             request.query(&[("directory", &self.cwd)])
         };
@@ -72,14 +72,23 @@ impl Host {
         let attempts = if local { 40 } else { 1 };
         for _ in 0..attempts {
             self.v2 = true;
-            if self.call(Method::GET, &["api", "info"], None).await.is_ok() {
+            if self
+                .call(Method::GET, &["api", "info"], None)
+                .await
+                .is_ok_and(|info| {
+                    info["pid"].is_u64()
+                        && info["version"]
+                            .as_str()
+                            .is_some_and(|version| version.starts_with("2."))
+                })
+            {
                 return Ok(());
             }
             self.v2 = false;
             if self
                 .call(Method::GET, &["global", "health"], None)
                 .await
-                .is_ok()
+                .is_ok_and(|info| info["healthy"] == true && info["version"].is_string())
             {
                 return Ok(());
             }
@@ -114,12 +123,12 @@ impl Drop for Interrupt {
     }
 }
 
-pub(super) async fn run(
+type OwnedProcess = (tokio::process::Child, crate::threads::TurnProcessTree);
+
+async fn connect(
     config: &InstanceConfig,
-    projection: &mut Projection<'_>,
-    controls: &mut mpsc::Receiver<Control>,
-) -> Result<(String, String), String> {
-    let turn = projection.turn;
+    cwd: &str,
+) -> Result<(Host, Option<OwnedProcess>), String> {
     let mut child = None;
     let password;
     let (base, local) = if let Some(url) = config.string("serverUrl") {
@@ -128,21 +137,18 @@ pub(super) async fn run(
     } else {
         let port = process::free_port()?;
         password = Some(uuid::Uuid::new_v4().simple().to_string());
-        child = Some(
-            process::command_for(&config.binary("opencode"))
-                .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
-                .env(
-                    "OPENCODE_SERVER_PASSWORD",
-                    password.as_deref().unwrap_or_default(),
-                )
-                .current_dir(&turn.cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| "Could not launch OpenCode.")?,
-        );
+        let mut command = process::command_for(&config.binary("opencode"));
+        command
+            .args(["serve", "--hostname=127.0.0.1", &format!("--port={port}")])
+            .env(
+                "OPENCODE_SERVER_PASSWORD",
+                password.as_deref().unwrap_or_default(),
+            )
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        child = Some(process::spawn_turn(&mut command)?);
         (format!("http://127.0.0.1:{port}"), true)
     };
     let base = Url::parse(&base).map_err(|_| "Invalid OpenCode server URL.")?;
@@ -159,11 +165,136 @@ pub(super) async fn run(
             .build()
             .map_err(|_| "Could not configure OpenCode transport.")?,
         base,
-        cwd: turn.cwd.clone(),
+        cwd: cwd.to_owned(),
         password,
         v2: false,
     };
     host.connect(local).await?;
+    Ok((host, child))
+}
+
+pub(crate) async fn rewind_opencode(
+    config: &InstanceConfig,
+    cwd: &str,
+    native: &str,
+    boundary: &str,
+) -> Result<Option<String>, String> {
+    let (host, _child) = connect(config, cwd).await?;
+    if host.v2 {
+        let message = host
+            .call(
+                Method::GET,
+                &["api", "session", native, "message", boundary],
+                None,
+            )
+            .await?;
+        if message["type"] != "user" {
+            return Err("The OpenCode rewind boundary is unavailable.".into());
+        }
+        let result = async {
+            host.call(
+                Method::POST,
+                &["api", "session", native, "revert", "stage"],
+                Some(json!({"messageID":boundary,"files":false})),
+            )
+            .await?;
+            host.call(
+                Method::POST,
+                &["api", "session", native, "revert", "commit"],
+                None,
+            )
+            .await
+        }
+        .await;
+        if result.is_err() {
+            let _ = host
+                .call(Method::DELETE, &["api", "session", native, "revert"], None)
+                .await;
+        }
+        result.map(|_| None)
+    } else {
+        let messages = host
+            .call(Method::GET, &["session", native, "message"], None)
+            .await?;
+        let native_messages = messages
+            .as_array()
+            .ok_or("Could not read OpenCode conversation.")?;
+        let boundary_index = native_messages
+            .iter()
+            .position(|message| {
+                message["info"]["id"] == boundary && message["info"]["role"] == "user"
+            })
+            .ok_or("The OpenCode rewind boundary is unavailable.")?;
+        let fork = host
+            .call(
+                Method::POST,
+                &["session", native, "fork"],
+                Some(json!({"messageID":boundary})),
+            )
+            .await?;
+        let id = fork["id"]
+            .as_str()
+            .ok_or("OpenCode did not return a forked session.")?;
+        let retained = host
+            .call(Method::GET, &["session", id, "message"], None)
+            .await?;
+        if retained
+            .as_array()
+            .is_none_or(|messages| messages.len() != boundary_index)
+        {
+            return Err("OpenCode did not preserve the requested rewind boundary.".into());
+        }
+        Ok(Some(id.to_owned()))
+    }
+}
+
+async fn inject_mcp(host: &Host, projection: &Projection<'_>) {
+    let session = format!("session:rs3:{}", projection.turn.run);
+    for server in
+        crate::mcp_gateway::provider_servers(projection.state, projection.thread, &session)
+    {
+        let Some(name) = server["name"].as_str() else {
+            continue;
+        };
+        let headers: serde_json::Map<String, Value> = server["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|header| {
+                Some((header["name"].as_str()?.to_owned(), header["value"].clone()))
+            })
+            .collect();
+        let config = json!({"type":"remote","url":server["url"],"headers":headers,"oauth":false});
+        if host.v2 {
+            let _ = host
+                .call(
+                    Method::PUT,
+                    &["api", "experimental", "mcp", name],
+                    Some(json!({"config":config})),
+                )
+                .await;
+        } else {
+            let _ = host
+                .call(
+                    Method::POST,
+                    &["mcp"],
+                    Some(json!({"name":name,"config":config})),
+                )
+                .await;
+        }
+    }
+}
+
+pub(super) async fn run(
+    config: &InstanceConfig,
+    projection: &mut Projection<'_>,
+    controls: &mut mpsc::Receiver<Control>,
+) -> Result<(String, String), String> {
+    let turn = projection.turn;
+    let (host, child) = connect(config, &turn.cwd).await?;
+    if child.is_some() {
+        inject_mcp(&host, projection).await;
+    }
     let events_path: &[&str] = if host.v2 {
         &["api", "event"]
     } else {
@@ -217,7 +348,11 @@ pub(super) async fn run(
         native.clone()
     } else {
         let body = if host.v2 {
-            json!({"permissions":rules,"location":{"directory":directory},"model":model})
+            let mut body = json!({"permissions":rules,"location":{"directory":directory}});
+            if let Some(model) = &model {
+                body["model"] = model.clone();
+            }
+            body
         } else {
             json!({"permission":rules})
         };
@@ -242,17 +377,22 @@ pub(super) async fn run(
             .await?;
     }
     path.push(if host.v2 { "prompt" } else { "prompt_async" });
+    let prompt_id = message_id();
     let prompt = if host.v2 {
-        json!({"id":format!("msg_t3_{}",uuid::Uuid::new_v4().simple()),"text":turn.text,"delivery":null,"resume":null})
+        json!({"id":prompt_id,"text":turn.text})
     } else {
-        let mut prompt = json!({"parts":[{"type":"text","text":turn.text}]});
+        let mut prompt = json!({"messageID":prompt_id,"parts":[{"type":"text","text":turn.text}]});
         if let Some(model) = model {
             prompt["model"] = model;
         }
         prompt
     };
     host.call(Method::POST, &path, Some(prompt)).await?;
-    let mut stream = Turn::default();
+    projection.set_native_turn(&prompt_id)?;
+    let mut stream = Turn {
+        permissions: rules,
+        ..Turn::default()
+    };
     let mut events = Events {
         response,
         pending: Vec::new(),
@@ -267,10 +407,18 @@ pub(super) async fn run(
     if result.is_ok() {
         guard.active = false;
     }
-    if let Some(mut child) = child.take() {
+    if let Some((mut child, _tree)) = child {
         let _ = child.kill().await;
     }
     Ok((session, result?))
+}
+
+fn message_id() -> String {
+    format!(
+        "msg_{:012x}{}",
+        (crate::auth::now_ms() as u64) << 12,
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 fn permission_rules(mode: &str, v2: bool, plan: bool) -> Value {
@@ -402,6 +550,10 @@ struct Turn {
     parts: HashMap<String, Value>,
     order: Vec<String>,
     requests: HashMap<String, (String, Value)>,
+    roles: HashMap<String, String>,
+    children: HashSet<String>,
+    permissions: Value,
+    started: bool,
 }
 
 impl Turn {
@@ -417,7 +569,7 @@ impl Turn {
             let frame = tokio::select! {
                 frame = events.next() => frame?,
                 Some(control) = controls.recv() => {
-                    self.respond(host,session,control).await?;
+                    self.respond(projection,host,session,control).await?;
                     continue;
                 }
             };
@@ -433,13 +585,52 @@ impl Turn {
                 .or_else(|| data["part"]["sessionID"].as_str())
                 .or_else(|| data["info"]["sessionID"].as_str())
                 .or_else(|| data["form"]["sessionID"].as_str());
-            if scope != Some(session) {
+            let Some(scope) = scope else { continue };
+            if scope != session {
+                if kind == "session.created"
+                    && data["parentID"]
+                        .as_str()
+                        .is_some_and(|parent| parent == session || self.children.contains(parent))
+                {
+                    self.children.insert(scope.to_owned());
+                }
+                if self.children.contains(scope)
+                    && matches!(kind, "permission.asked" | "question.asked" | "form.created")
+                {
+                    let request = if kind == "form.created" {
+                        &data["form"]
+                    } else {
+                        data
+                    };
+                    self.request(projection, kind, request)?;
+                }
                 continue;
             }
             match kind {
+                "session.execution.started" => self.started = true,
+                "session.status" if data["status"]["type"] == "busy" => self.started = true,
+                "message.updated" => {
+                    let info = &data["info"];
+                    if let (Some(id), Some(role)) = (info["id"].as_str(), info["role"].as_str()) {
+                        self.roles.insert(id.to_owned(), role.to_owned());
+                    }
+                    if info["role"] == "assistant" {
+                        self.started = true;
+                    }
+                    if info["role"] == "assistant" && info["error"].is_object() {
+                        return Err(open_code_error(&info["error"]));
+                    }
+                }
                 "message.part.updated" => {
                     let part = &data["part"];
                     if let Some(id) = part["id"].as_str() {
+                        if part["messageID"]
+                            .as_str()
+                            .and_then(|id| self.roles.get(id))
+                            .is_some_and(|role| role == "user")
+                        {
+                            continue;
+                        }
                         self.part(projection, id, part.clone())?;
                     }
                 }
@@ -495,6 +686,9 @@ impl Turn {
                         if let Some(output) = data.get("content") {
                             part["state"]["output"] = output.clone();
                         }
+                        if let Some(metadata) = data.get("metadata") {
+                            part["state"]["metadata"] = metadata.clone();
+                        }
                         part["state"]["status"] = json!(match kind {
                             "session.tool.success" => "completed",
                             "session.tool.failed" => "error",
@@ -511,10 +705,10 @@ impl Turn {
                     };
                     self.request(projection, kind, payload)?;
                 }
-                "session.idle" | "session.execution.succeeded" => {
+                "session.idle" | "session.execution.succeeded" if self.started => {
                     return Ok(std::mem::take(&mut self.answer))
                 }
-                "session.status" if data["status"]["type"] == "idle" => {
+                "session.status" if self.started && data["status"]["type"] == "idle" => {
                     return Ok(std::mem::take(&mut self.answer))
                 }
                 "session.error" | "session.execution.failed" => {
@@ -567,9 +761,27 @@ impl Turn {
                     Some("error") => "failed",
                     _ => "running",
                 };
+                if matches!(name, Some("task" | "subagent")) {
+                    if let Some(child) = state["metadata"]["sessionId"].as_str() {
+                        self.children.insert(child.to_owned());
+                    }
+                    if let Some(prompt) = state["input"]["prompt"].as_str() {
+                        let output = tool_output(&state["output"]);
+                        let agent = state["input"]["agent"]
+                            .as_str()
+                            .or_else(|| state["input"]["subagent_type"].as_str());
+                        return projection.subagent(
+                            &item_key,
+                            status,
+                            agent,
+                            prompt,
+                            (!output.is_empty()).then_some(output.as_str()),
+                        );
+                    }
+                }
                 let item = if name == Some("bash") || name == Some("shell") {
                     json!({"type":"command_execution","title":name,"input":state["input"]["command"].as_str().unwrap_or_default(),
-                        "output":state["output"].as_str().unwrap_or_default()})
+                        "output":tool_output(&state["output"])})
                 } else {
                     json!({"type":"dynamic_tool","title":name,"toolName":name,"input":state["input"],"output":state["output"]})
                 };
@@ -597,7 +809,7 @@ impl Turn {
                     json!({"id":index.to_string(),"question":question["question"],"header":question["header"],
                         "options":question["options"],"isOther":question["custom"] != false,"multiSelect":question["multiple"] == true})).collect()
             } else {
-                super::acp_live::form_questions(&native["schema"]).unwrap_or_default()
+                form_questions(native).ok_or("OpenCode sent a form this client cannot display.")?
             };
             ("user_input", json!({"questions":questions}))
         } else {
@@ -643,6 +855,7 @@ impl Turn {
 
     async fn respond(
         &mut self,
+        projection: &Projection<'_>,
         host: &Host,
         session: &str,
         control: Control,
@@ -655,6 +868,7 @@ impl Turn {
                 let id = native["id"]
                     .as_str()
                     .ok_or("Invalid OpenCode request ID.")?;
+                let request_session = native["sessionID"].as_str().unwrap_or(session);
                 let declined = matches!(reply["decision"].as_str(), Some("decline" | "cancel"));
                 match kind.as_str() {
                     "question.asked" => {
@@ -686,16 +900,14 @@ impl Turn {
                         .await?;
                     }
                     "form.created" => {
-                        let base = ["api", "session", session, "form", id];
+                        let base = ["api", "session", request_session, "form", id];
                         if declined {
                             host.call(Method::DELETE, &base, None).await?;
                         } else {
-                            let answer =
-                                super::acp_live::form_answers(&native["schema"], &reply["answers"])
-                                    .ok_or("Invalid OpenCode form answers.")?;
+                            let answer = form_answers(&native, &reply["answers"]);
                             host.call(
                                 Method::POST,
-                                &["api", "session", session, "form", id, "reply"],
+                                &["api", "session", request_session, "form", id, "reply"],
                                 Some(json!({"answer":answer})),
                             )
                             .await?;
@@ -708,10 +920,36 @@ impl Turn {
                             _ => "reject",
                         };
                         if host.v2 {
+                            if decision == "always" {
+                                if let Some(rules) = self.permissions.as_array_mut() {
+                                    for resource in native["save"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str)
+                                    {
+                                        let grant = json!({"action":native["action"],"resource":resource,"effect":"allow"});
+                                        if !rules.contains(&grant) {
+                                            rules.push(grant);
+                                        }
+                                    }
+                                }
+                                host.call(
+                                    Method::PATCH,
+                                    &["api", "session", session],
+                                    Some(json!({"permissions":self.permissions})),
+                                )
+                                .await?;
+                            }
+                            let response = if decision == "always" {
+                                "once"
+                            } else {
+                                decision
+                            };
                             host.call(
                                 Method::POST,
-                                &["api", "session", session, "permission", id, "reply"],
-                                Some(json!({"decision":decision})),
+                                &["api", "session", request_session, "permission", id, "reply"],
+                                Some(json!({"decision":response})),
                             )
                             .await?;
                         } else {
@@ -728,10 +966,86 @@ impl Turn {
             Control::StopTask { confirmed, .. } => {
                 let _ = confirmed.send(false);
             }
-            Control::Steer { .. } => {}
+            Control::Steer { message, item_id } => {
+                let accepted = if host.v2 {
+                    if let Some(text) = message["text"].as_str() {
+                        host.call(Method::POST,&["api","session",session,"prompt"],
+                            Some(json!({"id":message_id(),"text":text,"delivery":"steer","resume":false})))
+                            .await.is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                orchestration_runtime::finish_steer(
+                    projection.state,
+                    projection.thread,
+                    &item_id,
+                    accepted,
+                );
+            }
         }
         Ok(())
     }
+}
+
+fn tool_output(output: &Value) -> String {
+    if let Some(text) = output.as_str() {
+        return text.to_owned();
+    }
+    output
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn form_questions(form: &Value) -> Option<Vec<Value>> {
+    form["fields"].as_array()?.iter().enumerate().map(|(index,field)| {
+        let kind=field["type"].as_str()?;
+        if !matches!(kind,"string"|"multiselect") || field["hidden"]==true
+            || field["when"].as_array().is_some_and(|when|!when.is_empty()) {
+            return None;
+        }
+        let title=format!("Question {}",index+1);
+        let header=field["title"].as_str().filter(|title|!title.trim().is_empty()).unwrap_or(&title);
+        let options: Vec<_>=field["options"].as_array().into_iter().flatten().filter_map(|option|{
+            let value=option["value"].as_str()?;
+            let label=option["label"].as_str().filter(|label|!label.trim().is_empty()).unwrap_or(value);
+            Some(json!({"label":label,"description":option["description"].as_str().unwrap_or(label),"value":value}))
+        }).collect();
+        Some(json!({"id":field["key"].as_str()?,"header":header,"question":field["description"].as_str().unwrap_or(header),
+            "options":options,"multiSelect":kind=="multiselect","isOther":field["custom"]==true || options.is_empty()}))
+    }).collect()
+}
+
+fn form_answers(form: &Value, answers: &Value) -> Value {
+    form["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let key = field["key"].as_str()?;
+            let answer = &answers[key];
+            let values: Vec<_> = answer
+                .as_array()
+                .map(|values| values.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_else(|| answer.as_str().into_iter().collect());
+            if values.is_empty() {
+                return None;
+            }
+            let value = if field["type"] == "multiselect" {
+                json!(values)
+            } else {
+                json!(values.join(", "))
+            };
+            Some((key.to_owned(), value))
+        })
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
 }
 
 fn open_code_error(error: &Value) -> String {
@@ -744,5 +1058,37 @@ fn open_code_error(error: &Value) -> String {
         "OpenCode usage limit reached.".into()
     } else {
         "OpenCode turn failed.".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_recorded_form_keeps_native_question_keys() {
+        let tape=include_str!("../../../../apps/server/src/orchestration-v2/testkit/fixtures/opencode2_question/opencode_transcript.ndjson");
+        let frame = tape
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|row| {
+                let event = &row["frame"]["event"];
+                (event["type"] == "form.created").then(|| event["data"]["form"].clone())
+            })
+            .unwrap();
+        let questions = form_questions(&frame).unwrap();
+        assert_eq!(questions[0]["id"], frame["fields"][0]["key"]);
+        let key = questions[0]["id"].as_str().unwrap();
+        if let Some(value) = questions[0]["options"][0]["value"].as_str() {
+            let answers = form_answers(&frame, &json!({key:[value]}));
+            assert!(!answers[key].is_null());
+        }
+    }
+
+    #[test]
+    fn splits_complete_events_with_mixed_line_endings() {
+        let bytes = b"data: {}\r\n\r\ndata: {}\n\n";
+        assert_eq!(boundary(bytes), Some((8, 4)));
+        assert_eq!(boundary(&bytes[..11]), None);
     }
 }

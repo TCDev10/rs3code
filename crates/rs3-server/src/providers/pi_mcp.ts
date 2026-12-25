@@ -10,7 +10,7 @@ function connect(server: Server) {
   let version = "2025-03-26";
   async function rpc(method: string, params: unknown, notification = false) {
     const id = ++requestId;
-    const headers = new Headers(server.headers.map(({ name, value }) => [name, value]));
+    const headers = new Headers(server.headers.map(({ name, value }) => [name, value] as [string, string]));
     headers.set("content-type", "application/json");
     headers.set("accept", "application/json, text/event-stream");
     headers.set("mcp-protocol-version", version);
@@ -83,6 +83,18 @@ function connect(server: Server) {
 export default function install(pi: ExtensionAPI) {
   const serialized = process.env.RS3_PI_MCP_SERVERS;
   delete process.env.RS3_PI_MCP_SERVERS;
+  const mode = process.env.RS3_PI_RUNTIME_MODE ?? "approval-required";
+  delete process.env.RS3_PI_RUNTIME_MODE;
+  pi.on("tool_call", async (event, ctx) => {
+    if (mode === "full-access") return;
+    const builtin = pi.getAllTools().some((tool) => tool.name === event.toolName &&
+      tool.sourceInfo?.source === "builtin" &&
+      [`builtin:${event.toolName}`, `<builtin:${event.toolName}>`].includes(tool.sourceInfo.path ?? ""));
+    if (builtin && ["read", "find", "grep", "ls", "tool_search"].includes(event.toolName)) return;
+    const summary = typeof event.input?.command === "string" ? event.input.command : JSON.stringify(event.input ?? {});
+    const allowed = await ctx.ui.confirm(`Allow ${event.toolName}?`, summary.slice(0, 2048));
+    if (!allowed) return { block: true, reason: "The user declined this tool call." };
+  });
   const servers = JSON.parse(serialized ?? "[]") as Server[];
   const registered = new Set<string>();
   pi.on("session_start", async () => {

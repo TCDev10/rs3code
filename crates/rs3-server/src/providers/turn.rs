@@ -68,7 +68,7 @@ pub(crate) async fn run_turn(
         driver => {
             let result = match driver {
                 "cursor" => super::cursor::run(&cfg, &mut projection, controls).await,
-                "pi" => run_pi(&cfg, &mut projection).await,
+                "pi" => run_pi(&cfg, &mut projection, controls).await,
                 "muse" => super::muse::run(&cfg, &mut projection, controls).await,
                 "opencode" => super::opencode::run(&cfg, &mut projection, controls).await,
                 _ => Err("The selected provider is unavailable.".into()),
@@ -94,6 +94,7 @@ pub(crate) async fn run_turn(
 async fn run_pi(
     cfg: &super::InstanceConfig,
     projection: &mut Projection<'_>,
+    controls: &mut tokio::sync::mpsc::Receiver<crate::codex_session::Control>,
 ) -> Result<(String, String), String> {
     let turn = projection.turn;
     let mut cmd = super::process::command_for(&cfg.binary("pi"));
@@ -125,19 +126,15 @@ async fn run_pi(
         projection.thread,
         &format!("session:rs3:{}", turn.run),
     );
-    let bridge = if servers.is_empty() {
-        None
-    } else {
-        let directory = tempfile::tempdir_in(&projection.state.t3_home)
-            .map_err(|_| "Could not stage Pi's MCP extension.")?;
-        let path = directory.path().join("pi-t3-mcp-extension.ts");
-        std::fs::write(&path, include_bytes!("pi_mcp.ts"))
-            .map_err(|_| "Could not write Pi's MCP extension.")?;
-        cmd.arg("--extension")
-            .arg(path)
-            .env("RS3_PI_MCP_SERVERS", json!(servers).to_string());
-        Some(directory)
-    };
+    let bridge = tempfile::tempdir_in(&projection.state.t3_home)
+        .map_err(|_| "Could not stage Pi's tool extension.")?;
+    let path = bridge.path().join("pi-t3-mcp-extension.ts");
+    std::fs::write(&path, include_bytes!("pi_mcp.ts"))
+        .map_err(|_| "Could not write Pi's tool extension.")?;
+    cmd.arg("--extension")
+        .arg(path)
+        .env("RS3_PI_MCP_SERVERS", json!(servers).to_string())
+        .env("RS3_PI_RUNTIME_MODE", &turn.runtime_mode);
     let (mut child, _tree) = super::process::spawn_turn(&mut cmd)?;
     let mut stdin = child.stdin.take().ok_or("Pi stdin missing.")?;
     let stdout = child.stdout.take().ok_or("Pi stdout missing.")?;
@@ -155,12 +152,38 @@ async fn run_pi(
     let mut reply = String::new();
     let mut thought = String::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut pending = std::collections::HashMap::<String, Value>::new();
     loop {
-        let line = tokio::time::timeout_at(deadline, lines.next_line())
-            .await
-            .map_err(|_| "Pi prompt timed out.")?
-            .map_err(|_| "Could not read the Pi stream.")?
-            .ok_or("Pi exited before completing the turn.")?;
+        let line = tokio::select! {
+            line = tokio::time::timeout_at(deadline, lines.next_line()) => {
+                line.map_err(|_| "Pi prompt timed out.")?
+                    .map_err(|_| "Could not read the Pi stream.")?.ok_or("Pi exited before completing the turn.")?
+            }
+            Some(control) = controls.recv() => {
+                match control {
+                    crate::codex_session::Control::Reply { request_id, reply } => {
+                        if let Some(frame) = pending.remove(&request_id) {
+                            let mut answer = json!({"type":"extension_ui_response","id":frame["id"]});
+                            if frame["method"] == "confirm" {
+                                answer["confirmed"] = json!(matches!(reply["decision"].as_str(),Some("accept"|"acceptForSession"|"acceptAlways")));
+                            } else if matches!(reply["decision"].as_str(),Some("decline"|"cancel")) {
+                                answer["cancelled"] = json!(true);
+                            } else {
+                                answer["value"] = reply["answers"]["answer"].clone();
+                            }
+                            write_line(&mut stdin,&answer.to_string()).await?;
+                        }
+                    }
+                    crate::codex_session::Control::StopTask { confirmed,.. } => { let _=confirmed.send(false); }
+                    crate::codex_session::Control::Steer { message, item_id } => {
+                        if let Some(text)=message["text"].as_str() {
+                            write_line(&mut stdin,&json!({"type":"steer","message":text,"id":item_id}).to_string()).await?;
+                        }
+                    }
+                }
+                continue;
+            }
+        };
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -204,6 +227,64 @@ async fn run_pi(
                     projection.item(&key, status, data)?;
                 }
             }
+            Some("extension_ui_request") if value["id"].is_string() => {
+                let (kind, data) = match value["method"].as_str() {
+                    Some("confirm") => {
+                        let title = value["title"].as_str().unwrap_or_default();
+                        let kind = if title.contains("bash") {
+                            "command"
+                        } else if title.contains("write") || title.contains("edit") {
+                            "file-change"
+                        } else {
+                            "permission"
+                        };
+                        (
+                            kind,
+                            json!({"message":value["message"],"reason":value["title"],"options":[
+                                {"decision":"accept","label":"Allow this call"},
+                                {"decision":"decline","label":"Decline"}
+                            ]}),
+                        )
+                    }
+                    Some("select" | "input" | "editor") => {
+                        let options: Vec<_> = value["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|option| {
+                                let label = option.as_str()?;
+                                Some(json!({"label":label,"description":label}))
+                            })
+                            .collect();
+                        (
+                            "user_input",
+                            json!({"questions":[{"id":"answer","header":"Pi",
+                            "question":value["title"].as_str().filter(|title|!title.trim().is_empty()).unwrap_or("Answer Pi"),
+                            "isOther":options.is_empty(),"options":options}]}),
+                        )
+                    }
+                    _ => continue,
+                };
+                let request = crate::orchestration_runtime::begin(
+                    projection.state,
+                    projection.thread,
+                    &turn.run,
+                    kind,
+                    &data,
+                    &value["id"],
+                )?;
+                pending.insert(request, value);
+            }
+            Some("response") if value["command"] == "steer" => {
+                if let Some(item) = value["id"].as_str() {
+                    crate::orchestration_runtime::finish_steer(
+                        projection.state,
+                        projection.thread,
+                        item,
+                        value["success"] == true,
+                    );
+                }
+            }
             Some("response") if value["id"] == "t3-prompt" && value["success"] == false => {
                 return Err(pi_error(&value["error"]));
             }
@@ -236,12 +317,7 @@ async fn run_pi(
         }
         if let Ok(after) = pi_rpc(&mut stdin, &mut lines, request).await {
             if let Some(entry) = pi_prompt_entry(&after, before["leafId"].as_str()) {
-                projection.state.db.conn.lock().unwrap().execute(
-                    "UPDATE orchestration_v2_projection_runs
-                     SET payload_json=json_set(payload_json,'$.rs3NativeTurnId',?3)
-                     WHERE thread_id=?1 AND run_id=?2 AND status IN ('starting','running','waiting')",
-                    rusqlite::params![projection.thread,turn.run,entry],
-                ).map_err(|error| error.to_string())?;
+                projection.set_native_turn(entry)?;
             }
         }
     }
@@ -375,4 +451,33 @@ pub(crate) async fn rewind_pi(
         .to_owned();
     let _ = child.kill().await;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_forks_before_the_recorded_turn_prompt() {
+        let tape=include_str!("../../../../apps/server/src/orchestration-v2/testkit/fixtures/thread_rollback/pi_transcript.ndjson");
+        let mut head = None;
+        let mut found = false;
+        for data in tape
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["label"] == "response:get_entries")
+            .map(|row| row["frame"]["data"].clone())
+        {
+            if let Some(prompt) = pi_prompt_entry(&data, head.as_deref()) {
+                assert!(data["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["id"] == prompt && entry["message"]["role"] == "user"));
+                found = true;
+            }
+            head = data["leafId"].as_str().map(str::to_owned);
+        }
+        assert!(found);
+    }
 }

@@ -53,21 +53,27 @@ pub(crate) fn session_started(
     if crate::providers::OTHER_DRIVERS.contains(&turn.driver) {
         let interactive = matches!(
             turn.driver,
-            "fx" | "kiro" | "antigravity" | "acpRegistry" | "opencode" | "muse"
+            "fx" | "kiro" | "antigravity" | "acpRegistry" | "opencode" | "muse" | "pi"
         );
         let question = matches!(
             turn.driver,
-            "acpRegistry" | "antigravity" | "opencode" | "muse"
+            "acpRegistry" | "antigravity" | "opencode" | "muse" | "pi"
         );
-        capability["turns"]["supportsActiveSteering"] = json!(turn.driver == "cursor");
+        let rollback = matches!(turn.driver, "cursor" | "opencode" | "pi");
+        capability["threads"]["canRollbackThread"] = json!(rollback);
+        capability["checkpointing"]["providerCanRollbackConversation"] = json!(rollback);
+        let native_turn = rollback || turn.driver == "muse";
+        capability["turns"]["exposesNativeTurnId"] = json!(native_turn);
+        capability["identity"]["nativeTurnIds"] =
+            json!(if native_turn { "strong" } else { "none" });
+        capability["turns"]["supportsActiveSteering"] = json!(matches!(
+            turn.driver,
+            "cursor" | "fx" | "opencode" | "pi" | "kiro" | "muse"
+        ));
         capability["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
         capability["streaming"]["streamsAssistantText"] = json!(true);
         capability["streaming"]["streamsReasoning"] = json!(true);
         capability["streaming"]["streamsToolOutput"] = json!(true);
-        capability["tools"]["supportsMcpTools"] = json!(matches!(
-            turn.driver,
-            "fx" | "kiro" | "antigravity" | "acpRegistry" | "muse" | "cursor" | "pi"
-        ));
         for field in [
             "supportsCommandApproval",
             "supportsFileReadApproval",
@@ -80,8 +86,8 @@ pub(crate) fn session_started(
         capability["approvals"]["approvalsCanOriginateFromSubagents"] = json!(false);
         capability["planning"]["supportsStructuredQuestions"] = json!(question);
         capability["subagents"] = json!({
-            "supportsSubagents": matches!(turn.driver, "fx"|"muse"), "exposesSubagentThreadIds": false,
-            "emitsSubagentLifecycle": matches!(turn.driver, "fx"|"muse"),
+            "supportsSubagents": matches!(turn.driver, "fx"|"muse"|"kiro"), "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": matches!(turn.driver, "fx"|"muse"|"kiro"),
             "canWaitForSubagents": false, "canCloseSubagents": false, "canForkSubagentThread": false
         });
     }
@@ -358,6 +364,78 @@ fn close_request(
         request,
     )
     .map_err(sql)
+}
+
+pub(crate) fn revise_approval(
+    state: &AppState,
+    thread: &str,
+    request_id: &str,
+    data: &Value,
+) -> Result<(), String> {
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection.transaction().map_err(sql)?;
+    let raw = tx
+        .query_row(
+            "SELECT i.payload_json FROM orchestration_v2_projection_turn_items i
+         JOIN orchestration_v2_projection_runtime_requests r ON i.node_id=r.node_id
+         WHERE r.runtime_request_id=?1 AND r.thread_id=?2 AND r.status='pending'",
+            params![request_id, thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut item: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    for field in ["options", "prompt", "reason"] {
+        if let Some(value) = data.get(field) {
+            item[field] = value.clone();
+        }
+    }
+    item["updatedAt"] = json!(time);
+    tx.execute("UPDATE orchestration_v2_projection_turn_items SET updated_at=?2,payload_json=?3 WHERE turn_item_id=?1",
+        params![item["id"].as_str(),time,item.to_string()]).map_err(sql)?;
+    let sequence =
+        Database::append_thread_event(&tx, thread, "turn-item.updated", "", &time, &item)
+            .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    publish_shell(state, thread, sequence);
+    publish_thread(state, thread);
+    Ok(())
+}
+
+pub(crate) fn provider_closed_request(
+    state: &AppState,
+    thread: &str,
+    id: &str,
+    accepted: bool,
+) -> Result<(), String> {
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection.transaction().map_err(sql)?;
+    let raw = tx
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+        WHERE runtime_request_id=?1 AND thread_id=?2 AND status='pending'",
+            params![id, thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut request = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let status = if accepted { "resolved" } else { "cancelled" };
+    let sequence = close_request(&tx, thread, &mut request, status, &Value::Null, "", &time)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    publish_shell(state, thread, sequence);
+    publish_thread(state, thread);
+    Ok(())
 }
 
 pub(crate) fn respond(

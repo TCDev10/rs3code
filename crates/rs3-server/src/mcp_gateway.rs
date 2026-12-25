@@ -707,6 +707,25 @@ pub fn issue_provider_credential(
     token
 }
 
+pub(crate) fn revoke_provider_session(state: &AppState, session: &str) {
+    let removed = {
+        let mut sessions = state.integrations.mcp_sessions.lock().unwrap();
+        let removed: Vec<_> = sessions
+            .iter()
+            .filter(|(_, info)| info.provider_session_id == session)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &removed {
+            sessions.remove(key);
+        }
+        removed
+    };
+    let mut gateways = state.integrations.gateway.lock().unwrap();
+    for key in removed {
+        gateways.remove(&key);
+    }
+}
+
 pub(crate) fn provider_servers(state: &AppState, thread: &str, session: &str) -> Vec<Value> {
     if !setting_bool(state, "mcpGatewayEnabled") {
         return Vec::new();

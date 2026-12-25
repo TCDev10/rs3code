@@ -16,11 +16,11 @@ pub async fn probe_instance(state: &AppState, instance_id: &str, driver: &str) -
     }
     match driver {
         "cursor" => {
-            let mut row = probe_cursor(&cfg, &checked_at).await;
+            let mut row = probe_cursor(state, &cfg, &checked_at).await;
             if state.settings.current()["providerInstances"][instance_id]["usageAccess"]
                 == "allowed"
             {
-                row["usageLimits"] = super::cursor::usage(&cfg, &checked_at).await;
+                row["usageLimits"] = super::cursor::usage(state, &cfg, &checked_at).await;
             }
             row
         }
@@ -127,8 +127,8 @@ pub(super) async fn version_of(bin: &str) -> Result<(String, Option<String>), St
     Ok((text.clone(), parse_cli_version(&text)))
 }
 
-async fn probe_cursor(cfg: &InstanceConfig, checked_at: &str) -> Value {
-    let key = cursor_api_key(cfg);
+async fn probe_cursor(state: &AppState, cfg: &InstanceConfig, checked_at: &str) -> Value {
+    let key = cursor_api_key(state, cfg);
     let endpoint = std::env::var("CURSOR_BACKEND_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -195,14 +195,36 @@ async fn probe_cursor(cfg: &InstanceConfig, checked_at: &str) -> Value {
     }
 }
 
-pub(super) fn cursor_api_key(cfg: &InstanceConfig) -> Option<String> {
-    if let Ok(key) = std::env::var("CURSOR_API_KEY") {
-        let key = key.trim().to_string();
-        if !key.is_empty() {
-            return Some(key);
+pub(crate) fn cursor_api_key(state: &AppState, cfg: &InstanceConfig) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let explicit = cfg
+        .string("apiKey")
+        .or_else(|| {
+            (cfg.instance_id == "cursor")
+                .then(|| std::env::var("CURSOR_API_KEY").ok())
+                .flatten()
+        })
+        .filter(|key| !key.trim().is_empty());
+    let binding = cfg.config["credentialBinding"]["id"]
+        .as_str()
+        .unwrap_or(&cfg.instance_id);
+    let account = hex::encode(Sha256::digest(format!("6:cursor{binding}").as_bytes()));
+    let stored = || {
+        let bytes = crate::integrations::read_secret(state, &format!("provider-auth-{account}"))?;
+        let record = serde_json::from_slice::<Value>(&bytes).ok()?;
+        if record["version"] != 1
+            || record["apiKeyExpiresAtMs"]
+                .as_i64()
+                .is_some_and(|expires| expires <= crate::auth::now_ms())
+        {
+            return None;
         }
-    }
-    cfg.string("apiKey").filter(|v| !v.is_empty())
+        record["apiKey"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_owned)
+    };
+    explicit.or_else(stored)
 }
 
 fn cursor_models(body: &str) -> Vec<Value> {

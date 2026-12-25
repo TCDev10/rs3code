@@ -1361,8 +1361,6 @@ async fn fetch_muse_channel(url: String) -> Option<String> {
         .flatten()
 }
 
-/// `encodeURIComponent`'s unreserved set.
-
 /// A JSON record of `{name: {latest?}}`, as `npm/pnpm outdated --json` print it.
 fn outdated_latest(text: &str, package: &str) -> Result<Option<String>, ()> {
     let value: Value = serde_json::from_str(text).map_err(|_| ())?;

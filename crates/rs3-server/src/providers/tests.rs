@@ -39,6 +39,39 @@ pub(super) fn test_state() -> (Arc<AppState>, PathBuf) {
     (state, home)
 }
 
+pub(super) fn turn_fixture(
+    state: &AppState,
+    home: &std::path::Path,
+    driver: &str,
+) -> crate::threads::ProviderTurn {
+    let time = crate::threads::now();
+    state.db.mutate_project(&json!({
+        "type":"project.create","commandId":"create-project","projectId":"scratch","workspaceRoot":home,"title":"Scratch",
+    }),&time).unwrap();
+    let thread = json!({
+        "id":"provider-replay","projectId":"scratch","providerInstanceId":driver,
+        "createdAt":time,"updatedAt":time,"runtimeMode":"approval-required","modelSelection":{"instanceId":driver,"model":"default"},
+    });
+    state
+        .db
+        .create_thread(&thread, "create-thread", &time)
+        .unwrap();
+    let message = json!({"id":"user-1","text":"Read the fixture.","attachments":[]});
+    crate::db::Database::insert_user_turn(
+        &state.db.conn.lock().unwrap(),
+        &thread,
+        "provider-replay",
+        "user-1",
+        &message,
+        "dispatch",
+        "running",
+        &time,
+    )
+    .unwrap();
+    let run = state.db.thread_projection("provider-replay").unwrap()["runs"][0].clone();
+    crate::threads::ProviderTurn::new(state, &thread, &run, &message, "")
+}
+
 #[test]
 fn parse_cli_version_reads_semver() {
     assert_eq!(parse_cli_version("fx 0.0.14"), Some("0.0.14".into()));
