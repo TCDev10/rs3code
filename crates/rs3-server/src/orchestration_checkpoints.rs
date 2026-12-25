@@ -1325,13 +1325,12 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
     }
     let ordinal = checkpoint["appRunOrdinal"].as_u64().unwrap_or(0);
 
+    let instance = projection["thread"]["providerInstanceId"]
+        .as_str()
+        .unwrap_or_default();
+    let driver = crate::orchestration::provider_driver(state, instance);
     let native = state.db.native_thread_id(thread).filter(|native| {
-        crate::orchestration::provider_driver(
-            state,
-            projection["thread"]["providerInstanceId"]
-                .as_str()
-                .unwrap_or_default(),
-        ) == Some("codex")
+        matches!(driver, Some("codex" | "cursor" | "opencode" | "pi"))
             && runs
                 .iter()
                 .any(|run| run["rs3NativeThreadId"] == native.as_str())
@@ -1381,6 +1380,12 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
     let native_cwd = native
         .as_ref()
         .map(|_| crate::threads::thread_cwd(state, &projection["thread"]));
+    let cursor_key = if driver == Some("cursor") && !known_removed.is_empty() {
+        let config = crate::providers::instance_config(state, instance, "cursor");
+        crate::providers::cursor_api_key(state, &config)
+    } else {
+        None
+    };
     let _workspace = state.turns.checkpoints.lock().unwrap();
     let mut conn = state.db.conn.lock().unwrap();
     let tx = conn
@@ -1457,24 +1462,42 @@ pub(crate) fn rollback(state: &AppState, cmd: &Value) -> Result<i64, String> {
         restored.push(repo);
     }
 
-    if let Some(native) = &native {
-        if !known_removed.is_empty() {
-            let result = tokio::runtime::Handle::try_current()
-                .map_err(|error| error.to_string())
-                .and_then(|runtime| {
-                    runtime.block_on(crate::codex_session::rewind(
-                        native_cwd.as_deref().unwrap_or_default(),
-                        native,
-                        kept,
-                        &known_removed,
-                    ))
-                });
-            if let Err(error) = result {
-                for completed in restored.into_iter().rev() {
-                    let _ = completed.reverse();
+    if let (Some(native), Some(first_removed)) = (&native, known_removed.first()) {
+        let result = tokio::runtime::Handle::try_current()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| {
+                let cwd = native_cwd.as_deref().unwrap_or_default();
+                if driver == Some("pi") {
+                    let cfg = crate::providers::instance_config(state, instance,"pi");
+                    runtime.block_on(crate::providers::rewind_pi(&cfg.binary("pi"),cwd,native,first_removed))
+                        .map(Some)
+                } else if driver == Some("opencode") {
+                    let cfg = crate::providers::instance_config(state, instance,"opencode");
+                    runtime.block_on(crate::providers::rewind_opencode(&cfg,cwd,native,first_removed))
+                } else if driver == Some("cursor") {
+                    runtime.block_on(crate::providers::rewind_cursor(cwd,thread,instance,cursor_key,native,kept))
+                } else {
+                    runtime.block_on(crate::codex_session::rewind(cwd,native,kept,&known_removed))
+                        .map(|_| None)
                 }
-                return Err(error);
+            })
+            .and_then(|fork| {
+                if let Some(fork) = fork {
+                    tx.execute("UPDATE orchestration_v2_projection_threads SET active_provider_thread_id=?2 WHERE thread_id=?1",
+                        params![thread,format!("rs3-native:{fork}")]).map_err(|error|error.to_string())?;
+                    tx.execute(
+                        "UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.rs3NativeThreadId',?4)
+                         WHERE thread_id=?1 AND ordinal<=?2 AND json_extract(payload_json,'$.rs3NativeThreadId')=?3",
+                        params![thread,ordinal,native,fork],
+                    ).map_err(|error|error.to_string())?;
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            for completed in restored.into_iter().rev() {
+                let _ = completed.reverse();
             }
+            return Err(error);
         }
     }
     if let Err(error) = tx.commit() {

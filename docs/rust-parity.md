@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 262  | 11      | 0          | 1       |
+| RPC methods and streams                                | 274   | 263  | 11      | 0          | 0       |
 | HTTP endpoints                                         | 98    | 91   | 7       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 43   | 22      | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
-| Providers                                              | 10    | 2    | 8       | 0          | 0       |
+| Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 18   | 6       | 0          | 0       |
-| **Total**                                              | 474   | 419  | 54      | 0          | 1       |
+| **Total**                                              | 474   | 428  | 46      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -35,7 +35,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | server.getConfig | request | done | Reports live Claude checks after initial probe, applies the Codex model catalog, and live-checks Cursor, Fx, OpenCode, Antigravity, Kiro, Pi, Muse and ACP registry agents. |
 | server.refreshProviders | request | done | Refreshes the Codex model catalog and allowed account limits, Claude version, auth, models and usage from the CLI, including usage-only refresh and workspace probes, and re-runs live probes for the other providers with instance-scoped refresh and modelCatalogOnly/limitsOnly empty replies. |
 | server.getProviderRuntimeModeLimits | request | done | Checks Claude Auto mode restrictions in settings and reads workspace settings for the requested instance and cwd; returns the modes that cannot run there. |
-| server.updateProvider | request | missing | unimplemented: Rust answers with a defect |
+| server.updateProvider | request | done | Resolves the owning installer, serializes updates across requests and local servers, checks compatibility, publishes progress, and probes the installed version again. |
 | provider.consumeResetCredit | request | done | Claude can inspect and consume usage reset credits; Codex redeems through app-server; other drivers return the TS "does not bank reset credits" error. |
 | provider.auth.start | request | done | Claude starts CLI login with subscription, Console and SSO methods; other supported drivers start Cursor, Antigravity, Codex and ACP sign-in; drivers with no T3 flow return a typed setup error. |
 | provider.auth.respond | request | done | Claude browser interactions need no in-band response and return a typed setup error for one; other drivers accept credential and browser responses for the owning session. |
@@ -491,14 +491,14 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | ------------------- | ----------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Codex | CodexDriver | done | App-server runs Codex sessions, including streaming, tools, plans, token usage, nested subagent activity, live approvals and questions, interrupt, resume, model discovery, and usage limits. Managed authentication and the T3 MCP gateway are tracked in their own rows. |
 | Claude              | ClaudeDriver      | done        | Runs Claude Code over stream-json: sessions, streaming, approvals, questions, MCP elicitation, resume, interrupt, queueing, steering, attachments, models, skills, usage limits, reset credits and CLI auth. |
-| Cursor              | CursorDriver      | partial     | probes api.cursor.com with CURSOR_API_KEY and runs cursor-agent or the Cursor agents API; no SDK session streaming, approvals or usage limits                                                                                                              |
-| Fx                  | FxDriver          | partial     | probes `fx --version/status/models` and runs `fx acp`; no streaming tool items, approvals or subagents                                                                                                                                                     |
-| OpenCode            | OpenCodeDriver    | partial     | probes the CLI or configured server and runs OpenCode HTTP sessions; no permission prompts, questions or live event projection                                                                                                                             |
-| Antigravity         | AntigravityDriver | partial     | probes `agy` and runs `agy acp`; no streaming tool items, approvals or usage limits                                                                                                                                                                        |
-| Kiro                | KiroDriver        | partial     | probes `kiro-cli` whoami/models and runs Kiro ACP v3; no streaming tool items or approvals                                                                                                                                                                 |
-| Pi                  | PiDriver          | partial     | probes `pi --mode rpc` and sends prompts over Pi RPC; no MCP injection, rollback or streaming tool items                                                                                                                                                   |
-| Muse                | MuseDriver        | partial     | probes `muse --version` and runs `muse serve` session/turn commands; no streaming tool items or approvals                                                                                                                                                  |
-| ACP registry agents | AcpRegistryDriver | partial     | searches/prepares registry agents and runs ACP initialize/session/prompt; no streaming tool items, URL-auth UI or approvals                                                                                                                                 |
+| Cursor | CursorDriver | done | Runs the native SDK worker for sessions and streaming, applies the SDK review and sandbox settings, reports account usage limits, and rewinds native conversation checkpoints. |
+| Fx | FxDriver | done | Probes CLI status and models, runs ACP sessions, streams tools and reasoning, resolves native approvals, and projects subagent tasks and results into child threads. |
+| OpenCode | OpenCodeDriver | done | Runs local or configured HTTP sessions, projects v1 and v2 SSE updates, forwards native approvals and questions, and rewinds native conversation history. |
+| Antigravity | AntigravityDriver | done | Runs agy ACP with instance authentication and permission modes. Streams native tool items, resolves approvals and choice prompts, and reads model quota buckets and reset times. |
+| Kiro | KiroDriver | done | Runs Kiro ACP v3 with model, effort and permission modes. Streams native tools, resolves approvals, handles steering and projects subagent child threads. |
+| Pi | PiDriver | done | Streams Pi RPC tool items and extension requests, injects scoped HTTP MCP tools, resumes native sessions and rolls back by forking at the stored prompt boundary. |
+| Muse | MuseDriver | done | Runs MSP sessions with resume, streams revisioned items and deltas, and sends approval choices, question answers and steering to the live turn. |
+| ACP registry agents | AcpRegistryDriver | done | Prepares registry agents and runs ACP sessions with live tools, native approvals, typed questions and URL-auth acceptance. Passes scoped MCP connections to agents that advertise HTTP support. |
 
 ## Feature areas
 

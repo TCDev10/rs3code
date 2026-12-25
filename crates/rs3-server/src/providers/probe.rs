@@ -15,10 +15,26 @@ pub async fn probe_instance(state: &AppState, instance_id: &str, driver: &str) -
         return disabled_snapshot(instance_id, driver, &cfg, &checked_at);
     }
     match driver {
-        "cursor" => probe_cursor(&cfg, &checked_at).await,
+        "cursor" => {
+            let mut row = probe_cursor(state, &cfg, &checked_at).await;
+            if state.settings.current()["providerInstances"][instance_id]["usageAccess"]
+                == "allowed"
+            {
+                row["usageLimits"] = super::cursor::usage(state, &cfg, &checked_at).await;
+            }
+            row
+        }
         "fx" => probe_fx(&cfg, &checked_at).await,
         "opencode" => probe_opencode(&cfg, &checked_at).await,
-        "antigravity" => probe_antigravity(&cfg, &checked_at).await,
+        "antigravity" => {
+            let mut row = probe_antigravity(state, &cfg, &checked_at).await;
+            if state.settings.current()["providerInstances"][instance_id]["usageAccess"]
+                == "allowed"
+            {
+                row["usageLimits"] = super::antigravity_install::usage(state, &cfg, &row).await;
+            }
+            row
+        }
         "kiro" => probe_kiro(&cfg, &checked_at).await,
         "pi" => probe_pi(&cfg, &checked_at).await,
         "muse" => probe_muse(&cfg, &checked_at).await,
@@ -95,7 +111,7 @@ fn missing(cfg: &InstanceConfig, checked_at: &str, binary: &str) -> Value {
     )
 }
 
-async fn version_of(bin: &str) -> Result<(String, Option<String>), String> {
+pub(super) async fn version_of(bin: &str) -> Result<(String, Option<String>), String> {
     if which(bin).is_none() && !Path::new(bin).is_file() {
         return Err(format!("missing:{bin}"));
     }
@@ -111,8 +127,8 @@ async fn version_of(bin: &str) -> Result<(String, Option<String>), String> {
     Ok((text.clone(), parse_cli_version(&text)))
 }
 
-async fn probe_cursor(cfg: &InstanceConfig, checked_at: &str) -> Value {
-    let key = cursor_api_key(cfg);
+async fn probe_cursor(state: &AppState, cfg: &InstanceConfig, checked_at: &str) -> Value {
+    let key = cursor_api_key(state, cfg);
     let endpoint = std::env::var("CURSOR_BACKEND_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -179,14 +195,36 @@ async fn probe_cursor(cfg: &InstanceConfig, checked_at: &str) -> Value {
     }
 }
 
-fn cursor_api_key(cfg: &InstanceConfig) -> Option<String> {
-    if let Ok(key) = std::env::var("CURSOR_API_KEY") {
-        let key = key.trim().to_string();
-        if !key.is_empty() {
-            return Some(key);
+pub(crate) fn cursor_api_key(state: &AppState, cfg: &InstanceConfig) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let explicit = cfg
+        .string("apiKey")
+        .or_else(|| {
+            (cfg.instance_id == "cursor")
+                .then(|| std::env::var("CURSOR_API_KEY").ok())
+                .flatten()
+        })
+        .filter(|key| !key.trim().is_empty());
+    let binding = cfg.config["credentialBinding"]["id"]
+        .as_str()
+        .unwrap_or(&cfg.instance_id);
+    let account = hex::encode(Sha256::digest(format!("6:cursor{binding}").as_bytes()));
+    let stored = || {
+        let bytes = crate::integrations::read_secret(state, &format!("provider-auth-{account}"))?;
+        let record = serde_json::from_slice::<Value>(&bytes).ok()?;
+        if record["version"] != 1
+            || record["apiKeyExpiresAtMs"]
+                .as_i64()
+                .is_some_and(|expires| expires <= crate::auth::now_ms())
+        {
+            return None;
         }
-    }
-    cfg.string("apiKey").filter(|v| !v.is_empty())
+        record["apiKey"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_owned)
+    };
+    explicit.or_else(stored)
 }
 
 fn cursor_models(body: &str) -> Vec<Value> {
@@ -313,10 +351,26 @@ async fn probe_opencode_server(
     version: Option<String>,
     url: &str,
 ) -> Value {
-    let health = http_get(&format!("{url}/global/health"), None, 5_000).await;
-    let info = http_get(&format!("{url}/api/info"), None, 5_000).await;
-    let ok = matches!(health, Ok((s, _)) if (200..300).contains(&s))
-        || matches!(info, Ok((s, _)) if (200..300).contains(&s));
+    let client = super::http_client();
+    let password = cfg.string("serverPassword");
+    let get = |path: &str| {
+        let request = client.get(format!("{url}/{path}"));
+        if let Some(password) = &password {
+            request.basic_auth("opencode", Some(password))
+        } else {
+            request
+        }
+    };
+    let (health, info) = tokio::join!(get("global/health").send(), get("api/info").send());
+    let health = match health {
+        Ok(response) if response.status().is_success() => response.json::<Value>().await.ok(),
+        _ => None,
+    };
+    let info = match info {
+        Ok(response) if response.status().is_success() => response.json::<Value>().await.ok(),
+        _ => None,
+    };
+    let ok = health.is_some() || info.is_some();
     if !ok {
         return snapshot(
             cfg,
@@ -331,20 +385,42 @@ async fn probe_opencode_server(
             vec![],
         );
     }
-    let models = match http_get(&format!("{url}/provider"), None, 8_000).await {
-        Ok((s, body)) if (200..300).contains(&s) => opencode_models(&body),
+    let v2 = info.as_ref().and_then(|row| row.get("data").or(Some(row)));
+    let server = v2
+        .or(health.as_ref())
+        .and_then(|row| row["version"].as_str())
+        .map(str::to_owned);
+    let path = if v2.is_some() {
+        "api/model"
+    } else {
+        "provider"
+    };
+    let models = match get(path).send().await {
+        Ok(response) if response.status().is_success() => response
+            .text()
+            .await
+            .ok()
+            .map(|body| opencode_models(&body))
+            .unwrap_or_else(|| default_model("default", "OpenCode default")),
         _ => default_model("default", "OpenCode default"),
     };
-    snapshot(
+    let mut row = snapshot(
         cfg,
         checked_at,
         true,
-        version,
+        server.or_else(|| version.clone()),
         "ready",
-        json!({ "status": "authenticated" }),
+        json!({"status":"authenticated"}),
         None,
         models,
-    )
+    );
+    let local = url::Url::parse(url)
+        .ok()
+        .is_some_and(|url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    if local {
+        row["installedVersion"] = json!(version);
+    }
+    row
 }
 
 fn opencode_models(body: &str) -> Vec<Value> {
@@ -380,8 +456,8 @@ fn opencode_models(body: &str) -> Vec<Value> {
     }
 }
 
-async fn probe_antigravity(cfg: &InstanceConfig, checked_at: &str) -> Value {
-    let bin = cfg.binary("agy");
+async fn probe_antigravity(state: &AppState, cfg: &InstanceConfig, checked_at: &str) -> Value {
+    let bin = super::antigravity_install::binary(state, cfg);
     match version_of(&bin).await {
         Err(err) if err.starts_with("missing:") => missing(cfg, checked_at, &bin),
         Err(err) => snapshot(

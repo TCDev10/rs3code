@@ -68,7 +68,14 @@ pub async fn handle_socket(state: Arc<AppState>, socket: WebSocket, owner: Strin
                         .unwrap_or("")
                         .to_string();
                     let payload = m.get("payload").cloned().unwrap_or(Value::Null);
-                    if method == "secrets.answerRequest" || method == "server.checkSecretSource" {
+                    if payload["type"] == "runtime-request.respond"
+                        || matches!(
+                            method.as_str(),
+                            "secrets.answerRequest"
+                                | "server.checkSecretSource"
+                                | "server.updateProvider"
+                        )
+                    {
                         eprintln!("[rs3-server] rpc request {}: {method}", id.0);
                     } else {
                         eprintln!(
@@ -258,6 +265,26 @@ fn handle_request(
                 }
             });
             streams.insert(id, handle);
+        }
+        "server.updateProvider" => {
+            let scope = "providers:manage";
+            if !state.db.session_has_scope(session_id, scope) {
+                let _ = tx.send(failure(&id, json!({
+                    "_tag": "EnvironmentAuthorizationError",
+                    "requiredScope": scope,
+                    "message": format!("The authenticated token is missing required scope: {scope}.")
+                })));
+                return;
+            }
+            let (state, tx) = (state.clone(), tx.clone());
+            tokio::spawn(async move {
+                let response =
+                    match crate::providers::update::update_provider(&state, &payload).await {
+                        Ok(value) => success(&id, value),
+                        Err(error) => failure(&id, error),
+                    };
+                let _ = tx.send(response);
+            });
         }
         "server.refreshProviders" => {
             let (state, tx) = (state.clone(), tx.clone());

@@ -22,7 +22,7 @@ pub(crate) fn session_started(
     let codex = turn.driver == "codex";
     let time = now();
     let id = session_id(&turn.run);
-    let capability = json!({
+    let mut capability = json!({
         "sessions":{"supportsMultipleProviderThreadsPerSession":false,"supportsModelSwitchInSession":false,
             "supportsProviderSwitchingViaHandoff":true,"supportsRuntimeModeSwitchInSession":false,"pendingRequestsSurviveRestart":false},
         "threads":{"canCreateEmptyThread":codex,"canReadThreadSnapshot":codex,"canRollbackThread":codex,
@@ -50,6 +50,47 @@ pub(crate) fn session_started(
             "nativeItemIds":"strong","nativeRequestIds":"strong"},
         "runtimePolicy":{"enforcement":"native"},
     });
+    if crate::providers::OTHER_DRIVERS.contains(&turn.driver) {
+        let interactive = matches!(
+            turn.driver,
+            "fx" | "kiro" | "antigravity" | "acpRegistry" | "opencode" | "muse" | "pi"
+        );
+        let question = matches!(
+            turn.driver,
+            "acpRegistry" | "antigravity" | "opencode" | "muse" | "pi"
+        );
+        let rollback = matches!(turn.driver, "cursor" | "opencode" | "pi");
+        capability["threads"]["canRollbackThread"] = json!(rollback);
+        capability["checkpointing"]["providerCanRollbackConversation"] = json!(rollback);
+        let native_turn = rollback || turn.driver == "muse";
+        capability["turns"]["exposesNativeTurnId"] = json!(native_turn);
+        capability["identity"]["nativeTurnIds"] =
+            json!(if native_turn { "strong" } else { "none" });
+        capability["turns"]["supportsActiveSteering"] = json!(matches!(
+            turn.driver,
+            "cursor" | "fx" | "opencode" | "pi" | "kiro" | "muse"
+        ));
+        capability["turns"]["activeSteeringAcceptsAttachments"] = json!(false);
+        capability["streaming"]["streamsAssistantText"] = json!(true);
+        capability["streaming"]["streamsReasoning"] = json!(true);
+        capability["streaming"]["streamsToolOutput"] = json!(true);
+        for field in [
+            "supportsCommandApproval",
+            "supportsFileReadApproval",
+            "supportsFileChangeApproval",
+            "approvalsHaveNativeRequestIds",
+            "approvalCallbacksAreLiveOnly",
+        ] {
+            capability["approvals"][field] = json!(interactive);
+        }
+        capability["approvals"]["approvalsCanOriginateFromSubagents"] = json!(false);
+        capability["planning"]["supportsStructuredQuestions"] = json!(question);
+        capability["subagents"] = json!({
+            "supportsSubagents": matches!(turn.driver, "fx"|"muse"|"kiro"), "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": matches!(turn.driver, "fx"|"muse"|"kiro"),
+            "canWaitForSubagents": false, "canCloseSubagents": false, "canForkSubagentThread": false
+        });
+    }
     let row = json!({
         "id":id,"driver":turn.driver,"providerInstanceId":turn.instance,"status":"running","cwd":turn.cwd,"model":turn.model,
         "capabilities":capability,"createdAt":time,"updatedAt":time,"lastError":null,
@@ -105,7 +146,7 @@ pub(crate) fn session_ended(state: &AppState, thread: &str, run: &str) {
     let _ = tx.commit();
 }
 
-fn active_root(conn: &Connection, thread: &str, run: &str) -> Result<String, String> {
+pub(crate) fn active_root(conn: &Connection, thread: &str, run: &str) -> Result<String, String> {
     conn.query_row(
         "SELECT json_extract(payload_json,'$.rootNodeId') FROM orchestration_v2_projection_runs
           WHERE thread_id=?1 AND run_id=?2 AND status IN ('starting','running','waiting')",
@@ -198,9 +239,16 @@ pub(crate) fn begin(
             let options: Vec<_> = list(question,"options").iter().filter_map(|option| {
                 let label = option["label"].as_str()?;
                 let description = option["description"].as_str().filter(|text| !text.is_empty()).unwrap_or(label);
-                Some(json!({"label":label,"description":description}))
+                let mut row = json!({"label":label,"description":description});
+                if let Some(value) = option["value"].as_str() { row["value"] = json!(value); }
+                Some(row)
             }).collect();
-            Some(json!({"id":id,"question":label,"header":header,"options":options,"allowCustomAnswer":question["isOther"] == true}))
+            let mut item = json!({"id":id,"question":label,"header":header,"options":options,"allowCustomAnswer":question["isOther"] == true});
+            for field in ["multiSelect","required","minSelections","maxSelections"] {
+                if let Some(value) = question.get(field) { item[field] = value.clone(); }
+            }
+            if question["selection"]["mode"] == "multiple" { item["multiSelect"] = json!(true); }
+            Some(item)
         }).collect();
         if questions.is_empty() {
             return Err("The provider request contains no questions".into());
@@ -208,6 +256,9 @@ pub(crate) fn begin(
         item["questions"] = json!(questions);
     } else {
         item["requestKind"] = json!(kind);
+        if let Some(options) = data.get("options").filter(|options| options.is_array()) {
+            item["options"] = options.clone();
+        }
         if let Some(reason) = data["reason"].as_str() {
             item["reason"] = json!(reason);
         }
@@ -315,6 +366,78 @@ fn close_request(
     .map_err(sql)
 }
 
+pub(crate) fn revise_approval(
+    state: &AppState,
+    thread: &str,
+    request_id: &str,
+    data: &Value,
+) -> Result<(), String> {
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection.transaction().map_err(sql)?;
+    let raw = tx
+        .query_row(
+            "SELECT i.payload_json FROM orchestration_v2_projection_turn_items i
+         JOIN orchestration_v2_projection_runtime_requests r ON i.node_id=r.node_id
+         WHERE r.runtime_request_id=?1 AND r.thread_id=?2 AND r.status='pending'",
+            params![request_id, thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut item: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    for field in ["options", "prompt", "reason"] {
+        if let Some(value) = data.get(field) {
+            item[field] = value.clone();
+        }
+    }
+    item["updatedAt"] = json!(time);
+    tx.execute("UPDATE orchestration_v2_projection_turn_items SET updated_at=?2,payload_json=?3 WHERE turn_item_id=?1",
+        params![item["id"].as_str(),time,item.to_string()]).map_err(sql)?;
+    let sequence =
+        Database::append_thread_event(&tx, thread, "turn-item.updated", "", &time, &item)
+            .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    publish_shell(state, thread, sequence);
+    publish_thread(state, thread);
+    Ok(())
+}
+
+pub(crate) fn provider_closed_request(
+    state: &AppState,
+    thread: &str,
+    id: &str,
+    accepted: bool,
+) -> Result<(), String> {
+    let time = now();
+    let mut connection = state.db.conn.lock().unwrap();
+    let tx = connection.transaction().map_err(sql)?;
+    let raw = tx
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+        WHERE runtime_request_id=?1 AND thread_id=?2 AND status='pending'",
+            params![id, thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut request = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let status = if accepted { "resolved" } else { "cancelled" };
+    let sequence = close_request(&tx, thread, &mut request, status, &Value::Null, "", &time)?;
+    tx.commit().map_err(sql)?;
+    drop(connection);
+    publish_shell(state, thread, sequence);
+    publish_thread(state, thread);
+    Ok(())
+}
+
 pub(crate) fn respond(
     state: &AppState,
     thread: &str,
@@ -340,7 +463,17 @@ pub(crate) fn respond(
             .ok_or("The provider questions are unavailable")?;
         for question in list(item, "questions") {
             let key = required(question, "id")?;
-            if !matches!(&cmd["answers"][key], Value::String(value) if !value.trim().is_empty())
+            if question["required"] == false && cmd["answers"][key].is_null() {
+                continue;
+            }
+            let optional_blank =
+                question["required"] == false && cmd["answers"][key].as_str() == Some("");
+            let empty_multi = question["multiSelect"] == true
+                && question["required"] != true
+                && cmd["answers"][key].as_array().is_some_and(Vec::is_empty);
+            if !optional_blank
+                && !empty_multi
+                && !matches!(&cmd["answers"][key], Value::String(value) if !value.trim().is_empty())
                 && !matches!(&cmd["answers"][key], Value::Array(values) if !values.is_empty() && values.iter().all(Value::is_string))
             {
                 return Err("Answer each question before sending".into());
@@ -353,6 +486,19 @@ pub(crate) fn respond(
         )
     {
         return Err("Select an approval decision".into());
+    }
+    if request["kind"] != "user_input" && !matches!(decision, Some("decline" | "cancel")) {
+        let options = list(projection, "turnItems")
+            .iter()
+            .find(|item| item["requestId"] == id)
+            .and_then(|item| item["options"].as_array());
+        if options.is_some_and(|options| {
+            !options
+                .iter()
+                .any(|option| option["decision"].as_str() == decision)
+        }) {
+            return Err("Select a decision offered by the provider".into());
+        }
     }
     let permit = control
         .try_reserve()

@@ -547,6 +547,8 @@ fn spawn(
     );
     let state = state.clone();
     tokio::spawn(async move {
+        let installation_gate = state.providers.updates.gate("claudeAgent");
+        let _turn = installation_gate.read().await;
         let mut output = Output::default();
         let outcome = run_turn(
             &state,

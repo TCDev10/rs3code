@@ -1505,7 +1505,22 @@ impl Database {
             return crate::orchestration_commands::sequence(&conn)
                 .map_err(|error| error.to_string());
         }
-        let message_id = format!("message:rs3:{}", uuid::Uuid::new_v4());
+        let streamed = conn.query_row(
+            "SELECT message_id,created_at FROM orchestration_v2_projection_messages WHERE message_id=?1 AND thread_id=?2 AND run_id=?3",
+            params![format!("message:rs3:{run_id}:provider"), thread_id, run_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ).optional().map_err(|error| error.to_string())?;
+        let (message_id, created_at) = streamed.clone().unwrap_or_else(|| {
+            (
+                format!("message:rs3:{}", uuid::Uuid::new_v4()),
+                now.to_owned(),
+            )
+        });
+        let item_id = if streamed.is_some() {
+            format!("turn-item:rs3:{run_id}:provider:answer")
+        } else {
+            format!("turn-item:message:{message_id}")
+        };
         let root_node: Option<String> = conn
             .query_row(
                 "SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs WHERE run_id = ?1",
@@ -1519,26 +1534,30 @@ impl Database {
         let message = json!({
             "createdBy": "agent", "creationSource": "provider", "id": message_id, "threadId": thread_id,
             "runId": run_id, "nodeId": root_node, "role": "assistant", "text": text, "attachments": [],
-            "streaming": false, "createdAt": now, "updatedAt": now,
+            "streaming": false, "createdAt": created_at, "updatedAt": now,
         });
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'assistant', 0, ?5, ?5, ?6)",
-            params![message_id, thread_id, run_id, root_node, now, message.to_string()],
+            "INSERT OR REPLACE INTO orchestration_v2_projection_messages (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, 'assistant', 0, ?5, ?6, ?7)",
+            params![message_id, thread_id, run_id, root_node, created_at, now, message.to_string()],
         ).map_err(|e| e.to_string())?;
-        let item_ordinal = Self::next_turn_ordinal(&conn, thread_id);
+        let item_ordinal = conn.query_row(
+            "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND turn_item_id=?2",
+            params![thread_id, item_id], |r| r.get::<_, i64>(0),
+        ).optional().map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Self::next_turn_ordinal(&conn, thread_id));
         let item = json!({
-            "id": format!("turn-item:message:{message_id}"), "threadId": thread_id, "runId": run_id, "nodeId": root_node,
+            "id": item_id, "threadId": thread_id, "runId": run_id, "nodeId": root_node,
             "providerThreadId": null, "providerTurnId": null, "nativeItemRef": null, "parentItemId": null,
-            "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": now, "completedAt": now, "updatedAt": now,
+            "ordinal": item_ordinal, "status": "completed", "title": null, "startedAt": created_at, "completedAt": now, "updatedAt": now,
             "type": "assistant_message", "phase": "final_answer", "messageId": message_id, "text": text, "streaming": false,
         });
         conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, 'assistant_message', 'completed', ?6, ?7)",
-            params![format!("turn-item:message:{message_id}"), thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
+            params![item_id, thread_id, run_id, root_node, item_ordinal, now, item.to_string()],
         ).map_err(|e| e.to_string())?;
         let _ = conn.execute(
             "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)",
-            params![thread_id, format!("turn-item:message:{message_id}"), item_ordinal],
+            params![thread_id, item_id, item_ordinal],
         );
         if let Some(node_id) = root_node.as_deref() {
             let _ = conn.execute(

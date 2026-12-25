@@ -1,19 +1,59 @@
 //! Other providers and provider management for the Rust server.
 
 pub(crate) mod acp;
+mod acp_live;
+mod antigravity_install;
+mod cursor;
+mod installation;
+mod maintenance;
 mod manage;
+mod muse;
+mod opencode;
 mod probe;
 pub(crate) mod process;
+mod projection;
 mod turn;
+pub(crate) use cursor::rewind_cursor;
+pub(crate) use opencode::rewind_opencode;
+pub(crate) use probe::cursor_api_key;
+pub(crate) use turn::rewind_pi;
+pub(crate) mod update;
 
 #[cfg(test)]
 mod tests;
 
 use crate::state::AppState;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+type ProcessEnv = BTreeMap<String, String>;
+
+fn now_iso() -> String {
+    crate::auth::iso(crate::auth::now_ms())
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
 
 pub const OTHER_DRIVERS: &[&str] = &[
     "cursor",
@@ -54,6 +94,7 @@ pub struct ProviderHub {
     snapshots: Mutex<HashMap<String, Value>>,
     pub changes: tokio::sync::broadcast::Sender<Value>,
     pub manage: manage::ManageState,
+    pub(crate) updates: update::Updates,
 }
 
 impl ProviderHub {
@@ -62,6 +103,19 @@ impl ProviderHub {
             snapshots: Mutex::new(HashMap::new()),
             changes: tokio::sync::broadcast::channel(64).0,
             manage: manage::ManageState::new(),
+            updates: update::Updates::default(),
+        }
+    }
+
+    pub(crate) fn apply_live_state(&self, instance_id: &str, row: &mut Value) {
+        *row = self.updates.apply(instance_id, std::mem::take(row));
+        let auth = self.manage.url_auth.lock().unwrap();
+        if let Some((_, request)) = auth
+            .iter()
+            .filter(|((id, _), _)| id == instance_id)
+            .min_by_key(|(_, request)| request.action["createdAt"].as_str())
+        {
+            row["auth"]["action"] = request.action.clone();
         }
     }
 
@@ -70,28 +124,47 @@ impl ProviderHub {
     }
 
     pub async fn refresh_all(&self, state: &AppState) {
-        let instances = listed_instances(state);
-        for (instance_id, driver) in instances {
-            if OTHER_DRIVERS.contains(&driver.as_str()) {
-                let snap = probe::probe_instance(state, &instance_id, &driver).await;
-                self.snapshots.lock().await.insert(instance_id, snap);
-            }
+        for (instance_id, driver) in listed_instances(state) {
+            self.probe(state, &instance_id, &driver).await;
         }
-        let providers = self.overlay_providers(state).await;
-        let _ = self.changes.send(json!({ "providers": providers }));
+        let _ = self.changes.send(Value::Null);
     }
 
     pub async fn refresh_instance(&self, state: &AppState, instance_id: &str) {
         let driver = turn::driver_for_instance(state, instance_id);
-        if OTHER_DRIVERS.contains(&driver.as_str()) {
-            let snap = probe::probe_instance(state, instance_id, &driver).await;
+        self.probe(state, instance_id, &driver).await;
+        let _ = self.changes.send(Value::Null);
+    }
+
+    async fn probe(&self, state: &AppState, instance_id: &str, driver: &str) {
+        if OTHER_DRIVERS.contains(&driver) {
+            let snap = probe::probe_instance(state, instance_id, driver).await;
             self.snapshots
                 .lock()
                 .await
-                .insert(instance_id.to_string(), snap);
+                .insert(instance_id.to_owned(), snap);
         }
-        let providers = self.overlay_providers(state).await;
-        let _ = self.changes.send(json!({ "providers": providers }));
+        let cfg = instance_config(state, instance_id, driver);
+        if cfg.enabled
+            && matches!(
+                driver,
+                "codex" | "claudeAgent" | "opencode" | "pi" | "fx" | "muse" | "antigravity"
+            )
+        {
+            if let Some(row) = state.server_config()["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["instanceId"] == instance_id)
+                .cloned()
+            {
+                let caps = installation::capabilities(state, &cfg).await;
+                let update_checks = state.settings.current()["enableProviderUpdateChecks"] != false;
+                let row =
+                    installation::with_version_advisory(row, caps.as_ref(), update_checks).await;
+                self.updates.record_advisory(instance_id, &row);
+            }
+        }
     }
 
     pub async fn overlay_providers(&self, state: &AppState) -> Vec<Value> {
@@ -102,9 +175,11 @@ impl ProviderHub {
                 let Some(id) = provider.get("instanceId").and_then(Value::as_str) else {
                     continue;
                 };
-                if let Some(live) = snapshots.get(id) {
+                let id = id.to_owned();
+                if let Some(live) = snapshots.get(&id) {
                     merge_snapshot(provider, live);
                 }
+                self.apply_live_state(&id, provider);
             }
         }
         cfg.get("providers")
@@ -130,7 +205,7 @@ impl ProviderHub {
     }
 }
 
-fn merge_snapshot(target: &mut Value, live: &Value) {
+pub(crate) fn merge_snapshot(target: &mut Value, live: &Value) {
     let Some(obj) = target.as_object_mut() else {
         return;
     };
@@ -146,9 +221,14 @@ fn merge_snapshot(target: &mut Value, live: &Value) {
         "slashCommands",
         "skills",
         "displayName",
+        "installedVersion",
+        "usageLimits",
+        "versionAdvisory",
     ] {
         if let Some(v) = live.get(key) {
             obj.insert(key.to_string(), v.clone());
+        } else if key == "usageLimits" || key == "installedVersion" {
+            obj.remove(key);
         }
     }
 }
@@ -183,10 +263,7 @@ pub fn listed_instances(state: &AppState) -> Vec<(String, String)> {
 
 pub fn instance_config(state: &AppState, instance_id: &str, driver: &str) -> InstanceConfig {
     let settings = state.settings.current();
-    let stored = settings
-        .pointer(&format!("/providerInstances/{instance_id}"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let stored = settings["providerInstances"][instance_id].clone();
     let template = state.server_config_base();
     let template_provider = template
         .get("providers")
@@ -237,7 +314,6 @@ pub fn handles_rpc(method: &str) -> bool {
         "server.getConfig"
             | "server.refreshProviders"
             | "server.getProviderRuntimeModeLimits"
-            | "server.updateProvider"
             | "server.listTextGeneratorModels"
             | "server.searchAcpRegistry"
             | "server.prepareAcpRegistryAgent"
@@ -314,9 +390,6 @@ pub async fn dispatch(
         "server.getProviderRuntimeModeLimits" => {
             Ok(RpcOut::Value(manage::runtime_mode_limits(state, &payload)))
         }
-        "server.updateProvider" => Ok(RpcOut::Value(
-            manage::update_provider(hub, state, &payload).await?,
-        )),
         "server.listTextGeneratorModels" => Ok(RpcOut::Value(
             manage::list_text_generator_models(state, &payload).await?,
         )),
@@ -419,16 +492,24 @@ pub enum RpcOut {
     Stream(Value),
 }
 
-pub async fn run_provider_turn(
+pub(crate) async fn run_provider_turn(
     state: &Arc<AppState>,
     thread_id: &str,
-    cwd: &str,
-    model: Option<&str>,
-    runtime_mode: &str,
-    native: Option<&str>,
-    text: &str,
+    turn: &crate::threads::ProviderTurn,
+    controls: &mut tokio::sync::mpsc::Receiver<crate::codex_session::Control>,
 ) -> Result<String, String> {
-    turn::run_turn(state, thread_id, cwd, model, runtime_mode, native, text).await
+    turn::run_turn(state, thread_id, turn, controls).await
+}
+
+fn provider_mcp_servers(projection: &projection::Projection<'_>, init: &Value) -> Vec<Value> {
+    if init.pointer("/agentCapabilities/mcpCapabilities/http") != Some(&Value::Bool(true)) {
+        return Vec::new();
+    }
+    crate::mcp_gateway::provider_servers(
+        projection.state,
+        projection.thread,
+        &format!("session:rs3:{}", projection.turn.run),
+    )
 }
 
 pub fn runtime_mode_limits(state: &AppState, payload: &Value) -> Value {

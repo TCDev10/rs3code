@@ -1143,7 +1143,7 @@ fn spawn(
         }
     }
     let (stop, cancel) = oneshot::channel();
-    let (control, controls) = mpsc::channel(32);
+    let (control, mut controls) = mpsc::channel(32);
     turns.insert(
         thread.to_owned(),
         ActiveTurn {
@@ -1177,11 +1177,8 @@ fn spawn(
                     reply = crate::providers::run_provider_turn(
                         &state,
                         &thread,
-                        &args.cwd,
-                        args.model.as_deref(),
-                        &args.runtime_mode,
-                        args.native.as_deref(),
-                        &args.text,
+                        &args,
+                        &mut controls,
                     ) => Some(reply),
                 }
             }

@@ -15,7 +15,7 @@ fn temp_home() -> PathBuf {
     dir
 }
 
-fn test_state() -> (Arc<AppState>, PathBuf) {
+pub(super) fn test_state() -> (Arc<AppState>, PathBuf) {
     let home = temp_home();
     let db = Database::open(&home).unwrap();
     let auth = Auth::load(&home, None).unwrap();
@@ -37,6 +37,39 @@ fn test_state() -> (Arc<AppState>, PathBuf) {
         None,
     ));
     (state, home)
+}
+
+pub(super) fn turn_fixture(
+    state: &AppState,
+    home: &std::path::Path,
+    driver: &str,
+) -> crate::threads::ProviderTurn {
+    let time = crate::threads::now();
+    state.db.mutate_project(&json!({
+        "type":"project.create","commandId":"create-project","projectId":"scratch","workspaceRoot":home,"title":"Scratch",
+    }),&time).unwrap();
+    let thread = json!({
+        "id":"provider-replay","projectId":"scratch","providerInstanceId":driver,
+        "createdAt":time,"updatedAt":time,"runtimeMode":"approval-required","modelSelection":{"instanceId":driver,"model":"default"},
+    });
+    state
+        .db
+        .create_thread(&thread, "create-thread", &time)
+        .unwrap();
+    let message = json!({"id":"user-1","text":"Read the fixture.","attachments":[]});
+    crate::db::Database::insert_user_turn(
+        &state.db.conn.lock().unwrap(),
+        &thread,
+        "provider-replay",
+        "user-1",
+        &message,
+        "dispatch",
+        "running",
+        &time,
+    )
+    .unwrap();
+    let run = state.db.thread_projection("provider-replay").unwrap()["runs"][0].clone();
+    crate::threads::ProviderTurn::new(state, &thread, &run, &message, "")
 }
 
 #[test]
@@ -233,4 +266,17 @@ fn which_finds_sh() {
 fn provider_hub_starts_empty() {
     let hub = ProviderHub::new();
     assert!(hub.changes.receiver_count() == 0);
+}
+
+#[tokio::test]
+async fn update_provider_rejects_a_manual_installation() {
+    let (state, _home) = test_state();
+    let result = super::update::update_provider(&state, &json!({"provider":"cursor"})).await;
+    assert_eq!(
+        result,
+        Err(json!({
+            "_tag":"ServerProviderUpdateError","provider":"cursor",
+            "reason":"This provider does not support one-click updates."
+        }))
+    );
 }
