@@ -1178,6 +1178,7 @@ fn spawn(
     let message_id = required(message, "id")?.to_owned();
     let mut args =
         crate::threads::ProviderTurn::new(state, &projection["thread"], record, message, &context);
+    apply_chat_mode_policy(&projection["thread"], &mut args);
     if (args.native.is_none() || args.last_seen_run.is_some()) && record["freshContext"] != true {
         let history = previous_conversation(
             &projection,
@@ -1654,6 +1655,17 @@ fn shared_session_threads(state: &AppState, thread: &str) -> Vec<String> {
         .collect()
 }
 
+fn apply_chat_mode_policy(thread: &Value, args: &mut crate::threads::ProviderTurn) {
+    if thread["mode"] != "chat" {
+        return;
+    }
+    args.runtime_mode = "approval-required".into();
+    let policy = "[Mode: Chat — Repository file writes, shell commands, and git operations are disabled. Respond conversationally using attachments and inline artifacts only.]";
+    if !args.text.starts_with(policy) {
+        args.text = format!("{policy}\n\n{}", args.text);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,5 +1794,34 @@ mod tests {
             force_stop_target(&settled).and_then(|run| run["id"].as_str()),
             Some("run-done")
         );
+    }
+
+    #[test]
+    fn chat_mode_policy_downgrades_runtime_mode_and_adds_guard() {
+        let mut turn = crate::threads::ProviderTurn {
+            run: "r1".into(),
+            driver: "codex",
+            instance: "codex".into(),
+            model: None,
+            effort: None,
+            cwd: ".".into(),
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+            text: "Write a poem".into(),
+            native: None,
+            last_seen_run: None,
+            disabled_skills: Vec::new(),
+            message: json!({}),
+        };
+        apply_chat_mode_policy(&json!({ "mode": "code" }), &mut turn);
+        assert_eq!(turn.runtime_mode, "full-access");
+        assert_eq!(turn.text, "Write a poem");
+
+        apply_chat_mode_policy(&json!({ "mode": "chat" }), &mut turn);
+        assert_eq!(turn.runtime_mode, "approval-required");
+        assert!(turn.text.starts_with("[Mode: Chat"));
+        let once = turn.text.clone();
+        apply_chat_mode_policy(&json!({ "mode": "chat" }), &mut turn);
+        assert_eq!(turn.text, once);
     }
 }
