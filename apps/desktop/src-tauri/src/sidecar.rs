@@ -130,8 +130,12 @@ pub fn start_sidecar(app: &AppHandle, app_data_dir: &Path) -> Result<SidecarStat
     let bootstrap_token = generate_bootstrap_token();
 
     let logs_dir = app_data_dir.join("logs");
-    fs::create_dir_all(&logs_dir)
-        .map_err(|err| format!("Failed to create logs directory {}: {err}", logs_dir.display()))?;
+    fs::create_dir_all(&logs_dir).map_err(|err| {
+        format!(
+            "Failed to create logs directory {}: {err}",
+            logs_dir.display()
+        )
+    })?;
     let log_path = logs_dir.join("server.log");
     let stdout_file = OpenOptions::new()
         .create(true)
@@ -297,7 +301,12 @@ fn find_rust_server_binary(app: &AppHandle) -> Option<PathBuf> {
         }
     }
     if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join("resources").join("rust-server").join(binary_name));
+        candidates.push(
+            resource_dir
+                .join("resources")
+                .join("rust-server")
+                .join(binary_name),
+        );
         candidates.push(resource_dir.join("rust-server").join(binary_name));
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -382,9 +391,8 @@ fn generate_bootstrap_token() -> String {
 fn wait_for_server_ready(state: &mut SidecarState) -> Result<(), String> {
     let deadline = Instant::now() + READINESS_TIMEOUT;
     let addr = format!("127.0.0.1:{}", state.port);
-    let request = format!(
-        "GET {READINESS_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET {READINESS_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
 
     while Instant::now() < deadline {
         if let Some(child) = state.child.as_mut() {
