@@ -260,6 +260,7 @@ import { copyThreadReference } from "../lib/copyThreadReference";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { blockConfirmationShortcut, isInsideKeybindingCapture } from "../shortcuts/dispatcher";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
+import { AppModeToggle } from "./AppModeToggle";
 import {
   joinableGroups,
   openThreadGroupDialog,
@@ -3512,6 +3513,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         className="min-h-full"
         fixedHeader={
           <SidebarGroup className="z-[1]">
+            <div className="flex items-center justify-between px-2 pb-1">
+              <AppModeToggle />
+            </div>
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
               projectScope={

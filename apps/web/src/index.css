@@ -2825,3 +2825,10 @@ code {
 .messages-timeline-scroll:focus-visible {
   outline: none;
 }
+
+/* Fase 4: Chat mode emphasizes scratch conversations and hides code-centric chrome. */
+html[data-rs3-mode="chat"] [data-workspace-area="git"],
+html[data-rs3-mode="chat"] [data-workspace-area="diff"],
+html[data-rs3-mode="chat"] [data-workspace-area="terminal"] {
+  display: none;
+}

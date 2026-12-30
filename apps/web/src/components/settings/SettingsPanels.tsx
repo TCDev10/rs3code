@@ -1942,36 +1942,75 @@ function PromptSuggestionsRow() {
   const updateSettings = useUpdateScopedSettings();
   const mixed = useScopedSettingsMixed(["promptSuggestionsEnabled"]);
   const gt = useGT();
+  const pinnedModel = settings.promptSuggestionModelSelection;
   return (
-    <SettingsRow
-      serverScoped
-      {...setting("prompt-suggestions")}
-      settingKeys={["promptSuggestionsEnabled"]}
-      description={gt`Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.`}
-      resetAction={
-        mixed ||
-        settings.promptSuggestionsEnabled !== DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled ? (
-          <SettingResetButton
-            ariaLabel={gt`Reset suggest next prompt to default`}
-            onClick={() =>
-              updateSettings({
-                promptSuggestionsEnabled: DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled,
-              })
+    <>
+      <SettingsRow
+        serverScoped
+        {...setting("prompt-suggestions")}
+        settingKeys={["promptSuggestionsEnabled"]}
+        description={gt`Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.`}
+        resetAction={
+          mixed ||
+          settings.promptSuggestionsEnabled !== DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled ? (
+            <SettingResetButton
+              ariaLabel={gt`Reset suggest next prompt to default`}
+              onClick={() =>
+                updateSettings({
+                  promptSuggestionsEnabled: DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled,
+                })
+              }
+            />
+          ) : null
+        }
+        control={
+          <ScopedSwitch
+            settingKeys={["promptSuggestionsEnabled"]}
+            checked={settings.promptSuggestionsEnabled}
+            onCheckedChange={(checked) =>
+              updateSettings({ promptSuggestionsEnabled: Boolean(checked) })
             }
+            aria-label={gt`Suggest next prompt`}
           />
-        ) : null
-      }
-      control={
-        <ScopedSwitch
-          settingKeys={["promptSuggestionsEnabled"]}
-          checked={settings.promptSuggestionsEnabled}
-          onCheckedChange={(checked) =>
-            updateSettings({ promptSuggestionsEnabled: Boolean(checked) })
+        }
+      />
+      {settings.promptSuggestionsEnabled ? (
+        <SettingsRow
+          serverScoped
+          title={gt`Prompt suggestion model`}
+          description={gt`Optional smaller model override for next-prompt suggestions. Leave blank to follow the active provider or thread model.`}
+          resetAction={
+            pinnedModel !== null ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset prompt suggestion model to default`}
+                onClick={() => updateSettings({ promptSuggestionModelSelection: null })}
+              />
+            ) : null
           }
-          aria-label={gt`Suggest next prompt`}
+          control={
+            <input
+              type="text"
+              value={pinnedModel?.model ?? ""}
+              placeholder={gt`Default (provider / thread)`}
+              aria-label={gt`Prompt suggestion model`}
+              onChange={(event) => {
+                const next = event.target.value.trim();
+                updateSettings({
+                  promptSuggestionModelSelection: next
+                    ? createModelSelection(
+                        pinnedModel?.instanceId ?? ProviderInstanceId.make("codex"),
+                        next,
+                        pinnedModel?.options,
+                      )
+                    : null,
+                });
+              }}
+              className="h-8 w-48 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground"
+            />
+          }
         />
-      }
-    />
+      ) : null}
+    </>
   );
 }
 

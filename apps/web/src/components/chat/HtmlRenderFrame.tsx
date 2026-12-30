@@ -8,7 +8,7 @@ import {
 } from "@t3tools/shared/htmlRender";
 import { T, useGT, Var } from "gt-react";
 import { Maximize2Icon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
@@ -18,6 +18,11 @@ import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { HtmlRenderDialog } from "./HtmlRenderDialog";
 import { observeResize } from "~/lib/observeResize";
+import {
+  formatHtmlRenderSubmissionMessage,
+  parseHtmlRenderSubmission,
+  type HtmlRenderSubmission,
+} from "~/lib/htmlRenderBridge";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const MIN_URL_LIFE_MS = 5 * 60_000;
@@ -40,11 +45,14 @@ export function HtmlRenderFrame(props: {
   readonly htmlRender: HtmlRenderReference;
   readonly threadRef: ScopedThreadRef | undefined;
   readonly onFullscreenChange?: (fullscreen: boolean) => void;
+  readonly onSubmit?: (message: string, submission: HtmlRenderSubmission) => void;
 }) {
   const gt = useGT();
   const { attachmentId, title } = props.htmlRender;
   const [width, setWidth] = useState(HTML_RENDER_COLUMN_WIDTH);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const observeBox = (box: HTMLDivElement) => {
+    containerRef.current = box;
     setWidth(box.clientWidth);
     return observeResize(box, ([entry]) => {
       if (entry) setWidth(entry.contentRect.width);
@@ -73,7 +81,21 @@ export function HtmlRenderFrame(props: {
   const failed = loaded === null && assetUrl._tag === "Failure";
   const refresh = useAssetUrlRefresh(props.environmentId, resource);
   const [expandedSrc, setExpandedSrc] = useState<string | null>(null);
-  const { onFullscreenChange } = props;
+  const [submittedLabel, setSubmittedLabel] = useState<string | null>(null);
+  const { onFullscreenChange, onSubmit } = props;
+  useEffect(() => {
+    if (!onSubmit) return;
+    const handleMessage = (event: MessageEvent) => {
+      const iframeWindow = containerRef.current?.querySelector("iframe")?.contentWindow;
+      if (!iframeWindow || event.source !== iframeWindow) return;
+      const submission = parseHtmlRenderSubmission(event.data);
+      if (submission === null) return;
+      setSubmittedLabel(submission.label ?? "Sent");
+      onSubmit(formatHtmlRenderSubmissionMessage(submission), submission);
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [onSubmit]);
   // Tied to the viewer's lifetime: unmounting while expanded must still release
   // the timeline's follow pin, which a close handler alone never reaches.
   const expanded = expandedSrc !== null;
@@ -100,7 +122,12 @@ export function HtmlRenderFrame(props: {
             }}
             onFullscreenChange={onFullscreenChange}
           />
-          <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
+          <div className="absolute end-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
+            {submittedLabel !== null ? (
+              <span className="rounded bg-background/90 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground shadow-xs">
+                {submittedLabel}
+              </span>
+            ) : null}
             <SharedTooltipTrigger
               render={
                 <Button
