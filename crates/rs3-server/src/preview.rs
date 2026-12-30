@@ -746,7 +746,14 @@ fn validate_preview_open_request(body: &Value) -> Option<(String, String)> {
 }
 
 /// `POST /api/preview/open` (T3 Code v0.1.17), matching Ferrum `environment_http::preview_open`.
-pub async fn open_http(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+pub async fn open_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if http::authenticate(&state, &headers).is_none() {
+        return json_text(StatusCode::UNAUTHORIZED, "Unauthorized", &[]);
+    }
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
         return json_text(StatusCode::BAD_REQUEST, "Bad Request", &[]);
     };

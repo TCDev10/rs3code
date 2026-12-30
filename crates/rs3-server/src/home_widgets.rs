@@ -140,6 +140,34 @@ fn delete_conn(conn: &Connection, id: &str) -> Result<Value, Value> {
     Ok(json!({ "id": id }))
 }
 
+fn validate_apply_edits(input: &Value) -> Result<(), String> {
+    if input["id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Err("Missing key\n  at [\"id\"]".into());
+    }
+    for field in ["items", "counters"] {
+        let Some(edits) = input[field].as_array() else {
+            return Err(format!("Expected an array\n  at [\"{field}\"]"));
+        };
+        for (i, edit) in edits.iter().enumerate() {
+            let valid = edit["element"].is_i64()
+                && if field == "items" {
+                    edit["item"].is_i64() && edit["text"].is_string() && edit["done"].is_boolean()
+                } else {
+                    edit["label"].is_string() && edit["value"].is_i64()
+                };
+            if !valid {
+                return Err(format!("Invalid widget edit\n  at [\"{field}\"][{i}]"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_edits_conn(conn: &Connection, input: &Value, now_iso: &str) -> Result<Value, Value> {
     ensure_table(conn)?;
     let id = input["id"].as_str().map(str::trim).unwrap_or_default();
@@ -155,24 +183,22 @@ fn apply_edits_conn(conn: &Connection, input: &Value, now_iso: &str) -> Result<V
         .optional()
         .map_err(|_| error("Could not read Home Screen widget.", Some(id)))?;
     let Some((elements_json, _previous_updated_at)) = stored else {
-        return Err(error(
-            format!("No Home Screen widget has id {id}."),
-            Some(id),
-        ));
+        return Ok(json!({ "applied": 0 }));
     };
     let mut elements: Vec<Value> = serde_json::from_str(&elements_json)
         .map_err(|_| error("Stored Home Screen widgets are unreadable.", Some(id)))?;
     let applied = apply_element_edits(&mut elements, input);
-    if applied > 0 {
-        let updated = serde_json::to_string(&elements)
-            .map_err(|_| error("Could not save the widget's changes.", Some(id)))?;
-        conn.execute(
-            "UPDATE home_widgets SET elements_json = ?2, updated_at = ?3 WHERE widget_id = ?1",
-            params![id, updated, now_iso],
-        )
-        .map_err(|_| error("Could not save the widget's changes.", Some(id)))?;
+    if applied == 0 {
+        return Ok(json!({ "applied": 0 }));
     }
-    Ok(json!({ "id": id, "applied": applied }))
+    let updated = serde_json::to_string(&elements)
+        .map_err(|_| error("Could not save the widget's changes.", Some(id)))?;
+    conn.execute(
+        "UPDATE home_widgets SET elements_json = ?2, updated_at = ?3 WHERE widget_id = ?1",
+        params![id, updated, now_iso],
+    )
+    .map_err(|_| error("Could not save the widget's changes.", Some(id)))?;
+    Ok(json!({ "applied": applied, "updatedAt": now_iso }))
 }
 
 pub fn list(state: &AppState) -> Result<Value, Value> {
@@ -192,19 +218,22 @@ pub fn delete(state: &AppState, input: &Value) -> Result<Value, Value> {
     result
 }
 
-pub fn apply_edits(state: &AppState, input: &Value) -> Result<Value, Value> {
+pub enum ApplyError {
+    Defect(String),
+    Failure(Value),
+}
+
+pub fn apply_edits(state: &AppState, input: &Value) -> Result<Value, ApplyError> {
+    validate_apply_edits(input).map_err(ApplyError::Defect)?;
     let now = crate::threads::now();
     let result = {
         let conn = state.db.conn.lock().unwrap();
-        apply_edits_conn(&conn, input, &now)
+        apply_edits_conn(&conn, input, &now).map_err(ApplyError::Failure)?
     };
-    if result
-        .as_ref()
-        .is_ok_and(|v| v["applied"].as_u64().unwrap_or(0) > 0)
-    {
+    if result["applied"].as_u64().unwrap_or(0) > 0 {
         state.home_widgets.notify();
     }
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -238,7 +267,26 @@ mod tests {
             "2026-01-01T00:01:00.000Z",
         )
         .unwrap();
-        assert_eq!(edited, json!({ "id": "w1", "applied": 2 }));
+        assert_eq!(
+            edited,
+            json!({ "applied": 2, "updatedAt": "2026-01-01T00:01:00.000Z" })
+        );
+
+        assert!(validate_apply_edits(&json!({
+            "id": "w1",
+            "counters": [{ "element": 0, "label": "Pomodoros", "value": "bad" }],
+            "items": []
+        }))
+        .is_err());
+        assert_eq!(
+            apply_edits_conn(
+                &conn,
+                &json!({ "id": "missing", "counters": [], "items": [] }),
+                "2026-01-01T00:02:00.000Z"
+            )
+            .unwrap(),
+            json!({ "applied": 0 })
+        );
 
         let listed = list_conn(&conn).unwrap();
         assert_eq!(listed["widgets"][0]["elements"][0]["value"], 3);
