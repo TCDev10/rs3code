@@ -2801,9 +2801,9 @@ fn history(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (page_end, retry, primary_item, near_item) =
+        let (page_end, _retry, primary_item, near_item) =
             detached_page_end(rows, anchor_index, end, stored, from, &thread_id);
-        let mut chosen = page_end;
+        let _chosen = page_end;
         let boundary_cursor = |item: &StoredTurnItem| {
             json!({
                 "v": 1,

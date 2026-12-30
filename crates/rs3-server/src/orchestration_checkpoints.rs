@@ -1372,8 +1372,7 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
         result["diff"] = json!(diff);
     }
     let mut repos = Vec::new();
-    let mut has_repos = false;
-    has_repos = all_scopes
+    let has_repos = all_scopes
         .iter()
         .any(|scope| scope["repositoryPath"].is_string());
     for repository in all_scopes
