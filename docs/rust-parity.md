@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 281   | 276  | 5       | 0          | 0       |
+| RPC methods and streams                                | 284   | 279  | 5       | 0          | 0       |
 | HTTP endpoints                                         | 99    | 97   | 2       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 56   | 9       | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
-| **Total**                                              | 482   | 464  | 18      | 0          | 0       |
+| **Total**                                              | 485   | 467  | 18      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -212,6 +212,9 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | sourceControl.publishHost | request | done | T3 Code v0.1.17 detects single GitLab remote host or `glab config get host` fallback |
 | issues.summaries | request | done | T3 Code v0.1.17 validates 1–64 non-blank keys and returns typed `IssueUnavailableError` (`tracker-unsupported`) matching Ferrum |
 | pullRequests.artifacts | request | done | T3 Code v0.1.17 returns typed `PullRequestUnavailableError` (`provider-unsupported`) matching Ferrum |
+| server.setTelemetryTier | request | done | T3 Code v0.1.18 updates `telemetryTier` respecting `DO_NOT_TRACK`/`T3CODE_TELEMETRY_OFF` lock (`TelemetryLockedError`), `fleet_sync`, and `raise` |
+| server.reportClientError | request | done | T3 Code v0.1.18 returns `false` (no automatic client error telemetry leaves the Rust server) |
+| server.getWrappedHistory | request | done | T3 Code v0.1.18 returns `WrappedHistory` with empty arrays (no private data leaves the host) |
 | subscribeVcsBranch | stream | done | git branch via git CLI; HEAD/index file watching plus refresh calls |
 | vcs.refreshBranch | request | done | re-reads the branch and notifies subscribers |
 | subscribeVcsStatus | stream | done | git status via git CLI; HEAD/index file watching plus refresh calls |

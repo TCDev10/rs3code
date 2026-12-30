@@ -161,6 +161,9 @@ pub fn handles(method: &str) -> bool {
             | "server.getResourceTelemetryHistory"
             | "server.retryResourceTelemetry"
             | "server.checkOtlpEndpoint"
+            | "server.setTelemetryTier"
+            | "server.reportClientError"
+            | "server.getWrappedHistory"
             | "subscribeResourceTelemetry"
             | "server.runStorageCleanup"
             | "server.getStorageCleanupReport"
@@ -323,6 +326,24 @@ pub fn handle(
                 &id,
                 state.core.diagnostics.check_otlp(&payload, &settings),
             ));
+        }
+        "server.setTelemetryTier" => match set_telemetry_tier(state, &payload) {
+            Ok(status) => {
+                let _ = tx.send(rpc::success(&id, status));
+            }
+            Err(TelemetrySetError::Defect(msg)) => {
+                let _ = tx.send(rpc::defect(&id, msg));
+            }
+            Err(TelemetrySetError::Failure(err)) => {
+                let _ = tx.send(rpc::failure(&id, err));
+            }
+        },
+        "server.reportClientError" => {
+            // Rust server never sends automatic client error telemetry out of the host.
+            let _ = tx.send(rpc::success(&id, json!(false)));
+        }
+        "server.getWrappedHistory" => {
+            let _ = tx.send(rpc::success(&id, empty_wrapped_history()));
         }
         "subscribeResourceTelemetry" => {
             let latest = state.core.diagnostics.latest();
@@ -769,6 +790,110 @@ pub fn legacy_scopes(scopes: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug)]
+enum TelemetrySetError {
+    Defect(String),
+    Failure(Value),
+}
+
+fn telemetry_tier_rank(tier: &str) -> Option<u8> {
+    match tier {
+        "off" => Some(0),
+        "minimal" => Some(1),
+        "full" => Some(2),
+        _ => None,
+    }
+}
+
+fn telemetry_env_lock() -> Option<&'static str> {
+    if std::env::var("DO_NOT_TRACK")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+    {
+        return Some("DO_NOT_TRACK");
+    }
+    if std::env::var("T3CODE_TELEMETRY_OFF")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return Some("T3CODE_TELEMETRY_OFF");
+    }
+    None
+}
+
+fn decide_telemetry_tier<'a>(
+    current: &'a str,
+    requested: &'a str,
+    source: Option<&str>,
+    raise: bool,
+    env_lock: Option<&str>,
+) -> Result<Value, TelemetrySetError> {
+    let Some(req_rank) = telemetry_tier_rank(requested) else {
+        return Err(TelemetrySetError::Defect(
+            "Expected telemetry tier 'off', 'minimal', or 'full'".to_owned(),
+        ));
+    };
+    let cur_rank = telemetry_tier_rank(current).unwrap_or(0);
+    if let Some(var) = env_lock {
+        if req_rank > 0 {
+            return Err(TelemetrySetError::Failure(json!({
+                "_tag": "TelemetryLockedError",
+                "lockedBy": "env",
+                "lockDetail": var,
+                "effectiveTier": "off",
+            })));
+        }
+        return Ok(json!({
+            "effectiveTier": "off",
+            "configuredTier": requested,
+            "lockedBy": "env",
+            "lockDetail": var,
+        }));
+    }
+    let next = if source == Some("fleet_sync") || (!raise && req_rank > cur_rank) {
+        if req_rank < cur_rank {
+            requested
+        } else {
+            current
+        }
+    } else {
+        requested
+    };
+    Ok(json!({
+        "effectiveTier": next,
+        "configuredTier": next,
+    }))
+}
+
+fn set_telemetry_tier(state: &Arc<AppState>, payload: &Value) -> Result<Value, TelemetrySetError> {
+    let requested = payload["tier"].as_str().map(str::trim).unwrap_or_default();
+    let current_settings = state.settings.current();
+    let current = current_settings["telemetryTier"]
+        .as_str()
+        .filter(|t| telemetry_tier_rank(t).is_some())
+        .unwrap_or("minimal");
+    let source = payload["source"].as_str();
+    let raise = payload["raise"].as_bool().unwrap_or(false);
+    let status = decide_telemetry_tier(current, requested, source, raise, telemetry_env_lock())?;
+    if let Some(configured) = status["configuredTier"].as_str() {
+        let _ = state
+            .settings
+            .apply_patch(&json!({ "telemetryTier": configured }));
+    }
+    Ok(status)
+}
+
+fn empty_wrapped_history() -> Value {
+    json!({
+        "threads": [],
+        "models": [],
+        "prompts": [],
+        "settled": [],
+        "turns": [],
+        "tasks": [],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,5 +946,40 @@ mod tests {
         }
         assert!(core.leases.lock().unwrap().len() <= 16);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_tier_respects_env_lock_and_fleet_sync_rules() {
+        // Raising without raise=true keeps current tier.
+        let kept = decide_telemetry_tier("minimal", "full", None, false, None).unwrap();
+        assert_eq!(kept["effectiveTier"], "minimal");
+        // Lowering always applies.
+        let lowered = decide_telemetry_tier("full", "off", Some("fleet_sync"), true, None).unwrap();
+        assert_eq!(lowered["effectiveTier"], "off");
+        // fleet_sync cannot raise even with raise=true.
+        let blocked_sync =
+            decide_telemetry_tier("minimal", "full", Some("fleet_sync"), true, None).unwrap();
+        assert_eq!(blocked_sync["effectiveTier"], "minimal");
+        // Explicit raise=true without fleet_sync raises.
+        let raised = decide_telemetry_tier("minimal", "full", None, true, None).unwrap();
+        assert_eq!(raised["effectiveTier"], "full");
+        // Env lock rejects raising above off with TelemetryLockedError.
+        let Err(TelemetrySetError::Failure(err)) =
+            decide_telemetry_tier("off", "minimal", None, true, Some("DO_NOT_TRACK"))
+        else {
+            panic!("expected TelemetryLockedError");
+        };
+        assert_eq!(err["_tag"], "TelemetryLockedError");
+        assert_eq!(err["lockDetail"], "DO_NOT_TRACK");
+        // Invalid tier produces a Defect.
+        assert!(matches!(
+            decide_telemetry_tier("minimal", "bogus", None, false, None),
+            Err(TelemetrySetError::Defect(_))
+        ));
+        // Empty wrapped history has every required field.
+        let w = empty_wrapped_history();
+        for key in ["threads", "models", "prompts", "settled", "turns", "tasks"] {
+            assert_eq!(w[key], json!([]));
+        }
     }
 }
