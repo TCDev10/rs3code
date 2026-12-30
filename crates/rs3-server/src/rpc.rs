@@ -876,6 +876,38 @@ fn handle_request(
                 let _ = tx.send(defect(&id, msg));
             }
         },
+        "chatProjects.list" => match crate::chat_projects::list(state) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "chatProjects.create" => match crate::chat_projects::create(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "chatProjects.update" => match crate::chat_projects::update(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "chatProjects.delete" => match crate::chat_projects::delete(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
         "secrets.storePasted" => {
             let thread_id = payload["threadId"].as_str().unwrap_or_default().trim();
             let value = payload["value"].as_str().unwrap_or_default().trim();

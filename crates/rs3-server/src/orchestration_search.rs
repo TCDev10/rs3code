@@ -1739,7 +1739,6 @@ alpha\n## beta"
         assert!(quality(&parts.join(" "), "private").is_none());
     }
     #[test]
-    #[test]
     fn search_finds_link_labels_as_they_read_like_typescript() {
         let db = crate::db::Database::open_in_memory();
         let now = "2026-01-01T10:00:00Z";

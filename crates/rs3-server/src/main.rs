@@ -7,6 +7,7 @@
 mod assets;
 mod auth;
 mod bootstrap;
+mod chat_projects;
 #[path = "providers/claude.rs"]
 mod claude;
 mod claude_session;

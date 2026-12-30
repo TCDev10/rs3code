@@ -2037,7 +2037,6 @@ mod tests {
         assert!(thread["linkedPullRequest"].is_null());
     }
     #[test]
-    #[test]
     fn legacy_pull_request_keys_follow_the_url_like_typescript() {
         let key = |repository: &str, number: u64, url: &str| {
             legacy_pr_key(
