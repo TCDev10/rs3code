@@ -353,8 +353,8 @@ pub fn build_desktop_bridge_script(
           "  --native-titlebar-height: 40px !important;",
           "  --workspace-topbar-height: 40px !important;",
           "  --workspace-controls-top: 0px !important;",
-          "  --workspace-controls-right: 146px !important;",
-          "  --workspace-native-controls-inset: 146px !important;",
+          "  --workspace-controls-right: 144px !important;",
+          "  --workspace-native-controls-inset: 144px !important;",
           "}}",
           "#rs3-window-controls {{",
           "  position: fixed;",
@@ -363,11 +363,12 @@ pub fn build_desktop_bridge_script(
           "  z-index: 2147483647;",
           "  display: flex;",
           "  align-items: stretch;",
-          "  height: 40px;",
+          "  height: var(--workspace-topbar-height, 40px);",
           "  width: 138px;",
           "  pointer-events: auto;",
           "  -webkit-app-region: no-drag;",
-          "  color: var(--foreground, #f5f5f5);",
+          "  user-select: none;",
+          "  color: var(--muted-foreground, rgba(255, 255, 255, 0.72));",
           "}}",
           "#rs3-window-controls button {{",
           "  appearance: none;",
@@ -375,32 +376,39 @@ pub fn build_desktop_bridge_script(
           "  margin: 0;",
           "  padding: 0;",
           "  width: 46px;",
-          "  height: 40px;",
+          "  height: 100%;",
           "  display: flex;",
           "  align-items: center;",
           "  justify-content: center;",
           "  background: transparent;",
           "  color: inherit;",
-          "  opacity: 0.78;",
           "  cursor: default;",
-          "  transition: background-color 120ms ease, opacity 120ms ease, color 120ms ease;",
+          "  outline: none;",
+          "  transition: background-color 110ms ease, color 110ms ease;",
           "}}",
           "#rs3-window-controls button:hover {{",
-          "  background: color-mix(in srgb, var(--foreground, #ffffff) 10%, transparent);",
-          "  opacity: 1;",
+          "  background: color-mix(in srgb, var(--foreground, #ffffff) 8%, transparent);",
+          "  color: var(--foreground, #ffffff);",
+          "}}",
+          "#rs3-window-controls button:active {{",
+          "  background: color-mix(in srgb, var(--foreground, #ffffff) 12%, transparent);",
           "}}",
           "#rs3-window-controls button[data-action='close']:hover {{",
           "  background: #c42b1c;",
           "  color: #ffffff;",
-          "  opacity: 1;",
+          "}}",
+          "#rs3-window-controls button[data-action='close']:active {{",
+          "  background: #b02619;",
+          "  color: #ffffff;",
           "}}",
           "#rs3-window-controls svg {{",
-          "  width: 11px;",
-          "  height: 11px;",
+          "  width: 10px;",
+          "  height: 10px;",
           "  stroke: currentColor;",
-          "  stroke-width: 1.1;",
+          "  stroke-width: 1;",
+          "  stroke-linecap: round;",
+          "  stroke-linejoin: round;",
           "  fill: none;",
-          "  shape-rendering: crispEdges;",
           "}}",
         ].join("\n");
         (document.head || root).appendChild(style);
@@ -413,13 +421,13 @@ pub fn build_desktop_bridge_script(
       bar.setAttribute("aria-label", "Window controls");
       bar.innerHTML =
         '<button type="button" data-action="minimize" aria-label="Minimize" title="Minimize">' +
-        '<svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg>' +
+        '<svg viewBox="0 0 10 10"><path d="M0.5 5h9"/></svg>' +
         '</button>' +
         '<button type="button" data-action="maximize" aria-label="Maximize" title="Maximize">' +
-        '<svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7"/></svg>' +
+        '<svg viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8" rx="0.75"/></svg>' +
         '</button>' +
         '<button type="button" data-action="close" aria-label="Close" title="Close">' +
-        '<svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg>' +
+        '<svg viewBox="0 0 10 10"><path d="M1 1l8 8M9 1L1 9"/></svg>' +
         '</button>';
 
       const maxBtn = bar.querySelector("button[data-action='maximize']");
@@ -430,12 +438,12 @@ pub fn build_desktop_bridge_script(
             maxBtn.setAttribute("aria-label", "Restore");
             maxBtn.setAttribute("title", "Restore");
             maxBtn.innerHTML =
-              '<svg viewBox="0 0 10 10"><path d="M3 1.5h5.5V7M1.5 3h5.5v5.5H1.5z"/></svg>';
+              '<svg viewBox="0 0 10 10"><path d="M2.5 2.5V1.5c0-.3.2-.5.5-.5h5.5c.3 0 .5.2.5.5V7c0 .3-.2.5-.5.5h-1"/><rect x="1" y="2.5" width="6.5" height="6.5" rx="0.75"/></svg>';
           }} else {{
             maxBtn.setAttribute("aria-label", "Maximize");
             maxBtn.setAttribute("title", "Maximize");
             maxBtn.innerHTML =
-              '<svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7"/></svg>';
+              '<svg viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8" rx="0.75"/></svg>';
           }}
         }}).catch(noop);
       }}
