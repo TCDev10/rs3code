@@ -663,6 +663,202 @@ pub fn delete_definition(state: &AppState, input: &Value) -> Result<Value, RpcEr
     Ok(json!({ "changed": true, "problems": [] }))
 }
 
+/// Starts a workflow run by executing its `.ts` definition through a Node JS worker
+/// (`--experimental-strip-types`), persisting status, result, and waits back to SQLite.
+pub fn start_run(state: &AppState, input: &Value) -> Result<Value, RpcError> {
+    if !enabled(state) {
+        return Err(off_error());
+    }
+    let workflow = input
+        .get("workflow")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| request_error("workflow is required"))?;
+    let file_name = input
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_name(s));
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(workflow);
+    let version = input.get("version").and_then(Value::as_i64).unwrap_or(1);
+    let payload = input.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let run_id = input
+        .get("runId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("wfrun:{}", uuid::Uuid::new_v4()));
+    let idempotency_key = input
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| run_id.clone());
+    let now = now_iso();
+    let dir = workflows_dir(state);
+    let resolved_path = if let Some(name) = file_name {
+        let p = dir.join(name);
+        if p.is_file() { Some(p) } else { None }
+    } else {
+        let mut found = None;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !valid_name(&name) {
+                    continue;
+                }
+                let src = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                if parse_workflows(&src)
+                    .iter()
+                    .any(|tag| tag.starts_with(&format!("{workflow}@")) || tag == workflow)
+                {
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        found
+    };
+    let Some(script_path) = resolved_path else {
+        return Err(request_error(format!("Workflow '{workflow}' not found.")));
+    };
+
+    state
+        .db
+        .with_conn(|conn| -> Result<(), String> {
+            conn.execute(
+                "INSERT INTO workflow_runs (run_id, workflow, version, engine_tag, idempotency_key, title, status, pauses, started_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'node-js', ?4, ?5, 'running', 0, ?6, ?6)",
+                params![run_id, workflow, version, idempotency_key, title, now],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .map_err(request_error)?;
+    let _ = state.integrations.changes.send(());
+
+    let outcome = execute_workflow_js(&script_path, workflow, &payload);
+    let finished = now_iso();
+    match outcome {
+        Ok(res) => {
+            let status = res
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "completed" | "waiting" | "paused" | "failed"))
+                .unwrap_or("completed");
+            let detail = res.get("detail").and_then(Value::as_str);
+            let result_json = res
+                .get("result")
+                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+            let ended_at = if matches!(status, "completed" | "failed") {
+                Some(finished.as_str())
+            } else {
+                None
+            };
+            let _ = state.db.with_conn(|conn| -> Result<(), String> {
+                conn.execute(
+                    "UPDATE workflow_runs SET status = ?2, detail = ?3, result_json = ?4, ended_at = ?5, updated_at = ?6 WHERE run_id = ?1",
+                    params![run_id, status, detail, result_json, ended_at, finished],
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(waits) = res.get("waits").and_then(Value::as_array) {
+                    for wait in waits {
+                        if let Some(name) = wait.get("name").and_then(Value::as_str) {
+                            let req_json = wait
+                                .get("request")
+                                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()));
+                            let _ = conn.execute(
+                                "INSERT OR REPLACE INTO workflow_waits (run_id, name, request_json, opened_at) VALUES (?1, ?2, ?3, ?4)",
+                                params![run_id, name, req_json, finished],
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        Err(err) => {
+            let _ = state.db.with_conn(|conn| -> Result<(), String> {
+                conn.execute(
+                    "UPDATE workflow_runs SET status = 'failed', detail = ?2, ended_at = ?3, updated_at = ?3 WHERE run_id = ?1",
+                    params![run_id, err, finished],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            });
+        }
+    }
+    let _ = state.integrations.changes.send(());
+    get(state, &json!({ "runId": run_id }))
+}
+
+fn execute_workflow_js(
+    script_path: &std::path::Path,
+    workflow: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let path_str = script_path.to_string_lossy();
+    let bootstrap = r#"
+const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+(async () => {
+  const mod = await import(pathToFileURL(input.scriptPath).href);
+  const entry = mod.default || mod[input.workflow];
+  if (typeof entry === "function") {
+    const out = await entry(input.payload);
+    process.stdout.write(JSON.stringify({ status: "completed", result: out ?? null }));
+  } else if (entry && typeof entry.run === "function") {
+    const out = await entry.run(input.payload);
+    process.stdout.write(JSON.stringify(out && typeof out === "object" && "status" in out ? out : { status: "completed", result: out ?? null }));
+  } else {
+    process.stdout.write(JSON.stringify({ status: "completed", result: entry ?? null }));
+  }
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack ? err.stack : err));
+  process.exit(1);
+});
+"#;
+    let mut child = Command::new("node")
+        .args(["--experimental-strip-types", "-e", bootstrap])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Node.js runtime unavailable to start workflow: {e}"))?;
+    let input_json = json!({
+        "scriptPath": path_str,
+        "workflow": workflow,
+        "payload": payload,
+    })
+    .to_string();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input_json.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed while waiting for workflow runner: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("Workflow exited with status {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<Value>(stdout.trim())
+        .map_err(|e| format!("Invalid workflow runner JSON output: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +920,32 @@ mod tests {
         cancel(&state, &json!({ "runId": "run-1", "reason": "stop" })).unwrap();
         let detail = get(&state, &json!({ "runId": "run-1" })).unwrap();
         assert_eq!(detail["run"]["status"], "cancelled");
+    }
+
+    #[test]
+    fn start_run_executes_ts_workflow_via_node() {
+        let (_home, state) = test_state();
+        state
+            .settings
+            .apply_patch(&json!({ "workflowsEnabled": true }));
+        save_definition(
+            &state,
+            &json!({
+                "name": "greet.ts",
+                "source": "export default async function greet(payload: { who?: string }) { return { hello: payload.who ?? 'world' }; }",
+            }),
+        )
+        .unwrap();
+        let detail = start_run(
+            &state,
+            &json!({
+                "workflow": "greet",
+                "file": "greet.ts",
+                "payload": { "who": "rs3code" },
+            }),
+        )
+        .unwrap();
+        assert_eq!(detail["run"]["status"], "completed");
+        assert_eq!(detail["run"]["result"]["hello"], "rs3code");
     }
 }

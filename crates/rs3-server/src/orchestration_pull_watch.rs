@@ -307,7 +307,7 @@ fn is_azure_devops_host(host: &str) -> bool {
     lower == "dev.azure.com" || lower.ends_with(".visualstudio.com")
 }
 
-fn is_supported_host(host: &str) -> bool {
+pub(crate) fn is_supported_host(host: &str) -> bool {
     host == "github.com"
         || is_gitlab_host(host)
         || is_bitbucket_host(host)
@@ -625,7 +625,7 @@ async fn azure_devops(link: &Value) -> Option<Value> {
     normalize_azure_devops_pr(&pr)
 }
 
-async fn fetch_pull_request(link: &Value) -> Option<Value> {
+pub(crate) async fn fetch_pull_request(link: &Value) -> Option<Value> {
     let host = link["host"].as_str()?;
     if host == "github.com" {
         github(link).await

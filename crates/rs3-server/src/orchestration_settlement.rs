@@ -704,9 +704,6 @@ fn lookup_live_pr(
     quiet_open: &mut HashMap<String, i64>,
     now: i64,
 ) -> Option<Value> {
-    if !crate::forge::gh_available() {
-        return None;
-    }
     let reference = if !thread["linkedPullRequest"].is_null() {
         Some(&thread["linkedPullRequest"])
     } else if !thread["branchPullRequest"].is_null() {
@@ -715,6 +712,7 @@ fn lookup_live_pr(
         None
     };
     if let Some(reference) = reference {
+        let host = reference["host"].as_str().unwrap_or("github.com");
         let repo = reference["repository"].as_str()?;
         let number = reference["number"].as_i64()?;
         if thread["linkedPullRequest"].is_null()
@@ -733,17 +731,33 @@ fn lookup_live_pr(
         {
             return Some(json!({"state": "open", "closedAt": null, "mergedAt": null}));
         }
-        let number_str = number.to_string();
-        let raw = crate::forge::gh_json(&[
-            "pr",
-            "view",
-            &number_str,
-            "--repo",
-            repo,
-            "--json",
-            "number,state,closedAt,mergedAt,updatedAt",
-        ])
-        .ok()?;
+        let raw = if host == "github.com" {
+            if !crate::forge::gh_available() {
+                return None;
+            }
+            let number_str = number.to_string();
+            crate::forge::gh_json(&[
+                "pr",
+                "view",
+                &number_str,
+                "--repo",
+                repo,
+                "--json",
+                "number,state,closedAt,mergedAt,updatedAt",
+            ])
+            .ok()?
+        } else if crate::orchestration_pull_watch::is_supported_host(host) {
+            let link = json!({ "host": host, "repository": repo, "number": number });
+            tokio::runtime::Handle::try_current()
+                .ok()
+                .and_then(|handle| {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(crate::orchestration_pull_watch::fetch_pull_request(&link))
+                    })
+                })?
+        } else {
+            return None;
+        };
         let snapshot = normalize_gh_pr(&raw)?;
         if snapshot["state"] == "open"
             && epoch(&snapshot["updatedAt"])
@@ -752,6 +766,9 @@ fn lookup_live_pr(
             quiet_open.insert(key, now);
         }
         return Some(snapshot);
+    }
+    if !crate::forge::gh_available() {
+        return None;
     }
     let branch = thread["branch"].as_str().filter(|b| !b.is_empty())?;
     let cwd = thread["worktreePath"]

@@ -177,6 +177,7 @@ async fn dispatch(state: &AppState, method: &str, payload: Value) -> Result<Valu
         "workflows.getDefinition" => crate::workflows::get_definition(state),
         "workflows.saveDefinition" => crate::workflows::save_definition(state, &payload),
         "workflows.deleteDefinition" => crate::workflows::delete_definition(state, &payload),
+        "workflows.start" => crate::workflows::start_run(state, &payload),
         other => Err(RpcError::Defect(format!(
             "{other} is not implemented by the Rust server yet"
         ))),

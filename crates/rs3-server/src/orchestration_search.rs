@@ -1317,7 +1317,7 @@ fn search_rows(
                AND (json_extract(items.payload_json,'$.inputIntent') IS NOT 'queued_turn'
                     OR json_extract(r.payload_json,'$.startedAt') IS NOT NULL)))
            AND (?1='null' OR t.project_id IN (SELECT value FROM json_each(?1))){filters}
-          ORDER BY m.rowid DESC LIMIT {hit_limit}"
+          ORDER BY CASE WHEN m.role = 'user' THEN 0 ELSE 1 END, m.rowid DESC LIMIT {hit_limit}"
     );
     let mut statement = connection.prepare(&sql).map_err(check)?;
     let rows = statement.query_map(params![projects.to_string(),search],|row| Ok(json!({
