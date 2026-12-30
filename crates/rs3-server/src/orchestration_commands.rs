@@ -1605,6 +1605,34 @@ impl Database {
             )
         });
         let sequence = if thread != original {
+            if kind == "thread.metadata.update"
+                && original["worktreePath"] != thread["worktreePath"]
+                && cmd.get("expectedWorktreePath").is_none()
+                && cmd.get("continuation").is_none()
+            {
+                let blocks_worktree_switch: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM orchestration_v2_projection_provider_session_bindings b
+                            JOIN orchestration_v2_projection_provider_sessions s
+                              ON s.provider_session_id = b.provider_session_id
+                            WHERE b.thread_id = ?1
+                              AND s.status NOT IN ('stopped', 'error')
+                        ) AND EXISTS(
+                            SELECT 1 FROM orchestration_v2_projection_runs
+                            WHERE thread_id = ?1
+                              AND status IN ('starting', 'running')
+                        )",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)?;
+                if blocks_worktree_switch {
+                    return Err(format!(
+                        "Thread {id} has an active turn. Stop the current turn to switch worktrees."
+                    ));
+                }
+            }
             tx.execute(
                 "UPDATE orchestration_v2_projection_threads SET title = ?2, updated_at = ?3, archived_at = ?4,
                     deleted_at = ?5, runtime_mode = ?6, interaction_mode = ?7, provider_instance_id = ?8,
@@ -2641,5 +2669,75 @@ mod tests {
             db.thread_payload("t1").unwrap()["providerInstanceId"],
             "claudeAgent"
         );
+    }
+
+    #[test]
+    fn metadata_worktree_switch_rejects_active_turn_on_live_session() {
+        let db = Database::open_in_memory();
+        let t = "2026-01-01T10:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"codex",
+                "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t
+            }),
+            "create",
+            t,
+        )
+        .unwrap();
+        seed_switch_session(&db, "s1", "t1", "codex", "codex", t);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
+                 VALUES ('r1', 't1', 1, 'codex', 'running', ?1, '{}', 'codex')",
+                [t],
+            )
+            .unwrap();
+        }
+
+        // Plain worktree switch during active turn on a live session is rejected.
+        let err = db
+            .thread_command(
+                &json!({
+                    "type":"thread.metadata.update","commandId":"wt-busy","threadId":"t1",
+                    "worktreePath":"/repo-2"
+                }),
+                t,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Thread t1 has an active turn. Stop the current turn to switch worktrees."
+        );
+        assert_eq!(db.thread_payload("t1").unwrap()["worktreePath"], "/repo");
+
+        // Non-worktree metadata updates (e.g. title) still succeed.
+        assert!(
+            db.thread_command(
+                &json!({
+                    "type":"thread.metadata.update","commandId":"title-ok","threadId":"t1",
+                    "title":"Renamed"
+                }),
+                t,
+            )
+            .unwrap()
+                > 0
+        );
+
+        // Compare-and-set handoff with expectedWorktreePath is allowed.
+        assert!(
+            db.thread_command(
+                &json!({
+                    "type":"thread.metadata.update","commandId":"wt-cas","threadId":"t1",
+                    "expectedWorktreePath":"/repo","worktreePath":"/repo-2"
+                }),
+                t,
+            )
+            .unwrap()
+                > 0
+        );
+        assert_eq!(db.thread_payload("t1").unwrap()["worktreePath"], "/repo-2");
     }
 }
