@@ -19,7 +19,7 @@ impl Default for WindowState {
             height: 840.0,
             x: None,
             y: None,
-            maximized: false,
+            maximized: true,
         }
     }
 }
@@ -54,20 +54,32 @@ pub fn load_client_settings(app_data_dir: &Path) -> Result<Option<Value>, String
     if !path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|err| format!("Failed to read client settings at {}: {err}", path.display()))?;
+    let raw = fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "Failed to read client settings at {}: {err}",
+            path.display()
+        )
+    })?;
     let value: Value = serde_json::from_str(&raw)
         .map_err(|err| format!("Failed to parse client settings JSON: {err}"))?;
     Ok(Some(value))
 }
 
 pub fn save_client_settings(app_data_dir: &Path, settings: &Value) -> Result<(), String> {
-    fs::create_dir_all(app_data_dir)
-        .map_err(|err| format!("Failed to create app data dir {}: {err}", app_data_dir.display()))?;
+    fs::create_dir_all(app_data_dir).map_err(|err| {
+        format!(
+            "Failed to create app data dir {}: {err}",
+            app_data_dir.display()
+        )
+    })?;
     let json = serde_json::to_string_pretty(settings)
         .map_err(|err| format!("Failed to serialize client settings: {err}"))?;
     let path = client_settings_path(app_data_dir);
-    fs::write(&path, json)
-        .map_err(|err| format!("Failed to write client settings to {}: {err}", path.display()))?;
+    fs::write(&path, json).map_err(|err| {
+        format!(
+            "Failed to write client settings to {}: {err}",
+            path.display()
+        )
+    })?;
     Ok(())
 }

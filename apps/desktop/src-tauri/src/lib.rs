@@ -8,7 +8,10 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, RunEvent, Theme, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
@@ -150,9 +153,12 @@ pub fn run() {
                 sidecar: Mutex::new(Some(sidecar_state)),
             });
 
-            let app_menu = menu::build_app_menu(app.handle())?;
-            app.set_menu(app_menu)?;
-            app.on_menu_event(menu::handle_menu_event);
+            #[cfg(target_os = "macos")]
+            {
+                let app_menu = menu::build_app_menu(app.handle())?;
+                app.set_menu(app_menu)?;
+                app.on_menu_event(menu::handle_menu_event);
+            }
 
             let system_locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
             let app_version = app.package_info().version.to_string();
@@ -172,24 +178,28 @@ pub fn run() {
             let nav_handle = app.handle().clone();
             let new_win_handle = app.handle().clone();
 
-            let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(target_url))
-                .title("rs3code")
-                .inner_size(saved_window.width.max(800.0), saved_window.height.max(600.0))
-                .min_inner_size(800.0, 600.0)
-                .initialization_script(&bridge_script)
-                .on_navigation(move |url| {
-                    if is_external_http_url(url, port) {
-                        let _ = nav_handle.opener().open_url(url.as_str(), None::<&str>);
-                        return false;
-                    }
-                    true
-                })
-                .on_new_window(move |url, _features| {
-                    if is_external_http_url(&url, port) {
-                        let _ = new_win_handle.opener().open_url(url.as_str(), None::<&str>);
-                    }
-                    NewWindowResponse::Deny
-                });
+            let mut builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(target_url))
+                    .title("rs3code")
+                    .inner_size(
+                        saved_window.width.max(800.0),
+                        saved_window.height.max(600.0),
+                    )
+                    .min_inner_size(800.0, 600.0)
+                    .initialization_script(&bridge_script)
+                    .on_navigation(move |url| {
+                        if is_external_http_url(url, port) {
+                            let _ = nav_handle.opener().open_url(url.as_str(), None::<&str>);
+                            return false;
+                        }
+                        true
+                    })
+                    .on_new_window(move |url, _features| {
+                        if is_external_http_url(&url, port) {
+                            let _ = new_win_handle.opener().open_url(url.as_str(), None::<&str>);
+                        }
+                        NewWindowResponse::Deny
+                    });
 
             if let (Some(x), Some(y)) = (saved_window.x, saved_window.y) {
                 builder = builder.position(f64::from(x), f64::from(y));

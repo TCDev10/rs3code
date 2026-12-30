@@ -338,32 +338,71 @@ function EffortSlider(props: {
     if (option && option.id !== value) props.onPick(option.id);
   };
   const percent = last > 0 ? (index / last) * 100 : 0;
+  const activeOption = choices[index];
+  const isMax = last > 0 && index === last;
+  const isUltra =
+    isMax || /ultra/i.test(activeOption?.id ?? "") || /ultra/i.test(activeOption?.label ?? "");
   return (
-    <div className="flex flex-col gap-1.5 px-2 pt-1 pb-1.5" data-effort-slider>
-      <div className="flex items-center justify-end text-xs">
-        <span className="font-medium">{choices[index]?.label}</span>
+    <div className="flex flex-col gap-1.5 px-3 pt-2 pb-2.5" data-effort-slider>
+      <div className="flex items-center justify-between text-xs">
+        <div className="flex items-center gap-1.5">
+          <span className="text-muted-foreground">{props.descriptor.label}</span>
+          <span className={cn("font-semibold", isUltra ? "text-primary" : "text-foreground")}>
+            {activeOption?.label}
+          </span>
+        </div>
+        {activeOption?.isDefault ? (
+          <span className="text-2xs text-muted-foreground">
+            <T>Recommended</T>
+          </span>
+        ) : null}
       </div>
-      <div className="relative mx-1.5 h-5">
-        <div className="absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-foreground/10" />
+      <div className="flex items-center justify-between text-2xs text-muted-foreground/80">
+        <span>
+          <T>Faster</T>
+        </span>
+        <span>
+          <T>Smarter</T>
+        </span>
+      </div>
+      <div className="relative h-8 w-full overflow-hidden rounded-full border border-border/60 bg-foreground/[0.06]">
+        {/* Dotted gradient shimmer fill matching the Claude/Codex effort slider */}
         <div
-          className="absolute top-1/2 left-0 h-1 -translate-y-1/2 rounded-full bg-primary"
-          style={{ width: `${percent}%` }}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-0 rounded-full transition-[width] duration-150"
+          style={{
+            width: `${percent}%`,
+            backgroundImage: isUltra
+              ? "radial-gradient(color-mix(in srgb, var(--primary) 60%, transparent) 1px, transparent 1.25px), linear-gradient(90deg, color-mix(in srgb, var(--primary) 8%, transparent) 0%, color-mix(in srgb, var(--primary) 34%, transparent) 100%)"
+              : "radial-gradient(color-mix(in srgb, var(--primary) 30%, transparent) 1px, transparent 1.2px), linear-gradient(90deg, color-mix(in srgb, var(--foreground) 10%, transparent) 0%, color-mix(in srgb, var(--primary) 20%, transparent) 100%)",
+            backgroundSize: "5px 5px, 100% 100%",
+          }}
         />
-        {choices.map((option, i) => (
-          <span
-            key={option.id}
-            aria-hidden="true"
-            className={cn(
-              "absolute top-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full",
-              i <= index ? "bg-primary" : "bg-foreground/30",
-            )}
-            style={{ left: `${last > 0 ? (i / last) * 100 : 0}%` }}
-          />
-        ))}
+        {/* Discrete step dots inside the pill track */}
+        {choices.map((option, i) => {
+          const dotPercent = last > 0 ? (i / last) * 100 : 0;
+          return (
+            <span
+              key={option.id}
+              aria-hidden="true"
+              className={cn(
+                "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full",
+                i === last ? "size-1.5 bg-primary/70" : "size-1 bg-foreground/25",
+              )}
+              style={{ left: `calc(10px + (${dotPercent} / 100) * (100% - 20px))` }}
+            />
+          );
+        })}
+        {/* Vertical rounded white pill thumb */}
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-border bg-background shadow"
-          style={{ left: `${percent}%` }}
+          className={cn(
+            "pointer-events-none absolute top-1/2 h-6.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border bg-background transition-[left,box-shadow] duration-150",
+            isUltra
+              ? "border-primary/80 shadow-md ring-2 ring-primary/30"
+              : "border-border/80 shadow-sm",
+          )}
+          style={{ left: `calc(10px + (${percent} / 100) * (100% - 20px))` }}
         />
         <input
           type="range"
@@ -373,7 +412,7 @@ function EffortSlider(props: {
           step={1}
           value={index}
           aria-label={props.descriptor.label}
-          aria-valuetext={choices[index]?.label}
+          aria-valuetext={activeOption?.label}
           className="absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0"
           onChange={(event) => pick(Number(event.currentTarget.value))}
           onKeyDown={(event) => {
