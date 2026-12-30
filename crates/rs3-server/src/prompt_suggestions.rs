@@ -187,19 +187,24 @@ async fn sample_codex(cwd: &str, model: Option<&str>, prompt: &str) -> Result<St
     if let Some(model) = model {
         cmd.arg("-m").arg(model);
     }
-    cmd.arg(prompt);
+    // Pass the prompt over stdin (`-`) instead of argv so Windows cmd.exe never
+    // interprets shell metacharacters or truncates multi-line conversation text.
+    cmd.arg("-");
     cmd.current_dir(cwd);
-    cmd.stdin(Stdio::null())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    cmd.creation_flags(0x0800_0000);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start codex: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let mut lines = BufReader::new(stdout).lines();
     let mut reply = String::new();

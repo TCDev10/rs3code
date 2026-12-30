@@ -1,0 +1,5 @@
+# Clippy knobs for rs3-server (lint levels live in Cargo.toml, not here).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+max-fn-params-bools = 3

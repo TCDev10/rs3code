@@ -950,14 +950,19 @@ pub(crate) async fn title(cwd: &str, model: &str, prompt: &str) -> Result<String
         "--no-session-persistence",
         "--model",
         model,
-        prompt,
     ]);
     command
         .current_dir(cwd)
         .kill_on_drop(true)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let output = tokio::time::timeout(std::time::Duration::from_secs(45), command.output())
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(45), child.wait_with_output())
         .await
         .map_err(|_| "Title generation timed out".to_owned())?
         .map_err(|error| error.to_string())?;

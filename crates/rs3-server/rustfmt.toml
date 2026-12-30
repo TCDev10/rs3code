@@ -1,0 +1,2 @@
+# Minimal stable rustfmt config matching existing rs3-server formatting.
+edition = "2021"
