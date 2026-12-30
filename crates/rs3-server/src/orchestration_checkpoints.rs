@@ -30,14 +30,23 @@ fn patch_paths(
     ignore_whitespace: bool,
     cap: usize,
     paths: &[String],
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let mut git = git(cwd);
+    // Render patches like the TS checkpoint diff: default rename detection, short
+    // submodule summaries, a/ and b/ prefixes and blank context lines kept.
     git.args([
+        "-c",
+        "diff.relative=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff",
+        "--patch",
+        "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-        "--no-color",
-        "--no-renames",
+        "--submodule=short",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
     ]);
     if ignore_whitespace {
         git.arg("--ignore-all-space");
@@ -46,9 +55,18 @@ fn patch_paths(
         .args(["--end-of-options", from, to, "--"])
         .args(paths)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            json!({
+                "_tag": "VcsProcessSpawnError",
+                "operation": "GitVcsDriver.checkpoints.diffCheckpoints",
+                "command": "git diff",
+                "cwd": cwd.to_string_lossy(),
+                "cause": error.to_string(),
+            })
+            .to_string()
+        })?;
     let mut bytes = Vec::new();
     child
         .stdout
@@ -60,28 +78,56 @@ fn patch_paths(
     if bytes.len() > cap {
         let _ = child.kill();
         let _ = child.wait();
-        bytes.truncate(cap.saturating_sub(TRUNCATED.len()));
-        if let Err(error) = std::str::from_utf8(&bytes) {
+        // The process stops at limit + 1 bytes; the collapsed text is cut later.
+        return Ok((collapse_binary(&String::from_utf8_lossy(&bytes)), true));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(json!({
+            "_tag": "VcsProcessExitError",
+            "operation": "GitVcsDriver.checkpoints.diffCheckpoints",
+            "command": "git diff",
+            "cwd": cwd.to_string_lossy(),
+            "exitCode": output.status.code().unwrap_or(1),
+            "detail": if detail.is_empty() {
+                "Checkpoint ref is unavailable for diff operation.".to_owned()
+            } else {
+                detail
+            },
+        })
+        .to_string());
+    }
+    Ok((collapse_binary(&String::from_utf8_lossy(&bytes)), false))
+}
+
+/// Cuts an overflowing diff to limit - marker bytes without splitting a UTF-8
+/// character, then appends the marker, as the TS patchBetween overflow does.
+fn truncate_diff(diff: &str, limit: usize) -> String {
+    let mut bytes = diff.as_bytes();
+    let keep = limit.saturating_sub(TRUNCATED.len());
+    if bytes.len() > keep {
+        bytes = &bytes[..keep];
+        if let Err(error) = std::str::from_utf8(bytes) {
             if error.error_len().is_none() {
-                bytes.truncate(error.valid_up_to());
+                bytes = &bytes[..error.valid_up_to()];
             }
         }
-        let mut result = collapse_binary(&String::from_utf8_lossy(&bytes));
-        result.push_str(TRUNCATED);
-        return Ok(result);
     }
-    if !child.wait().map_err(|error| error.to_string())?.success() {
-        return Err("Checkpoint references could not be compared".into());
-    }
-    Ok(collapse_binary(&String::from_utf8_lossy(&bytes)))
+    let mut result = String::from_utf8_lossy(bytes).into_owned();
+    result.push_str(TRUNCATED);
+    result
 }
 
 #[cfg(test)]
 fn patch(cwd: &Path, from: &str, to: &str, ignore: bool, cap: usize) -> Result<String, String> {
-    patch_paths(cwd, from, to, ignore, cap, &[".".into()])
+    patch_paths(cwd, from, to, ignore, cap, &[".".into()]).map(|(diff, _)| diff)
 }
 
 fn collapse_binary(patch: &str) -> String {
+    let patch_ends_with_newline = patch.ends_with('\n');
     let binary = |path: &str| {
         Path::new(path.trim_matches('"').trim_end_matches('\t'))
             .extension()
@@ -100,23 +146,40 @@ fn collapse_binary(patch: &str) -> String {
                         | "tif"
                         | "tiff"
                         | "avif"
+                        | "heic"
+                        | "heif"
+                        | "jfif"
                         | "mp4"
                         | "webm"
                         | "mov"
+                        | "avi"
+                        | "m4v"
+                        | "mkv"
+                        | "ogv"
                         | "mp3"
                         | "wav"
                         | "ogg"
+                        | "oga"
+                        | "flac"
+                        | "aac"
+                        | "m4a"
+                        | "opus"
+                        | "aiff"
+                        | "weba"
+                        | "webm-audio"
                         | "woff"
                         | "woff2"
                         | "ttf"
                         | "otf"
                         | "zip"
+                        | "jar"
                         | "tar"
                         | "gz"
-                        | "7z"
-                        | "rar"
+                        | "tgz"
+                        | "dmg"
                         | "sqlite"
                         | "sqlite3"
+                        | "db"
                         | "docx"
                         | "xlsx"
                         | "pptx"
@@ -148,8 +211,12 @@ fn collapse_binary(patch: &str) -> String {
                     let old = old.trim_end_matches(['\n', '\r', '\t']);
                     let new = new.trim_end_matches(['\n', '\r', '\t']);
                     if binary(if new == "/dev/null" { old } else { new }) {
-                        result.push_str(&format!("Binary files {old} and {new} differ\n"));
                         lines.next();
+                        let ended = patch_ends_with_newline;
+                        result.push_str(&format!("Binary files {old} and {new} differ"));
+                        if lines.peek().is_some() || ended {
+                            result.push('\n');
+                        }
                         skipping = true;
                         continue;
                     }
@@ -189,6 +256,8 @@ fn git_bytes(mut command: Command) -> Result<Vec<u8>, String> {
 fn changed_paths(cwd: &Path, from: &str, to: &str) -> Result<BTreeSet<String>, String> {
     let mut diff = git(cwd);
     diff.args([
+        "-c",
+        "diff.relative=false",
         "diff",
         "--name-only",
         "--no-renames",
@@ -284,6 +353,7 @@ fn ref_move_subject(subject: &str) -> bool {
             if ["start)", "finish)", "abort)", "reset)"]
                 .iter()
                 .any(|kind| inner.starts_with(kind))
+                && lower[colon + 1..].starts_with(' ')
             {
                 return true;
             }
@@ -293,9 +363,7 @@ fn ref_move_subject(subject: &str) -> bool {
         if word(verb) {
             let rest = &lower[verb.len()..];
             if let Some(colon) = rest.find(':') {
-                if !rest[..colon].contains(['(', ')'])
-                    && rest[colon + 1..].trim_start() == "fast-forward"
-                {
+                if !rest[..colon].contains(['(', ')']) && rest[colon + 1..] == *" fast-forward" {
                     return true;
                 }
             }
@@ -480,9 +548,21 @@ fn commit_paths(
     remerge: bool,
 ) -> Result<Vec<String>, String> {
     let run = |extra: &[&str]| -> Result<Vec<String>, String> {
-        let mut full = vec!["log"];
+        let mut full = vec![
+            "-c",
+            "diff.relative=false",
+            "-c",
+            "log.showSignature=false",
+            "log",
+        ];
         full.extend_from_slice(args);
-        full.extend(["--format=", "--name-only", "--no-renames", "-z"]);
+        full.extend([
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--no-ext-diff",
+        ]);
         full.extend_from_slice(extra);
         match stdin {
             Some(stdin) => split_paths(&git_stdin_output(cwd, &full, stdin)?),
@@ -545,10 +625,45 @@ fn commit_paths(
     Ok(paths)
 }
 
+/// A checkpoint taken after a branch switch has a second parent: the checkpoint before it
+/// with the switch applied, which is where that turn started, as the TS driver resolves it.
+fn resolve_turn_start(cwd: &Path, from: &str, to: &str) -> Result<String, String> {
+    let mut command = git(cwd);
+    command.args([
+        "-c",
+        "log.showSignature=false",
+        "log",
+        "--no-walk=unsorted",
+        "--format=%H %P",
+        &format!("{from}^{{commit}}"),
+        &format!("{to}^{{commit}}^2"),
+    ]);
+    let output = command.output().map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.trim_end().lines();
+    let from_line = lines.next().unwrap_or_default();
+    let start_line = lines.next().unwrap_or_default();
+    let mut start_parts = start_line.split(' ');
+    let start = start_parts.next().unwrap_or_default();
+    let started_from = start_parts.nth(1);
+    if output.status.success() && !start.is_empty() && started_from == from_line.split(' ').next() {
+        Ok(start.to_owned())
+    } else {
+        Ok(from.to_owned())
+    }
+}
+
 fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<String>>, String> {
     let parents = |ref_name: &str| {
         let mut command = git(cwd);
-        command.args(["log", "--no-walk=unsorted", "--format=%ct %P", ref_name]);
+        command.args([
+            "-c",
+            "log.showSignature=false",
+            "log",
+            "--no-walk=unsorted",
+            "--format=%ct %P",
+            ref_name,
+        ]);
         let raw = git_text(command)?;
         Ok::<_, String>(
             raw.split_whitespace()
@@ -556,6 +671,8 @@ fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<St
                 .collect::<Vec<_>>(),
         )
     };
+    let turn_start = resolve_turn_start(cwd, from, to)?;
+    let from = turn_start.as_str();
     let before = parents(&format!("{from}^{{commit}}"))?;
     let after = parents(&format!("{to}^{{commit}}"))?;
     let (Some(start), Some(end)) = (before.get(1), after.get(1)) else {
@@ -585,7 +702,7 @@ fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<St
         &format!("--max-age={timestamp}"),
         &format!("{start}..{end}"),
     ]);
-    let recent = lines_of(git_text(ancestry).unwrap_or_default());
+    let recent = lines_of(git_text(ancestry)?);
     let mut unproven: HashSet<String> = recent.iter().cloned().collect();
     if !recent.is_empty() && recent.len() <= 512 {
         let mut probe = git(cwd);
@@ -628,15 +745,187 @@ fn authored_paths(cwd: &Path, from: &str, to: &str) -> Result<Option<BTreeSet<St
     Ok(Some(retained))
 }
 
+/// Submodule paths a .gitmodules file declares, as TypeScript parseGitmodulesPaths.
+fn parse_gitmodules_paths(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let mut paths: Vec<(String, String)> = Vec::new();
+    let mut submodule: Option<String> = None;
+    let mut line_index = 0;
+    while line_index < lines.len() {
+        let mut rest = lines[line_index].to_owned();
+        while let Some((header, consumed)) = git_config_section(&rest) {
+            submodule = git_submodule_section(&header);
+            rest = rest[consumed..].to_owned();
+        }
+        let Some((key, raw)) = git_config_entry(&rest) else {
+            line_index += 1;
+            continue;
+        };
+        let mut raw: Vec<char> = raw.chars().collect();
+        let mut value = String::new();
+        let mut blank = String::new();
+        let mut quoted = false;
+        let mut index = 0;
+        while index < raw.len() {
+            let ch = raw[index];
+            if !quoted && matches!(ch, ' ' | '\t' | '\r') {
+                if !value.is_empty() {
+                    blank.push(ch);
+                }
+                index += 1;
+                continue;
+            }
+            if !quoted && (ch == '#' || ch == ';') {
+                break;
+            }
+            value.push_str(&blank);
+            blank.clear();
+            if ch == '"' {
+                quoted = !quoted;
+            } else if ch != '\\' {
+                value.push(ch);
+            } else if index + 1 == raw.len() {
+                line_index += 1;
+                if line_index < lines.len() {
+                    raw.extend(lines[line_index].chars());
+                }
+            } else {
+                index += 1;
+                value.push(match raw[index] {
+                    'n' => '\n',
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    other => other,
+                });
+            }
+            index += 1;
+        }
+        if let Some(name) = submodule.as_ref() {
+            if key.eq_ignore_ascii_case("path") {
+                let trimmed = value.trim_end_matches('/').to_owned();
+                if let Some(existing) = paths.iter_mut().find(|(stored, _)| stored == name) {
+                    existing.1 = trimmed;
+                } else {
+                    paths.push((name.clone(), trimmed));
+                }
+            }
+        }
+        line_index += 1;
+    }
+    paths
+        .into_iter()
+        .map(|(_, path)| path)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+fn git_config_section(rest: &str) -> Option<(String, usize)> {
+    let bytes = rest.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'[') {
+        return None;
+    }
+    index += 1;
+    let start = index;
+    let mut quoted = false;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if quoted {
+            if ch == b'\\' {
+                index += 2;
+                continue;
+            }
+            if ch == b'"' {
+                quoted = false;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == b'"' {
+            quoted = true;
+            index += 1;
+            continue;
+        }
+        if ch == b']' {
+            return Some((rest[start..index].to_owned(), index + 1));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn git_submodule_section(header: &str) -> Option<String> {
+    let lower = header.to_ascii_lowercase();
+    let after = lower.strip_prefix("submodule")?;
+    let original_after = &header["submodule".len()..];
+    let (dotted, quoted_src) = if let Some(rest) = after.strip_prefix('.') {
+        let name_end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-'))
+            .unwrap_or(rest.len());
+        (
+            Some(rest[..name_end].to_owned()),
+            original_after[1 + name_end..].trim_start(),
+        )
+    } else {
+        (None, original_after.trim_start())
+    };
+    let quoted = if quoted_src.is_empty() {
+        None
+    } else if quoted_src.starts_with('"') && quoted_src.ends_with('"') && quoted_src.len() >= 2 {
+        let inner = &quoted_src[1..quoted_src.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                out.push(chars.next()?);
+            } else if ch == '"' {
+                return None;
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(out)
+    } else {
+        return None;
+    };
+    Some(match (dotted, quoted) {
+        (Some(dotted), Some(quoted)) => format!("{dotted}.{quoted}"),
+        (Some(dotted), None) => dotted,
+        (None, Some(quoted)) => quoted,
+        (None, None) => String::new(),
+    })
+}
+
+fn git_config_entry(rest: &str) -> Option<(String, String)> {
+    let trimmed = rest.trim_start();
+    let mut chars = trimmed.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (index, ch) in chars {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let key = trimmed[..end].to_owned();
+    let value = trimmed[end..].trim_start().strip_prefix('=')?;
+    Some((key, value.to_owned()))
+}
+
 fn nested_paths(cwd: &Path, scopes: &[Value]) -> Vec<String> {
     let base = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
     let submodules = std::fs::read_to_string(cwd.join(".gitmodules")).unwrap_or_default();
-    let declared: HashSet<_> = submodules
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .filter(|(key, _)| key.trim() == "path")
-        .map(|(_, value)| value.trim().trim_matches('"'))
-        .collect();
+    let declared: HashSet<String> = parse_gitmodules_paths(&submodules).into_iter().collect();
     let mut nested = BTreeSet::new();
     for scope in scopes {
         let Some(child) = scope["cwd"].as_str().map(Path::new) else {
@@ -664,6 +953,184 @@ fn pathspecs(excluded: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn diff_pathspecs(excluded: &[String]) -> Vec<String> {
+    // Without exclusions the diff takes no pathspec, and with them it starts at the
+    // repository root, as the TS checkpoint diff does; "." would drop changes outside a
+    // checkpoint folder that is a subdirectory of its repository.
+    if excluded.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(":(top)".to_owned())
+        .chain(
+            excluded
+                .iter()
+                .map(|path| format!(":(exclude,literal){path}")),
+        )
+        .collect()
+}
+
+struct DiffFile {
+    path: String,
+    previous: Option<String>,
+}
+
+impl Clone for DiffFile {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            previous: self.previous.clone(),
+        }
+    }
+}
+
+fn retained_diff_files(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    ignore: bool,
+    paths: &[String],
+    authored: &BTreeSet<String>,
+) -> Option<Vec<DiffFile>> {
+    let mut numstat = git(cwd);
+    numstat.args([
+        "-c",
+        "diff.relative=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--submodule=short",
+    ]);
+    if ignore {
+        numstat.arg("--ignore-all-space");
+    }
+    numstat
+        .args(["--end-of-options", from, to, "--"])
+        .args(paths);
+    let files = match git_bytes(numstat) {
+        Ok(bytes) => parse_numstat_files(&String::from_utf8_lossy(&bytes)),
+        Err(_) => Vec::new(),
+    };
+    let retained: Vec<DiffFile> = files
+        .iter()
+        .filter(|file| {
+            authored.contains(&file.path)
+                || file
+                    .previous
+                    .as_ref()
+                    .is_some_and(|previous| authored.contains(previous))
+        })
+        .cloned()
+        .collect();
+    if retained.len() == files.len() {
+        None
+    } else {
+        Some(retained)
+    }
+}
+
+/// Orders paths the way JavaScript localeCompare does with default options in the
+/// user's locale. On Windows that comparison comes from ICU, so ask the system ICU
+/// collator; the Windows NLS comparison orders punctuation differently.
+fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    #[cfg(windows)]
+    {
+        if let Some(ordering) = icu_collate(left, right) {
+            return ordering;
+        }
+    }
+    left.cmp(right)
+}
+
+#[cfg(windows)]
+fn icu_collate(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    use std::sync::OnceLock;
+    type Collator = usize;
+    type Strcoll = unsafe extern "C" fn(Collator, *const u16, i32, *const u16, i32) -> i32;
+    static COLLATOR: OnceLock<Option<(Collator, Strcoll)>> = OnceLock::new();
+    let (collator, strcoll) = (*COLLATOR.get_or_init(|| {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+            fn GetProcAddress(
+                module: *mut core::ffi::c_void,
+                name: *const u8,
+            ) -> *mut core::ffi::c_void;
+        }
+        type Open = unsafe extern "C" fn(*const u8, *mut i32) -> *mut core::ffi::c_void;
+        let name: Vec<u16> = "icu.dll\0".encode_utf16().collect();
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        let open = unsafe { GetProcAddress(module, b"ucol_open\0".as_ptr()) };
+        let strcoll = unsafe { GetProcAddress(module, b"ucol_strcoll\0".as_ptr()) };
+        if open.is_null() || strcoll.is_null() {
+            return None;
+        }
+        let open: Open = unsafe { std::mem::transmute(open) };
+        let strcoll: Strcoll = unsafe { std::mem::transmute(strcoll) };
+        let mut status = 0;
+        // A null locale selects the user's default locale, as localeCompare does.
+        let collator = unsafe { open(std::ptr::null(), &mut status) };
+        if collator.is_null() || status > 0 {
+            return None;
+        }
+        Some((collator as usize, strcoll))
+    }))?;
+    let a: Vec<u16> = left.encode_utf16().collect();
+    let b: Vec<u16> = right.encode_utf16().collect();
+    let result = unsafe {
+        strcoll(
+            collator,
+            a.as_ptr(),
+            a.len() as i32,
+            b.as_ptr(),
+            b.len() as i32,
+        )
+    };
+    Some(result.cmp(&0))
+}
+
+fn parse_numstat_files(numstat: &str) -> Vec<DiffFile> {
+    let records: Vec<&str> = numstat.split('\0').collect();
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index < records.len() {
+        let record = records[index];
+        let mut parts = record.splitn(3, '\t');
+        let additions = parts.next().unwrap_or("");
+        let deletions = parts.next();
+        let rest = parts.next();
+        let digit = |value: &str| {
+            value == "-" || (!value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
+        };
+        let counts_ok = deletions.is_some_and(digit) && rest.is_some() && digit(additions);
+        if !counts_ok {
+            index += 1;
+            continue;
+        }
+        let mut path = rest.unwrap_or("").to_owned();
+        let mut previous = None;
+        if path.is_empty() {
+            previous = records.get(index + 1).map(|value| (*value).to_owned());
+            path = records.get(index + 2).copied().unwrap_or("").to_owned();
+            index += 2;
+        }
+        if !path.is_empty() {
+            files.push(DiffFile { path, previous });
+        }
+        index += 1;
+    }
+    // TypeScript sorts these with localeCompare in the server locale.
+    files.sort_by(|left, right| locale_compare(&left.path, &right.path));
+    files
+}
+
 fn review_patch(
     cwd: &Path,
     from: &str,
@@ -672,55 +1139,81 @@ fn review_patch(
     cap: usize,
     scopes: &[Value],
 ) -> Result<String, String> {
-    let paths = pathspecs(&nested_paths(cwd, scopes));
-    let retained = authored_paths(cwd, from, to).ok().flatten();
+    let paths = diff_pathspecs(&nested_paths(cwd, scopes));
+    let authored = authored_paths(cwd, from, to).ok().flatten();
+    // The patch itself starts where the turn started, as the TS checkpoint diff does.
+    let turn_start = resolve_turn_start(cwd, from, to).unwrap_or_else(|_| from.to_owned());
+    let from = turn_start.as_str();
+    // Null keeps every changed file, as retainedFilePaths does when nothing was imported.
+    let retained = authored
+        .as_ref()
+        .and_then(|authored| retained_diff_files(cwd, from, to, ignore, &paths, authored));
     let Some(retained) = retained else {
-        return patch_paths(cwd, from, to, ignore, cap, &paths);
+        let (diff, truncated) = patch_paths(cwd, from, to, ignore, cap, &paths)?;
+        return Ok(if truncated {
+            truncate_diff(&diff, cap)
+        } else {
+            diff
+        });
     };
     if retained.is_empty() {
         return Ok(String::new());
     }
-    let excluded: Vec<_> = paths.into_iter().skip(1).collect();
-    let mut prefix = git(cwd);
-    prefix.args(["rev-parse", "--show-prefix"]);
-    let prefix = git_text(prefix)?;
+    let excluded: Vec<_> = paths
+        .into_iter()
+        .filter(|path| path.starts_with(":(exclude"))
+        .collect();
     let mut result = String::new();
     let mut paths = Vec::new();
     let mut length = 0;
-    for path in retained
-        .into_iter()
-        .filter(|path| path.starts_with(&prefix))
-        .map(|path| format!(":(top,literal){path}"))
-    {
-        length += path.encode_utf16().count() + 1;
-        paths.push(path);
-        if length >= 12_000 {
+    for file in retained {
+        let mut group = Vec::new();
+        if let Some(previous) = file.previous {
+            group.push(previous);
+        }
+        group.push(file.path);
+        let size: usize = group
+            .iter()
+            .map(|path| path.encode_utf16().count() + 16)
+            .sum();
+        if !paths.is_empty() && length + size > 24_000 {
             let mut batch = std::mem::take(&mut paths);
             batch.extend(excluded.iter().cloned());
-            result.push_str(&patch_paths(
+            let (piece, truncated) = patch_paths(
                 cwd,
                 from,
                 to,
                 ignore,
                 cap.saturating_sub(result.len()),
                 &batch,
-            )?);
-            if result.ends_with(TRUNCATED) {
-                return Ok(result);
+            )?;
+            result.push_str(&piece);
+            if truncated {
+                return Ok(truncate_diff(&result, cap));
             }
             length = 0;
         }
+        length += size;
+        paths.extend(
+            group
+                .into_iter()
+                .map(|path| format!(":(top,literal){path}")),
+        );
     }
     if !paths.is_empty() {
         paths.extend(excluded);
-        result.push_str(&patch_paths(
+        let (piece, truncated) = patch_paths(
             cwd,
             from,
             to,
             ignore,
             cap.saturating_sub(result.len()),
             &paths,
-        )?);
+        )?;
+        result.push_str(&piece);
+        if truncated {
+            return Ok(truncate_diff(&result, cap));
+        }
     }
     Ok(result)
 }
@@ -756,8 +1249,16 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
         return Ok(result);
     }
 
-    let projection = state.db.thread_projection(id).ok_or("Thread not found")?;
-    let scopes = list(&projection, "checkpointScopes");
+    let operation = if full {
+        "CheckpointDiffQuery.getFullThreadDiff"
+    } else {
+        "CheckpointDiffQuery.getTurnDiff"
+    };
+    let projection = state.db.thread_projection(id).ok_or_else(|| {
+        format!("Checkpoint invariant violation in {operation}: Thread '{id}' not found.")
+    })?;
+    let all_scopes = list(&projection, "checkpointScopes");
+    let scopes = all_scopes;
     let checkpoints = list(&projection, "checkpoints");
     let runs = list(&projection, "runs");
     let turns: Vec<_> = checkpoints
@@ -774,14 +1275,33 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
                 })
         })
         .collect();
+    let max_turn = turns
+        .iter()
+        .filter_map(|checkpoint| checkpoint["appRunOrdinal"].as_u64())
+        .max()
+        .unwrap_or(0);
+    if to > max_turn {
+        return Err(format!(
+            "Checkpoint unavailable for thread {id} turn {to}: Turn diff range exceeds current turn count: requested {to}, current {max_turn}."
+        ));
+    }
     let end = turns
         .iter()
         .find(|checkpoint| checkpoint["appRunOrdinal"] == to)
-        .ok_or("Destination turn checkpoint is unavailable")?;
+        .ok_or_else(|| {
+            format!(
+                "Checkpoint unavailable for thread {id} turn {to}: Checkpoint ref is unavailable for turn {to}."
+            )
+        })?;
     let scope = scopes
         .iter()
         .find(|scope| scope["id"] == end["scopeId"])
-        .ok_or("Checkpoint workspace is unavailable")?;
+        .ok_or_else(|| {
+            let diff = if full { "full thread diff" } else { "turn diff" };
+            format!(
+                "Checkpoint invariant violation in {operation}: Workspace path missing for thread '{id}' when computing {diff}."
+            )
+        })?;
     let cwd = Path::new(required(scope, "cwd")?);
     let ignore = input["ignoreWhitespace"].as_bool().unwrap_or(true);
     let mut remaining = PATCH_LIMIT;
@@ -791,7 +1311,6 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
         .iter()
         .filter(|candidate| {
             candidate["id"] == scope["id"]
-                || candidate["kind"] == "root_run"
                 || (candidate["repositoryPath"].is_string()
                     && checkpoints.iter().any(|checkpoint| {
                         checkpoint["scopeId"] == candidate["id"]
@@ -806,10 +1325,14 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
     let scopes = nested_scopes.as_slice();
     if end["status"] == "ready" {
         let start = if from == 0 {
-            let root = scopes
+            let root = all_scopes
                 .iter()
                 .find(|scope| scope["kind"] == "root_run")
-                .ok_or("Root checkpoint scope is unavailable")?;
+                .ok_or_else(|| {
+                    format!(
+                        "Checkpoint unavailable for thread {id} turn {from}: Checkpoint ref is unavailable for turn {from}."
+                    )
+                })?;
             reference(required(root, "id")?, 0)
         } else {
             let parent = (from + 1 == to)
@@ -830,7 +1353,11 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
                         checkpoint["appRunOrdinal"] == from && checkpoint["status"] == "ready"
                     })
                 })
-                .ok_or("Source turn checkpoint is unavailable")?;
+                .ok_or_else(|| {
+                    format!(
+                        "Checkpoint unavailable for thread {id} turn {from}: Checkpoint ref is unavailable for turn {from}."
+                    )
+                })?;
             required(start, "ref")?.to_owned()
         };
         let diff = review_patch(
@@ -846,11 +1373,13 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
     }
     let mut repos = Vec::new();
     let mut has_repos = false;
-    for repository in scopes
+    has_repos = all_scopes
+        .iter()
+        .any(|scope| scope["repositoryPath"].is_string());
+    for repository in all_scopes
         .iter()
         .filter(|scope| scope["repositoryPath"].is_string())
     {
-        has_repos = true;
         let mut range: Vec<_> = checkpoints
             .iter()
             .filter(|checkpoint| {
@@ -873,7 +1402,7 @@ pub(crate) fn diff(state: &AppState, input: &Value, full: bool) -> Result<Value,
         else {
             continue;
         };
-        if first["id"] == last["id"] || remaining == 0 {
+        if first["id"] == last["id"] {
             continue;
         }
         let repo = Path::new(required(repository, "cwd")?);
@@ -1101,7 +1630,7 @@ pub(crate) fn capture(
                         &ref_name,
                         "--",
                     ])
-                    .args(pathspecs(&nested_paths(cwd, &scopes)));
+                    .args(diff_pathspecs(&nested_paths(cwd, &scopes)));
                 if let Ok(bytes) = git_bytes(numstat) {
                     for row in String::from_utf8_lossy(&bytes).split_terminator('\0') {
                         let fields: Vec<_> = row.splitn(3, '\t').collect();
@@ -1534,9 +2063,9 @@ mod tests {
         let (_, after) = indexed_tree(&cwd, &cwd.join(".git").join("rs3-indexes")).unwrap();
         let patch_text = patch(&cwd, &before, &after, true, 1000).unwrap();
         assert!(patch_text.contains("-before\n") && patch_text.contains("+after\n"));
-        assert!(patch(&cwd, &before, &after, false, 32)
-            .unwrap()
-            .ends_with(TRUNCATED));
+        let small = patch(&cwd, &before, &after, false, 32).unwrap();
+        assert!(!small.is_empty());
+        assert!(truncate_diff(&small, 32).ends_with(TRUNCATED));
         assert!(patch(&cwd, "refs/nonexistent/t3-checkpoint", &after, true, 1000).is_err());
         let mut status = git(&cwd);
         status.args(["status", "--short"]);

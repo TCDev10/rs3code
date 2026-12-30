@@ -1102,6 +1102,136 @@ impl Database {
         }
         visible.sort_by_key(|v| v.get("position").and_then(Value::as_u64).unwrap_or(0));
         inherited.extend(visible);
+        // Forks of forks inherit the ancestor forks' marker rows, which the stored snapshot
+        // does not keep. Rebuild them from the lineage, as the TS visible timeline nests them.
+        if thread["forkedFrom"]["type"] == "run" && thread["lineage"]["sideChat"] != true {
+            let insert_marker = |rows: &mut Vec<Value>, at: usize, marker: Value| {
+                let position = if at > 0 {
+                    rows[at - 1]["position"].as_u64().unwrap_or(0) + 1
+                } else {
+                    0
+                };
+                for row in rows.iter_mut().skip(at) {
+                    row["position"] = json!(row["position"].as_u64().unwrap_or(0) + 1);
+                }
+                let mut marker = marker;
+                marker["position"] = json!(position);
+                rows.insert(at, marker);
+            };
+            let mut end = inherited
+                .iter()
+                .position(|row| row["visibility"] == "local")
+                .unwrap_or(inherited.len());
+            let mut source_id = thread["forkedFrom"]["threadId"].as_str().map(str::to_owned);
+            let mut seen = std::collections::HashSet::new();
+            while let Some(id) = source_id {
+                if !seen.insert(id.clone()) {
+                    break;
+                }
+                let payload: Option<Value> = conn
+                    .query_row(
+                        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                        params![id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok());
+                let Some(source_thread) = payload else {
+                    return None;
+                };
+                if source_thread["forkedFrom"]["type"] != "run"
+                    || source_thread["lineage"]["sideChat"] == true
+                {
+                    break;
+                }
+                let parent = source_thread["forkedFrom"]["threadId"].clone();
+                let created = source_thread["createdAt"].clone();
+                let marker_id = format!("turn-item:fork:{id}");
+                let marker = json!({
+                    "visibility": "inherited",
+                    "sourceThreadId": parent,
+                    "sourceItemId": marker_id,
+                    "item": {
+                        "id": marker_id,
+                        "threadId": id,
+                        "runId": null,
+                        "nodeId": null,
+                        "providerTurnId": null,
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 0,
+                        "status": "completed",
+                        "title": "Forked from conversation",
+                        "startedAt": null,
+                        "completedAt": created,
+                        "updatedAt": created,
+                        "type": "fork",
+                        "source": {"type": "run", "threadId": parent, "runId": source_thread["forkedFrom"]["runId"]},
+                        "targetThreadId": id,
+                    },
+                });
+                let at = inherited[..end]
+                    .iter()
+                    .position(|row| row["sourceThreadId"] == id.as_str())
+                    .unwrap_or(end);
+                // Forks taken after the marker existed already carry it in the snapshot.
+                let present = inherited[..end]
+                    .iter()
+                    .any(|row| row["item"]["id"] == marker_id.as_str());
+                if !present {
+                    insert_marker(&mut inherited, at, marker);
+                }
+                end = at;
+                source_id = parent.as_str().map(str::to_owned);
+            }
+        }
+        // A run fork shows a synthetic "Forked from conversation" row between the rows it
+        // inherits and its own, as the TS visible timeline builds it.
+        if thread["forkedFrom"]["type"] == "run" && thread["lineage"]["sideChat"] != true {
+            let source = thread["forkedFrom"]["threadId"].clone();
+            let created = thread["createdAt"].clone();
+            let marker_id = format!("turn-item:fork:{thread_id}");
+            let marker = json!({
+                "visibility": "synthetic",
+                "sourceThreadId": source,
+                "sourceItemId": marker_id,
+                "item": {
+                    "id": marker_id,
+                    "threadId": thread_id,
+                    "runId": null,
+                    "nodeId": null,
+                    "providerTurnId": null,
+                    "nativeItemRef": null,
+                    "parentItemId": null,
+                    "ordinal": 0,
+                    "status": "completed",
+                    "title": "Forked from conversation",
+                    "startedAt": null,
+                    "completedAt": created,
+                    "updatedAt": created,
+                    "type": "fork",
+                    "source": {"type": "run", "threadId": source, "runId": thread["forkedFrom"]["runId"]},
+                    "targetThreadId": thread_id,
+                },
+            });
+            let at = inherited
+                .iter()
+                .position(|row| row["visibility"] == "local")
+                .unwrap_or(inherited.len());
+            let position = if at > 0 {
+                inherited[at - 1]["position"].as_u64().unwrap_or(0) + 1
+            } else {
+                0
+            };
+            for row in inherited.iter_mut().skip(at) {
+                row["position"] = json!(row["position"].as_u64().unwrap_or(0) + 1);
+            }
+            let mut marker = marker;
+            marker["position"] = json!(position);
+            inherited.insert(at, marker);
+        }
         let updated_at = thread
             .get("updatedAt")
             .cloned()
@@ -1260,9 +1390,24 @@ impl Database {
         let sequence = if let Some(initial) = initial {
             let message = crate::orchestration::required(initial, "messageId")?;
             let command = crate::orchestration::required(initial, "commandId")?;
-            let (sequence, _) = Self::insert_user_turn(
-                &conn, thread, id, message, initial, command, "queued", now,
-            )?;
+            let status = if initial["dispatchMode"]["type"] == "defer_start" {
+                "preparing"
+            } else {
+                "queued"
+            };
+            let (sequence, _) =
+                Self::insert_user_turn(&conn, thread, id, message, initial, command, status, now)?;
+            // The carried first message is part of thread.create, so its events name the
+            // launch command, as TypeScript does. The separate receipt stays under the
+            // message command id: command_id is the receipt primary key, and the launch
+            // command already owns the thread.create receipt. Replay looks that suffix up.
+            if command != command_id {
+                conn.execute(
+                    "UPDATE orchestration_events SET command_id = ?2, correlation_id = ?2 WHERE stream_id = ?1 AND command_id = ?3",
+                    rusqlite::params![id, command_id, command],
+                )
+                .map_err(|error| error.to_string())?;
+            }
             crate::orchestration_commands::receipt(
                 &conn,
                 command,

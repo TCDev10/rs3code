@@ -401,6 +401,13 @@ export function HtmlRenderTimelineRow({
         htmlRender={row.htmlRender}
         threadRef={ctx.threadRef ?? undefined}
         onFullscreenChange={onFullscreenChange}
+        {...(ctx.onSendAppMessage
+          ? {
+              onSubmit: (message: string) => {
+                void ctx.onSendAppMessage?.(message);
+              },
+            }
+          : {})}
       />
     </div>
   );

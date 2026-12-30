@@ -321,26 +321,184 @@ impl Screen {
         if !pen.is_empty() {
             out.push_str("\u{1b}[0m");
         }
-        if out.len() > TAIL_CHARS {
-            let mut start = out.len() - TAIL_CHARS;
-            while start < out.len() && !out.is_char_boundary(start) {
-                start += 1;
-            }
-            if let Some(cut) = out[start..].find('\n') {
-                start += cut + 1;
-            }
-            return out[start..].to_owned();
-        }
-        out
+        let (tail, cut) = terminal_output_tail(&out, TAIL_CHARS);
+        RENDER_CUT.with(|flag| flag.store(cut, std::sync::atomic::Ordering::Relaxed));
+        tail
     }
+}
+
+thread_local! {
+    static RENDER_CUT: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn byte_of_utf16(text: &str, index: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        if units >= index {
+            return byte;
+        }
+        let next = units + ch.len_utf16();
+        if index < next {
+            return byte;
+        }
+        units = next;
+    }
+    text.len()
+}
+
+fn style_at(text: &str, index: usize) -> (usize, String) {
+    let line_start = text[..index].rfind('\n').map(|at| at + 1).unwrap_or(0);
+    let mut prefix = String::new();
+    let mut cursor = line_start;
+    while cursor < index {
+        let Some(rel) = text[cursor..].find("\u{1b}[") else {
+            break;
+        };
+        let found = cursor + rel;
+        if found >= index {
+            break;
+        }
+        let Some(end_rel) = text[found..].find('m') else {
+            break;
+        };
+        let end = found + end_rel;
+        if end >= index {
+            return (end + 1, text[found..=end].to_owned());
+        }
+        prefix = text[found..=end].to_owned();
+        cursor = end + 1;
+    }
+    if prefix == "\u{1b}[0m" {
+        prefix.clear();
+    }
+    (index, prefix)
+}
+
+fn previous_chars(text: &str, end: usize) -> Vec<char> {
+    let mut chars = Vec::new();
+    let mut end = end;
+    while end > 0 {
+        if text.as_bytes()[end - 1] == b'm' {
+            let mut start = end - 1;
+            while start > 0 && matches!(text.as_bytes()[start - 1], b'0'..=b'9' | b';' | b':') {
+                start -= 1;
+            }
+            if start >= 2
+                && text.as_bytes()[start - 2] == 0x1b
+                && text.as_bytes()[start - 1] == b'['
+            {
+                end = start - 2;
+                continue;
+            }
+        }
+        let Some(ch) = text[..end].chars().next_back() else {
+            break;
+        };
+        chars.push(ch);
+        end -= ch.len_utf8();
+        if chars.len() > 16 {
+            break;
+        }
+    }
+    chars
+}
+
+fn detached_tail_start(ch: char, preceding: &[char]) -> bool {
+    use std::sync::OnceLock;
+    static MARK: OnceLock<regex::Regex> = OnceLock::new();
+    static MOD: OnceLock<regex::Regex> = OnceLock::new();
+    static BASE: OnceLock<regex::Regex> = OnceLock::new();
+    static VS: OnceLock<regex::Regex> = OnceLock::new();
+    static RI: OnceLock<regex::Regex> = OnceLock::new();
+    let mark = MARK
+        .get_or_init(|| regex::Regex::new(r"[\p{Mark}\p{Default_Ignorable_Code_Point}]").unwrap());
+    let modifier = MOD.get_or_init(|| regex::Regex::new(r"\p{Emoji_Modifier}").unwrap());
+    let base = BASE.get_or_init(|| regex::Regex::new(r"\p{Emoji_Modifier_Base}").unwrap());
+    let vs = VS.get_or_init(|| regex::Regex::new(r"\p{Variation_Selector}").unwrap());
+    let ri = RI.get_or_init(|| regex::Regex::new(r"\p{Regional_Indicator}").unwrap());
+    let text = ch.to_string();
+    if mark.is_match(&text) {
+        return true;
+    }
+    if modifier.is_match(&text) {
+        for prev in preceding {
+            if !vs.is_match(&prev.to_string()) {
+                return base.is_match(&prev.to_string());
+            }
+        }
+        return false;
+    }
+    if ri.is_match(&text) {
+        let mut odd = false;
+        for prev in preceding {
+            if !ri.is_match(&prev.to_string()) {
+                break;
+            }
+            odd = !odd;
+        }
+        return odd;
+    }
+    false
+}
+
+fn terminal_output_tail(text: &str, max_chars: usize) -> (String, bool) {
+    let total = utf16_len(text);
+    if total <= max_chars {
+        return (text.to_owned(), false);
+    }
+    let start_units = total - max_chars;
+    let mut start = byte_of_utf16(text, start_units);
+    if start > 0 && text.as_bytes().get(start - 1) == Some(&b'\n') {
+        return (text[start..].to_owned(), true);
+    }
+    if let Some(cut) = text[start..].find('\n') {
+        let newline_units = text[..start + cut].encode_utf16().count();
+        if newline_units.saturating_sub(start_units) < max_chars / 4 {
+            return (text[start + cut + 1..].to_owned(), true);
+        }
+    }
+    let (styled, mut prefix) = style_at(text, start);
+    start = styled;
+    while start < text.len() {
+        if text[start..].starts_with("\u{1b}[") {
+            let Some(end_rel) = text[start + 2..].find('m') else {
+                break;
+            };
+            let end = start + 2 + end_rel;
+            let seq = &text[start..=end];
+            prefix = if seq == "\u{1b}[0m" {
+                String::new()
+            } else {
+                seq.to_owned()
+            };
+            start = end + 1;
+            continue;
+        }
+        let ch = text[start..].chars().next().unwrap();
+        if !detached_tail_start(ch, &previous_chars(text, start)) {
+            break;
+        }
+        start += ch.len_utf8();
+    }
+    let tail = if start < text.len() {
+        format!("{prefix}{}", &text[start..])
+    } else {
+        String::new()
+    };
+    (tail, true)
 }
 
 pub(crate) fn normalize(text: &str) -> (String, bool) {
     let mut screen = Screen::empty();
     screen.feed(text);
+    RENDER_CUT.with(|flag| flag.store(false, std::sync::atomic::Ordering::Relaxed));
     let rendered = screen.render();
-    let truncated = screen.truncated || rendered.len() < text.len() && text.len() > TAIL_CHARS;
-    (rendered, truncated)
+    let cut = RENDER_CUT.with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    (rendered, screen.truncated || cut)
 }
 
 #[cfg(test)]

@@ -102,6 +102,15 @@ impl Worktree {
                 .arg(&self.target)
                 .arg(&self.commit),
         )?;
+        // Submodule checkout failures are warnings, as in the TS launch service.
+        if self.target.join(".gitmodules").is_file() {
+            let _ = git_output(git(&self.target).args([
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ]));
+        }
         Ok(true)
     }
 
@@ -122,6 +131,54 @@ pub(crate) struct Workspace {
     pub(crate) branch: Value,
     pub(crate) path: Value,
     pub(crate) tracked: Map<String, Value>,
+}
+
+/// Branch and worktree path stored when a thread is launched, before any worktree exists.
+pub(crate) fn launch_fields(project: &Value, strategy: &Value) -> (Value, Value) {
+    let branch = strategy
+        .get("branch")
+        .filter(|value| !value.is_null())
+        .cloned();
+    match strategy["type"].as_str().unwrap_or("root") {
+        "existing_worktree" => {
+            let path = strategy.get("worktreePath").cloned().unwrap_or(Value::Null);
+            // An existing worktree records its checkout's branch only once preparation binds it.
+            (branch.unwrap_or(Value::Null), path)
+        }
+        "worktree" => (branch.unwrap_or(Value::Null), Value::Null),
+        _ => {
+            let root = project["workspaceRoot"].as_str().unwrap_or("");
+            let branch = branch.unwrap_or_else(|| {
+                current_branch(Path::new(root))
+                    .map(Value::from)
+                    .unwrap_or(Value::Null)
+            });
+            (branch, Value::Null)
+        }
+    }
+}
+
+/// Temporary branch of a new worktree, t3/<8 hex> like the TS launch service, or the
+/// configured static prefix when branch naming is static.
+fn temporary_branch(state: &AppState, project: &Value, key: &str) -> String {
+    let token = &key[..8];
+    let branch = format!("t3/{token}");
+    let settings = state.settings.current();
+    let project_id = project["id"].as_str().unwrap_or_default();
+    let overrides = &settings["projectSettingsOverrides"][project_id];
+    let pick = |name: &str| {
+        overrides
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| settings[name].clone())
+    };
+    if pick("branchNamingMode") != "static" {
+        return branch;
+    }
+    crate::text_generation::format_generated_branch_name(
+        token,
+        Some(&json!({"mode":"static","prefix":pick("branchNamePrefix")})),
+    )
 }
 
 pub(crate) fn prepare(
@@ -156,7 +213,7 @@ pub(crate) fn prepare(
             }
             let key = format!("{:x}", Sha256::digest(id.as_bytes()));
             let target = state.t3_home.join("worktrees").join(&key[..24]);
-            let generated = format!("t3/{}", &key[..16]);
+            let generated = temporary_branch(state, project, &key);
             let branch = branch.unwrap_or(&generated);
             if branch.starts_with('-') || branch.starts_with('@') {
                 return Err("Invalid worktree branch".into());

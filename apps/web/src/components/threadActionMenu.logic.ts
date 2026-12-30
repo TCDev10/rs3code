@@ -34,6 +34,7 @@ export type ThreadActionMenuId =
   | "copy-branch"
   | "copy-thread"
   | "copy-thread-id"
+  | "copy-markdown"
   | "archive"
   | "delete";
 
@@ -295,6 +296,11 @@ function copyChildren(
       id: "copy-thread",
       label: resolve(msg({ context: "copy a link to the thread" })`Thread link`),
       icon: "message-square",
+    },
+    {
+      id: "copy-markdown",
+      label: resolve(msg({ context: "copy the conversation as markdown" })`Copy as Markdown`),
+      icon: "copy",
     },
     ...(branch
       ? [

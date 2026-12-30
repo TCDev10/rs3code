@@ -135,6 +135,7 @@ impl AcpClient {
         session_id: &str,
         text: &str,
         timeout_ms: u64,
+        _recorder: Option<&super::turn::CommandRecorder>,
     ) -> Result<String, String> {
         let id = self
             .send_request("session/prompt", prompt_params(session_id, text))
@@ -272,6 +273,7 @@ pub async fn run_acp_turn(
     cwd: &Path,
     text: &str,
     native: Option<&str>,
+    recorder: Option<&super::turn::CommandRecorder>,
 ) -> Result<(String, String), String> {
     let mut client = AcpClient::spawn(bin, args, cwd).await?;
     client.initialize().await?;
@@ -290,7 +292,7 @@ pub async fn run_acp_turn(
     } else {
         new_session(&mut client, cwd).await?
     };
-    let reply = client.prompt(&session, text, 600_000).await?;
+    let reply = client.prompt(&session, text, 600_000, recorder).await?;
     client.shutdown().await;
     Ok((session, reply))
 }
@@ -323,4 +325,79 @@ pub async fn list_acp_sessions(bin: &str, args: &[&str], cwd: &Path) -> Result<V
         .unwrap_or_else(|_| json!({ "sessions": [] }));
     client.shutdown().await;
     Ok(json!({ "initialize": init, "list": listed }))
+}
+
+/// Records ACP execute tool calls as command_execution items.
+fn record_acp_tool(recorder: Option<&super::turn::CommandRecorder>, update: &Value) {
+    let Some(recorder) = recorder else {
+        return;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind != "tool_call" && kind != "tool_call_update" {
+        return;
+    }
+    let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+        return;
+    };
+    let tool_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+    let name = update.get("name").and_then(Value::as_str).unwrap_or("");
+    let command = update
+        .pointer("/rawInput/command")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            update
+                .pointer("/command_result/command")
+                .and_then(Value::as_str)
+        });
+    let is_command = tool_kind == "execute"
+        || super::turn::shell_tool(name)
+        || update.get("command_result").is_some()
+        || (kind == "tool_call" && command.is_some() && tool_kind.is_empty());
+    let command = if kind == "tool_call" && is_command {
+        Some(command.unwrap_or(""))
+    } else if is_command {
+        command.or(Some(""))
+    } else {
+        command
+    };
+    // Updates without a kind still belong to a command recorded at its start.
+    let command = if kind == "tool_call" {
+        command.or(if is_command { Some("") } else { None })
+    } else {
+        command
+    };
+    let mut output = update
+        .get("content")
+        .and_then(super::turn::content_text)
+        .or_else(|| update.get("rawOutput").and_then(super::turn::content_text));
+    if output.as_deref() == Some("") {
+        output = None;
+    }
+    let exit_code = update
+        .pointer("/command_result/exit_code")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            update
+                .pointer("/rawOutput/exitCode")
+                .and_then(Value::as_i64)
+        });
+    let status = update.get("status").and_then(Value::as_str);
+    let complete = matches!(status, Some("completed" | "failed"));
+    let status = match status {
+        Some("failed") => Some("failed"),
+        Some("completed") => Some("completed"),
+        _ => None,
+    };
+    recorder.update(
+        id,
+        command,
+        output.as_deref(),
+        None,
+        exit_code,
+        status,
+        complete,
+    );
 }

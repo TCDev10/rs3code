@@ -36,6 +36,7 @@ import {
 import { titleRegenerationToast } from "../components/threadTitleRegenerationToast";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { copyThreadReference } from "../lib/copyThreadReference";
+import { formatThreadAsMarkdown } from "../lib/exportThreadMarkdown";
 import { m } from "../i18n/messages";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
@@ -48,6 +49,7 @@ import {
   readEnvironmentServerConfigLoaded,
   readEnvironmentSupportsAutoSettleOptOut,
   readThreadShell,
+  readThreadTurnItems,
   useProjects,
 } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
@@ -130,6 +132,14 @@ export function useThreadActionMenu(input: {
   });
   const { copyToClipboard: copyThreadIdToClipboard } = useCopyToClipboard<{ threadId: ThreadId }>({
     onError: (error) => failureToast(m(msg("Failed to copy thread ID")), error),
+  });
+  const { copyToClipboard: copyMarkdownToClipboard } = useCopyToClipboard<{ title: string }>({
+    target: {
+      target: "markdown",
+      unavailableMessage: msg("Clipboard API is unavailable while copying markdown."),
+      failureMessage: msg("Failed to copy markdown to the clipboard."),
+    },
+    onError: (error) => failureToast(m(msg("Failed to copy markdown")), error),
   });
 
   /** The thread's menu as of now, and a runner for its actions. Null until the thread loads. */
@@ -359,6 +369,29 @@ export function useThreadActionMenu(input: {
         case "copy-thread-id":
           copyThreadIdToClipboard(thread.id, { threadId: thread.id });
           return;
+        case "copy-markdown": {
+          const items = readThreadTurnItems(threadRef);
+          const messages = items
+            .map((entry) => entry.item)
+            .filter(
+              (
+                item,
+              ): item is Extract<typeof item, { type: "user_message" | "assistant_message" }> =>
+                item.type === "user_message" || item.type === "assistant_message",
+            )
+            .map((item) => ({
+              role: item.type === "user_message" ? "user" : "assistant",
+              text: "text" in item && typeof item.text === "string" ? item.text : "",
+              createdAt:
+                "createdAt" in item && typeof item.createdAt === "string" ? item.createdAt : null,
+            }));
+          const markdown = formatThreadAsMarkdown({
+            title: thread.title,
+            messages,
+          });
+          copyMarkdownToClipboard(markdown, { title: thread.title });
+          return;
+        }
         case "archive": {
           if (confirmThreadArchive) {
             const confirmed = await settlePromise(() =>

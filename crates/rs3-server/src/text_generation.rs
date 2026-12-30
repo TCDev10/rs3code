@@ -616,6 +616,7 @@ async fn generate_with_antigravity(
         std::path::Path::new(cwd),
         prompt,
         None,
+        None,
     )
     .await?;
     Ok(reply)

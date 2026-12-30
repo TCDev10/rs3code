@@ -18,7 +18,7 @@ pub(crate) fn start_projection(
     command_id: &str,
     sequence: &mut i64,
 ) -> rusqlite::Result<()> {
-    let mut item = preparation_item(run, now);
+    let mut item = preparation_item(conn, run, now);
     persist(
         conn,
         field(run, "threadId"),
@@ -30,12 +30,12 @@ pub(crate) fn start_projection(
     )
 }
 
-fn preparation_item(run: &Value, now: &str) -> Value {
-    let id = format!("turn-item:workspace-preparation:{}", field(run, "id"));
+fn preparation_item(conn: &Connection, run: &Value, now: &str) -> Value {
+    let id = crate::orchestration_prepare::preparation_item_id(conn, run);
     let mut item = item_base(run, &id, &run["rootNodeId"], "", now);
     item["type"] = json!("command_execution");
     item["title"] = json!(TITLE);
-    item["input"] = json!("Workspace preparation");
+    item["input"] = json!(TITLE);
     item
 }
 
@@ -62,7 +62,7 @@ pub(super) fn transition(
         return Err("Codex run is not waiting for workspace preparation".into());
     }
     write(db, thread, Some(cmd), |conn, now, sequence| {
-        let mut item = preparation_item(&run, field(&run, "requestedAt"));
+        let mut item = preparation_item(conn, &run, field(&run, "requestedAt"));
         item["updatedAt"] = json!(now);
         let mut root = root_node(&run);
         root["status"] = json!("pending");

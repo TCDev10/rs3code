@@ -131,13 +131,62 @@ pub(crate) fn dispatch_error(input: &Value, message: String) -> Value {
     })
 }
 
+fn diff_error_cause(input: &Value, message: &str, full: bool) -> Value {
+    let operation = if full {
+        "CheckpointDiffQuery.getFullThreadDiff"
+    } else {
+        "CheckpointDiffQuery.getTurnDiff"
+    };
+    let thread = input["threadId"].clone();
+    if message.contains("Thread '") && message.contains("not found") {
+        return json!({"_tag":"CheckpointThreadNotFoundError","operation":operation,"threadId":thread});
+    }
+    if message.contains("Workspace path missing") {
+        return json!({"_tag":"CheckpointWorkspacePathMissingError","operation":operation,"threadId":thread});
+    }
+    if message.contains("Turn diff range exceeds current turn count") {
+        return json!({
+            "_tag":"CheckpointTurnRangeUnavailableError",
+            "operation":operation,
+            "threadId":thread,
+            "requestedTurnCount":input["toTurnCount"],
+            "availableTurnCount": message.rsplit("current ").next().and_then(|tail| tail.trim_end_matches('.').parse::<u64>().ok()),
+        });
+    }
+    if message.contains("Checkpoint ref is unavailable for turn") {
+        let turn = message
+            .rsplit("turn ")
+            .next()
+            .and_then(|tail| tail.trim_end_matches('.').parse::<u64>().ok());
+        let checkpoint = if turn == input["toTurnCount"].as_u64() {
+            "to"
+        } else {
+            "from"
+        };
+        return json!({
+            "_tag":"CheckpointRefUnavailableError",
+            "operation":operation,
+            "threadId":thread,
+            "turnCount":turn,
+            "checkpoint":checkpoint,
+        });
+    }
+    if let Ok(cause) = serde_json::from_str::<Value>(message) {
+        if cause.get("_tag").is_some() {
+            return cause;
+        }
+    }
+    json!({"message": message})
+}
+
 pub(crate) fn query_error(method: &str, input: &Value, message: String) -> Value {
     match method {
+        // The TS handlers report every diff failure under one message and keep the cause.
         "orchestration.getTurnDiff" => {
-            json!({"_tag":"OrchestrationGetTurnDiffError","message":message})
+            json!({"_tag":"OrchestrationGetTurnDiffError","message":"Failed to load turn diff","cause":diff_error_cause(input, &message, false)})
         }
         "orchestration.getFullThreadDiff" => {
-            json!({"_tag":"OrchestrationGetFullThreadDiffError","message":message})
+            json!({"_tag":"OrchestrationGetFullThreadDiffError","message":"Failed to load full thread diff","cause":diff_error_cause(input, &message, true)})
         }
         "orchestration.searchThread" | "orchestration.searchThreadStream" => {
             json!({"_tag":"OrchestrationV2SearchThreadError","cause":message})
@@ -298,7 +347,7 @@ pub(crate) fn command_rpc(
     state: &std::sync::Arc<AppState>,
     tx: &tokio::sync::mpsc::UnboundedSender<crate::rpc::Out>,
     id: crate::rpc::ReqId,
-    input: Value,
+    mut input: Value,
     launch: bool,
 ) {
     use crate::rpc::{failure, success};
@@ -306,9 +355,12 @@ pub(crate) fn command_rpc(
     let tx = tx.clone();
     tokio::spawn(async move {
         let reply = if launch {
-            crate::threads::launch_thread(&state, &input)
-                .await
-                .map_err(|message| launch_error(&input, message))
+            match crate::threads::prepare_client_launch(&state, &mut input) {
+                Err(message) => Err(launch_error(&input, message)),
+                Ok(()) => crate::threads::launch_thread(&state, &input)
+                    .await
+                    .map_err(|message| launch_error(&input, message)),
+            }
         } else {
             crate::threads::dispatch_command(&state, &input)
                 .await

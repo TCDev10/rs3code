@@ -269,34 +269,63 @@ fn read_changes(link: &Value, response: &Value, now: &str) -> Option<Change> {
     })
 }
 
-async fn github(link: &Value) -> Option<Value> {
-    if link["host"] != "github.com" {
-        return None;
-    }
-    let repo = link["repository"].as_str()?;
-    let (owner, name) = repo.split_once('/')?;
-    let component = |value: &str| {
-        !value.is_empty()
-            && !value.starts_with('-')
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    };
-    if !component(owner) || !component(name) {
-        return None;
-    }
-    let number = link["number"]
-        .as_u64()
-        .filter(|number| *number > 0)?
-        .to_string();
-    let mut command = tokio::process::Command::new("gh");
-    command.args(["pr","view",&number,"--repo",&format!("github.com/{repo}"),"--json",
-        "state,title,headRefName,headRefOid,baseRefName,isDraft,updatedAt,mergedAt,closedAt,mergeable,mergeStateStatus,statusCheckRollup,author,comments"])
-        .env("GH_PROMPT_DISABLED","1").kill_on_drop(true).stderr(std::process::Stdio::null());
+fn safe_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+fn safe_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'))
+}
+
+fn safe_repo_path(repo: &str) -> bool {
+    !repo.is_empty()
+        && repo
+            .split('/')
+            .all(|part| safe_component(part))
+}
+
+fn is_gitlab_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "gitlab.com" || lower.contains("gitlab")
+}
+
+fn is_bitbucket_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "bitbucket.org" || lower.contains("bitbucket")
+}
+
+fn is_azure_devops_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "dev.azure.com" || lower.ends_with(".visualstudio.com")
+}
+
+fn is_supported_host(host: &str) -> bool {
+    host == "github.com"
+        || is_gitlab_host(host)
+        || is_bitbucket_host(host)
+        || is_azure_devops_host(host)
+}
+
+async fn run_json_cli(program: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<Value> {
     use tokio::io::AsyncReadExt;
+    let mut command = tokio::process::Command::new(program);
     command
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stdin(std::process::Stdio::null());
+        .stderr(std::process::Stdio::null());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     let mut child = command.spawn().ok()?;
     let mut output = child.stdout.take()?.take(2 * 1024 * 1024 + 1);
     let bytes = tokio::time::timeout(Duration::from_secs(12), async {
@@ -310,6 +339,305 @@ async fn github(link: &Value) -> Option<Value> {
     .await
     .ok()??;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn url_encode_path(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_gitlab_mr(mr: &Value, notes: Option<&Value>) -> Option<Value> {
+    let state = match mr["state"].as_str()?.to_ascii_lowercase().as_str() {
+        "opened" => "OPEN",
+        "merged" => "MERGED",
+        "closed" => "CLOSED",
+        _ => return None,
+    };
+    let head_sha = mr["sha"]
+        .as_str()
+        .or_else(|| mr["diff_refs"]["head_sha"].as_str())?;
+    let mergeable = if mr["has_conflicts"] == true {
+        "CONFLICTING"
+    } else if matches!(
+        mr["detailed_merge_status"].as_str().or(mr["merge_status"].as_str()),
+        Some("mergeable" | "can_be_merged")
+    ) {
+        "MERGEABLE"
+    } else {
+        "UNKNOWN"
+    };
+    let merge_state_status = match mr["detailed_merge_status"].as_str().unwrap_or("") {
+        "need_rebase" => Some("BEHIND"),
+        _ => None,
+    };
+    let mut rollup = Vec::new();
+    if let Some(pipeline_status) = mr["head_pipeline"]["status"].as_str() {
+        let conclusion = match pipeline_status.to_ascii_lowercase().as_str() {
+            "success" => "SUCCESS",
+            "failed" | "canceled" | "cancelled" => "FAILURE",
+            "manual" => "ACTION_REQUIRED",
+            "skipped" => "SKIPPED",
+            _ => "",
+        };
+        let state_label = match conclusion {
+            "" => "PENDING",
+            other => other,
+        };
+        rollup.push(json!({
+            "name": "gitlab-pipeline",
+            "state": state_label,
+            "conclusion": if conclusion.is_empty() { Value::Null } else { json!(conclusion) },
+        }));
+    }
+    let comments: Vec<Value> = notes
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|note| note["system"] != true)
+        .map(|note| {
+            json!({
+                "id": note["id"].to_string(),
+                "author": { "login": note["author"]["username"].as_str().unwrap_or_default() },
+                "body": note["body"].as_str().unwrap_or_default(),
+                "createdAt": note["created_at"],
+                "updatedAt": note["updated_at"].as_str().or_else(|| note["created_at"].as_str()),
+            })
+        })
+        .collect();
+    Some(json!({
+        "state": state,
+        "title": mr["title"].as_str().unwrap_or_default(),
+        "headRefName": mr["source_branch"].as_str().unwrap_or_default(),
+        "headRefOid": head_sha,
+        "baseRefName": mr["target_branch"].as_str().unwrap_or_default(),
+        "isDraft": mr["draft"] == true || mr["work_in_progress"] == true,
+        "updatedAt": mr["updated_at"],
+        "mergedAt": mr["merged_at"],
+        "closedAt": mr["closed_at"],
+        "mergeable": mergeable,
+        "mergeStateStatus": merge_state_status,
+        "statusCheckRollup": rollup,
+        "author": { "login": mr["author"]["username"].as_str().unwrap_or_default() },
+        "comments": comments,
+    }))
+}
+
+pub(crate) fn normalize_bitbucket_pr(
+    pr: &Value,
+    statuses: Option<&Value>,
+    comments_json: Option<&Value>,
+) -> Option<Value> {
+    let state = match pr["state"].as_str()?.to_ascii_uppercase().as_str() {
+        "OPEN" => "OPEN",
+        "MERGED" => "MERGED",
+        "DECLINED" | "SUPERSEDED" => "CLOSED",
+        _ => return None,
+    };
+    let head_sha = pr["source"]["commit"]["hash"]
+        .as_str()
+        .or_else(|| pr["merge_commit"]["hash"].as_str())?;
+    let rollup: Vec<Value> = statuses
+        .and_then(|s| s["values"].as_array().or_else(|| s.as_array()))
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let raw = entry["state"].as_str().unwrap_or("").to_ascii_uppercase();
+            let (st, conclusion) = match raw.as_str() {
+                "SUCCESSFUL" => ("SUCCESS", Some("SUCCESS")),
+                "FAILED" | "STOPPED" => ("FAILURE", Some("FAILURE")),
+                _ => ("PENDING", None),
+            };
+            json!({
+                "name": entry["name"].as_str().or_else(|| entry["key"].as_str()).unwrap_or("bitbucket-check"),
+                "state": st,
+                "conclusion": conclusion,
+            })
+        })
+        .collect();
+    let comments: Vec<Value> = comments_json
+        .and_then(|c| c["values"].as_array().or_else(|| c.as_array()))
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            json!({
+                "id": c["id"].to_string(),
+                "author": { "login": c["user"]["nickname"].as_str().or_else(|| c["user"]["display_name"].as_str()).unwrap_or_default() },
+                "body": c["content"]["raw"].as_str().unwrap_or_default(),
+                "createdAt": c["created_on"],
+                "updatedAt": c["updated_on"].as_str().or_else(|| c["created_on"].as_str()),
+            })
+        })
+        .collect();
+    Some(json!({
+        "state": state,
+        "title": pr["title"].as_str().unwrap_or_default(),
+        "headRefName": pr["source"]["branch"]["name"].as_str().unwrap_or_default(),
+        "headRefOid": head_sha,
+        "baseRefName": pr["destination"]["branch"]["name"].as_str().unwrap_or_default(),
+        "isDraft": pr["draft"] == true,
+        "updatedAt": pr["updated_on"],
+        "mergedAt": if state == "MERGED" { pr["updated_on"].clone() } else { Value::Null },
+        "closedAt": if state == "CLOSED" { pr["updated_on"].clone() } else { Value::Null },
+        "mergeable": "UNKNOWN",
+        "mergeStateStatus": Value::Null,
+        "statusCheckRollup": rollup,
+        "author": { "login": pr["author"]["nickname"].as_str().or_else(|| pr["author"]["display_name"].as_str()).unwrap_or_default() },
+        "comments": comments,
+    }))
+}
+
+pub(crate) fn normalize_azure_devops_pr(pr: &Value) -> Option<Value> {
+    let state = match pr["status"].as_str()?.to_ascii_lowercase().as_str() {
+        "active" => "OPEN",
+        "completed" => "MERGED",
+        "abandoned" => "CLOSED",
+        _ => return None,
+    };
+    let head_sha = pr["lastMergeSourceCommit"]["commitId"]
+        .as_str()
+        .or_else(|| pr["lastMergeCommit"]["commitId"].as_str())?;
+    fn strip_ref(s: &str) -> &str {
+        s.strip_prefix("refs/heads/").unwrap_or(s)
+    }
+    let mergeable = match pr["mergeStatus"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+        "succeeded" => "MERGEABLE",
+        "conflicts" => "CONFLICTING",
+        _ => "UNKNOWN",
+    };
+    let closed_at = pr["closedDate"].clone();
+    Some(json!({
+        "state": state,
+        "title": pr["title"].as_str().unwrap_or_default(),
+        "headRefName": strip_ref(pr["sourceRefName"].as_str().unwrap_or_default()),
+        "headRefOid": head_sha,
+        "baseRefName": strip_ref(pr["targetRefName"].as_str().unwrap_or_default()),
+        "isDraft": pr["isDraft"] == true,
+        "updatedAt": closed_at.as_str().or_else(|| pr["creationDate"].as_str()),
+        "mergedAt": if state == "MERGED" { closed_at.clone() } else { Value::Null },
+        "closedAt": if state == "CLOSED" { closed_at } else { Value::Null },
+        "mergeable": mergeable,
+        "mergeStateStatus": Value::Null,
+        "statusCheckRollup": [],
+        "author": { "login": pr["createdBy"]["uniqueName"].as_str().or_else(|| pr["createdBy"]["displayName"].as_str()).unwrap_or_default() },
+        "comments": [],
+    }))
+}
+
+async fn github(link: &Value) -> Option<Value> {
+    if link["host"] != "github.com" {
+        return None;
+    }
+    let repo = link["repository"].as_str()?;
+    let (owner, name) = repo.split_once('/')?;
+    if !safe_component(owner) || !safe_component(name) {
+        return None;
+    }
+    let number = link["number"]
+        .as_u64()
+        .filter(|number| *number > 0)?
+        .to_string();
+    let repo_arg = format!("github.com/{repo}");
+    run_json_cli(
+        "gh",
+        &[
+            "pr",
+            "view",
+            &number,
+            "--repo",
+            &repo_arg,
+            "--json",
+            "state,title,headRefName,headRefOid,baseRefName,isDraft,updatedAt,mergedAt,closedAt,mergeable,mergeStateStatus,statusCheckRollup,author,comments",
+        ],
+        &[("GH_PROMPT_DISABLED", "1")],
+    )
+    .await
+}
+
+async fn gitlab(link: &Value) -> Option<Value> {
+    let host = link["host"].as_str()?;
+    if !is_gitlab_host(host) || !safe_host(host) {
+        return None;
+    }
+    let repo = link["repository"].as_str()?;
+    if !safe_repo_path(repo) {
+        return None;
+    }
+    let number = link["number"]
+        .as_u64()
+        .filter(|number| *number > 0)?
+        .to_string();
+    let encoded = url_encode_path(repo);
+    let mr_path = format!("projects/{encoded}/merge_requests/{number}");
+    let notes_path = format!("projects/{encoded}/merge_requests/{number}/notes?per_page=50");
+    let mr = run_json_cli("glab", &["api", "--hostname", host, &mr_path], &[]).await?;
+    let notes = run_json_cli("glab", &["api", "--hostname", host, &notes_path], &[]).await;
+    normalize_gitlab_mr(&mr, notes.as_ref())
+}
+
+async fn bitbucket_get(url: &str) -> Option<Value> {
+    let token = std::env::var("BITBUCKET_TOKEN")
+        .or_else(|_| std::env::var("BITBUCKET_ACCESS_TOKEN"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())?;
+    let (status, body) = crate::providers::process::http_get(url, Some(&token), 12_000).await.ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    serde_json::from_str(&body).ok()
+}
+
+async fn bitbucket(link: &Value) -> Option<Value> {
+    let host = link["host"].as_str()?;
+    if !is_bitbucket_host(host) || !safe_host(host) {
+        return None;
+    }
+    let repo = link["repository"].as_str()?;
+    let (owner, name) = repo.split_once('/')?;
+    if !safe_component(owner) || !safe_component(name) {
+        return None;
+    }
+    let number = link["number"].as_u64().filter(|number| *number > 0)?;
+    let base = format!("https://api.bitbucket.org/2.0/repositories/{repo}/pullrequests/{number}");
+    let pr = bitbucket_get(&base).await?;
+    let statuses = bitbucket_get(&format!("{base}/statuses")).await;
+    let comments = bitbucket_get(&format!("{base}/comments?pagelen=50")).await;
+    normalize_bitbucket_pr(&pr, statuses.as_ref(), comments.as_ref())
+}
+
+async fn azure_devops(link: &Value) -> Option<Value> {
+    let host = link["host"].as_str()?;
+    if !is_azure_devops_host(host) || !safe_host(host) {
+        return None;
+    }
+    let number = link["number"]
+        .as_u64()
+        .filter(|number| *number > 0)?
+        .to_string();
+    let pr = run_json_cli("az", &["repos", "pr", "show", "--id", &number, "--output", "json"], &[]).await?;
+    normalize_azure_devops_pr(&pr)
+}
+
+async fn fetch_pull_request(link: &Value) -> Option<Value> {
+    let host = link["host"].as_str()?;
+    if host == "github.com" {
+        github(link).await
+    } else if is_gitlab_host(host) {
+        gitlab(link).await
+    } else if is_bitbucket_host(host) {
+        bitbucket(link).await
+    } else if is_azure_devops_host(host) {
+        azure_devops(link).await
+    } else {
+        None
+    }
 }
 
 pub(crate) fn queued_wake_is_current(thread: &Value, message: &Value) -> bool {
@@ -338,21 +666,29 @@ pub(crate) fn queued_wake_is_current(thread: &Value, message: &Value) -> bool {
 
 fn candidates(db: &Database) -> Result<Vec<(String, Value)>, String> {
     let conn = db.conn.lock().unwrap();
-    let mut rows=conn.prepare(
-        "SELECT t.thread_id,link.value
-           FROM orchestration_v2_projection_threads t,json_each(t.payload_json,'$.pullRequests') link
-          WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
-            AND json_type(link.value,'$.watch')='object' AND json_extract(link.value,'$.host')='github.com'"
-    ).map_err(|error| error.to_string())?;
+    let mut rows = conn
+        .prepare(
+            "SELECT t.thread_id,link.value
+               FROM orchestration_v2_projection_threads t,json_each(t.payload_json,'$.pullRequests') link
+              WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
+                AND json_type(link.value,'$.watch')='object'",
+        )
+        .map_err(|error| error.to_string())?;
     let rows = rows
         .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))
         .map_err(|error| error.to_string())?;
-    rows.map(|row| {
+    let mut out = Vec::new();
+    for row in rows {
         let (id, raw) = row.map_err(|error| error.to_string())?;
-        let link = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        Ok((id, link))
-    })
-    .collect()
+        let link: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        if link["host"]
+            .as_str()
+            .is_some_and(is_supported_host)
+        {
+            out.push((id, link));
+        }
+    }
+    Ok(out)
 }
 
 fn apply(
@@ -438,7 +774,7 @@ pub(crate) fn start(state: &Arc<AppState>) {
             };
             let targets = candidates(&state.db).unwrap_or_default();
             for (thread, link) in targets {
-                let Some(response) = github(&link).await else {
+                let Some(response) = fetch_pull_request(&link).await else {
                     continue;
                 };
                 let now = crate::threads::now();
@@ -586,5 +922,71 @@ mod tests {
         assert_eq!(rebase.wake, Some(("failed", "Pull request needs rebase")));
         link["watch"] = rebase.watch;
         assert!(read_changes(&link, &behind, now).unwrap().wake.is_none());
+    }
+
+    #[test]
+    fn normalizes_gitlab_bitbucket_and_azure_devops_pull_requests() {
+        let gl = normalize_gitlab_mr(
+            &json!({
+                "state": "opened",
+                "title": "Add widget",
+                "source_branch": "feat/widget",
+                "target_branch": "main",
+                "sha": "gl123",
+                "draft": false,
+                "has_conflicts": false,
+                "detailed_merge_status": "need_rebase",
+                "updated_at": "2026-01-01T10:00:00Z",
+                "head_pipeline": { "status": "failed" },
+                "author": { "username": "alice" }
+            }),
+            Some(&json!([
+                { "id": 10, "system": false, "body": "LGTM", "created_at": "2026-01-01T10:01:00Z", "author": { "username": "bob" } },
+                { "id": 11, "system": true, "body": "assigned", "created_at": "2026-01-01T10:02:00Z", "author": { "username": "bob" } }
+            ])),
+        )
+        .unwrap();
+        assert_eq!(gl["state"], "OPEN");
+        assert_eq!(gl["headRefOid"], "gl123");
+        assert_eq!(gl["mergeStateStatus"], "BEHIND");
+        assert_eq!(gl["statusCheckRollup"][0]["conclusion"], "FAILURE");
+        assert_eq!(gl["comments"].as_array().unwrap().len(), 1);
+
+        let bb = normalize_bitbucket_pr(
+            &json!({
+                "state": "MERGED",
+                "title": "Ship fix",
+                "source": { "branch": { "name": "fix" }, "commit": { "hash": "bb999" } },
+                "destination": { "branch": { "name": "main" } },
+                "updated_on": "2026-01-02T10:00:00Z",
+                "author": { "nickname": "carol" }
+            }),
+            Some(&json!({ "values": [{ "name": "ci", "state": "SUCCESSFUL" }] })),
+            Some(&json!({ "values": [{ "id": 4, "content": { "raw": "Nice" }, "created_on": "2026-01-02T09:00:00Z", "user": { "nickname": "dave" } }] })),
+        )
+        .unwrap();
+        assert_eq!(bb["state"], "MERGED");
+        assert_eq!(bb["statusCheckRollup"][0]["conclusion"], "SUCCESS");
+        assert_eq!(bb["comments"][0]["body"], "Nice");
+
+        let az = normalize_azure_devops_pr(&json!({
+            "status": "active",
+            "title": "ADO change",
+            "sourceRefName": "refs/heads/topic",
+            "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": { "commitId": "az777" },
+            "mergeStatus": "conflicts",
+            "isDraft": false,
+            "creationDate": "2026-01-03T10:00:00Z",
+            "createdBy": { "uniqueName": "eve@example.com" }
+        }))
+        .unwrap();
+        assert_eq!(az["state"], "OPEN");
+        assert_eq!(az["headRefName"], "topic");
+        assert_eq!(az["mergeable"], "CONFLICTING");
+        assert!(is_supported_host("github.com"));
+        assert!(is_supported_host("gitlab.example.com"));
+        assert!(is_supported_host("bitbucket.org"));
+        assert!(is_supported_host("dev.azure.com"));
     }
 }

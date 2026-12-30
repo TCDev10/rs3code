@@ -818,7 +818,7 @@ async fn execute(
                                 } else if block["type"] == "tool_use" && block["name"] == "Bash" {
                                     let id = required(block,"id")?;
                                     let item = json!({"id":id,"command":block["input"]["command"]});
-                                    crate::orchestration_work::record_command(state,thread,&turn.run,&item,false)?;
+                                    crate::orchestration_work::record_command(state,thread,&turn.run,&item,false,None)?;
                                     commands.insert(id.to_owned(),item);
                                 }
                             }
@@ -832,7 +832,7 @@ async fn execute(
                                         .collect::<Vec<_>>().join("\n"));
                                 item["aggregated_output"] = json!(output);
                                 if block["is_error"] == true { item["status"] = json!("failed"); }
-                                crate::orchestration_work::record_command(state,thread,&turn.run,&item,true)?;
+                                crate::orchestration_work::record_command(state,thread,&turn.run,&item,true,None)?;
                             }
                         }
                         Some("result") => {

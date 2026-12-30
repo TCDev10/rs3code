@@ -13,6 +13,8 @@ const STAGE_ORDER: [&str; 5] = ["fetch", "checkout", "submodules", "setup-script
 pub struct TrackedSetup {
     pub snapshot: Value,
     pub cancel: Option<oneshot::Sender<()>>,
+    /// Set when worktreeSetup.cancel stops a launch preparation, which has no setup fiber.
+    pub launch_cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn worktrees_root(state: &AppState) -> PathBuf {
@@ -226,6 +228,9 @@ pub fn cancel_setup(state: &AppState, thread_id: &str) -> bool {
     if let Some(tx) = tracked.cancel.take() {
         let _ = tx.send(());
         true
+    } else if let Some(flag) = tracked.launch_cancelled.as_ref() {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
     } else {
         false
     }
@@ -256,6 +261,147 @@ fn update_stage(snapshot: &mut Value, id: &str, status: &str, detail: Option<&st
         .unwrap_or(0)
         + 1;
     snapshot["sequence"] = json!(seq);
+}
+
+fn bump(snapshot: &mut Value) {
+    let seq = snapshot
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1;
+    snapshot["sequence"] = json!(seq);
+}
+
+/// Records that a launch started preparing its worktree, for subscribeWorktreeSetup.
+pub(crate) fn track_launch_setup(state: &AppState, thread_id: &str, strategy: &Value) {
+    if strategy.get("type").and_then(Value::as_str) != Some("worktree") {
+        return;
+    }
+    let snapshot = json!({
+        "threadId": thread_id,
+        "phase": "running",
+        "startedAt": iso(now_ms()),
+        "endedAt": null,
+        "branch": strategy.get("branch").cloned().unwrap_or(Value::Null),
+        "baseRef": strategy.get("baseRef").and_then(Value::as_str).unwrap_or("HEAD"),
+        "worktreePath": null,
+        "setupScript": null,
+        "stages": STAGE_ORDER.iter().map(|id| empty_stage(id)).collect::<Vec<_>>(),
+        "error": null,
+        "sequence": 1,
+        "attemptId": uuid::Uuid::new_v4().to_string(),
+    });
+    state.git.setups.lock().unwrap().insert(
+        thread_id.to_string(),
+        TrackedSetup {
+            snapshot: snapshot.clone(),
+            cancel: None,
+            launch_cancelled: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            ))),
+        },
+    );
+    publish_setup(state, thread_id, snapshot);
+}
+
+pub(crate) fn launch_setup_cancelled(state: &AppState, thread_id: &str) -> bool {
+    state
+        .git
+        .setups
+        .lock()
+        .unwrap()
+        .get(thread_id)
+        .and_then(|tracked| tracked.launch_cancelled.as_ref())
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+pub(crate) fn track_launch_tail(state: &AppState, thread_id: &str, line: &str) {
+    let mut setups = state.git.setups.lock().unwrap();
+    let Some(tracked) = setups.get_mut(thread_id) else {
+        return;
+    };
+    if tracked.snapshot["phase"] != "running" {
+        return;
+    }
+    if let Some(stages) = tracked
+        .snapshot
+        .get_mut("stages")
+        .and_then(Value::as_array_mut)
+    {
+        for stage in stages {
+            if stage.get("id").and_then(Value::as_str) == Some("setup-script") {
+                let mut tail = stage
+                    .get("tail")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                tail.push(json!(line.chars().take(400).collect::<String>()));
+                if tail.len() > 4 {
+                    tail.drain(..tail.len() - 4);
+                }
+                stage["tail"] = json!(tail);
+            }
+        }
+    }
+    bump(&mut tracked.snapshot);
+    publish_setup(state, thread_id, tracked.snapshot.clone());
+}
+
+pub(crate) fn track_launch_script(state: &AppState, thread_id: &str, script: Value) {
+    let mut setups = state.git.setups.lock().unwrap();
+    let Some(tracked) = setups.get_mut(thread_id) else {
+        return;
+    };
+    if tracked.snapshot["phase"] != "running" {
+        return;
+    }
+    tracked.snapshot["setupScript"] = script;
+    bump(&mut tracked.snapshot);
+    publish_setup(state, thread_id, tracked.snapshot.clone());
+}
+
+pub(crate) fn track_launch_stage(
+    state: &AppState,
+    thread_id: &str,
+    stage: &str,
+    status: &str,
+    detail: Option<&str>,
+) {
+    let mut setups = state.git.setups.lock().unwrap();
+    let Some(tracked) = setups.get_mut(thread_id) else {
+        return;
+    };
+    if tracked.snapshot["phase"] != "running" {
+        return;
+    }
+    update_stage(&mut tracked.snapshot, stage, status, detail);
+    bump(&mut tracked.snapshot);
+    publish_setup(state, thread_id, tracked.snapshot.clone());
+}
+
+pub(crate) fn track_launch_finish(
+    state: &AppState,
+    thread_id: &str,
+    phase: &str,
+    error: Option<&str>,
+    path: Option<&str>,
+) {
+    let mut setups = state.git.setups.lock().unwrap();
+    let Some(tracked) = setups.get_mut(thread_id) else {
+        return;
+    };
+    if tracked.snapshot["phase"] != "running" {
+        return;
+    }
+    tracked.snapshot["phase"] = json!(phase);
+    tracked.snapshot["endedAt"] = json!(iso(now_ms()));
+    tracked.snapshot["error"] = json!(error);
+    if let Some(path) = path {
+        tracked.snapshot["worktreePath"] = json!(path);
+    }
+    tracked.cancel = None;
+    bump(&mut tracked.snapshot);
+    publish_setup(state, thread_id, tracked.snapshot.clone());
 }
 
 /// Starts worktree setup for a newly launched worktree thread.
@@ -306,6 +452,7 @@ pub fn begin_setup_for_launch(state: &Arc<AppState>, thread_id: &str, cwd: &str,
         TrackedSetup {
             snapshot: snapshot.clone(),
             cancel: Some(cancel_tx),
+            launch_cancelled: None,
         },
     );
     publish_setup(state, thread_id, snapshot);

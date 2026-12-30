@@ -13,7 +13,32 @@ pub(crate) struct Turns {
     pub(crate) launch: Mutex<()>,
     pub(crate) checkpoints: Mutex<()>,
     pub(crate) preparations: Mutex<HashMap<String, (String, oneshot::Sender<()>)>>,
+    pub(crate) workspace_holds: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    pub(crate) workspace_failures: Mutex<HashMap<String, String>>,
     inner: Mutex<HashMap<String, ActiveTurn>>,
+}
+
+impl Turns {
+    pub(crate) fn hold_workspace(&self, thread: &str) {
+        self.workspace_failures.lock().unwrap().remove(thread);
+        self.workspace_holds
+            .lock()
+            .unwrap()
+            .entry(thread.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()));
+    }
+
+    pub(crate) fn release_workspace(&self, thread: &str, failure: Option<String>) {
+        if let Some(failure) = failure {
+            self.workspace_failures
+                .lock()
+                .unwrap()
+                .insert(thread.to_owned(), failure);
+        }
+        if let Some(notify) = self.workspace_holds.lock().unwrap().remove(thread) {
+            notify.notify_waiters();
+        }
+    }
 }
 
 struct ActiveTurn {

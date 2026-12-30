@@ -600,7 +600,7 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                                 if let Some(old) = commands.get(key) { command["aggregated_output"] = old["aggregated_output"].clone(); }
                             }
                             if complete { commands.remove(key); } else { commands.insert(key.to_owned(),command.clone()); }
-                            let _ = crate::orchestration_work::record_command(state,thread,run,&command,complete);
+                            let _ = crate::orchestration_work::record_command(state,thread,run,&command,complete,None);
                         }
                     }
                     Some("item/commandExecution/outputDelta") if data["threadId"] == native => {
@@ -610,7 +610,7 @@ async fn drive<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                             output.push_str(data["delta"].as_str().unwrap_or_default());
                             crate::orchestration_work::keep_command_tail(&mut output);
                             command["aggregated_output"] = json!(output);
-                            let _ = crate::orchestration_work::record_command(state,thread,run,command,false);
+                            let _ = crate::orchestration_work::record_command(state,thread,run,command,false,None);
                         }
                     }
                     Some(method) if frame.get("id").is_some() => {

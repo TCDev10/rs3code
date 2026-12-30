@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const SCRIPT_LIMIT: usize = 256 * 1024;
-const COMMAND_TAIL: usize = 48_000;
+const COMMAND_TAIL: usize = 64 * 1024;
 pub(crate) const MAX_COMMAND_SOURCE: usize = 4 * COMMAND_TAIL;
 
 pub(crate) fn keep_command_tail(output: &mut String) {
@@ -86,43 +86,113 @@ fn read_script(root: &Path, path: &Path) -> Result<Value, &'static str> {
     )
 }
 
+struct LiveCommandTail {
+    text: String,
+    finished: bool,
+}
+
+fn live_command_tails() -> &'static std::sync::Mutex<HashMap<(String, String), LiveCommandTail>> {
+    static TAILS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(String, String), LiveCommandTail>>,
+    > = std::sync::OnceLock::new();
+    TAILS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn remember_live_command(thread: &str, item_id: &str, output: Option<&str>, complete: bool) {
+    let mut tails = live_command_tails().lock().unwrap();
+    let key = (thread.to_owned(), item_id.to_owned());
+    if let Some(output) = output {
+        let entry = tails.entry(key.clone()).or_insert(LiveCommandTail {
+            text: String::new(),
+            finished: false,
+        });
+        entry.text = output.to_owned();
+        keep_command_tail(&mut entry.text);
+    }
+    if complete {
+        if let Some(entry) = tails.get_mut(&key) {
+            entry.finished = true;
+        }
+    }
+}
+
+fn live_command_output(thread: &str, item_id: &str) -> Option<String> {
+    live_command_tails()
+        .lock()
+        .unwrap()
+        .get(&(thread.to_owned(), item_id.to_owned()))
+        .map(|tail| tail.text.clone())
+}
+
+fn persisted_source(raw: &str) -> (String, bool) {
+    let total = raw.encode_utf16().count();
+    if total <= MAX_COMMAND_SOURCE {
+        return (raw.to_owned(), false);
+    }
+    let mut units = 0;
+    let mut start = 0;
+    let skip = total - MAX_COMMAND_SOURCE;
+    for (byte, ch) in raw.char_indices() {
+        if units >= skip {
+            start = byte;
+            break;
+        }
+        units += ch.len_utf16();
+        start = byte + ch.len_utf8();
+    }
+    let mut source = raw[start..].to_owned();
+    if let Some(newline) = source.find('\n') {
+        let rest = source[newline + 1..].encode_utf16().count();
+        if rest >= 64 * 1024 {
+            source = source[newline + 1..].to_owned();
+        }
+    }
+    (source, true)
+}
+
 pub(crate) fn output_frame(item: &Value, previous: Option<&Value>) -> Value {
-    let raw = item["output"].as_str().unwrap_or_default();
+    let raw_full = item["output"].as_str().unwrap_or_default();
+    let (raw_owned, source_cut) = persisted_source(raw_full);
+    let raw = raw_owned.as_str();
     let (output, normalized) = crate::orchestration_terminal::normalize(raw);
+    let normalized = normalized || source_cut;
     let running = matches!(
         item["status"].as_str(),
         Some("pending" | "running" | "waiting")
     );
-    let mut start = output.len().saturating_sub(COMMAND_TAIL);
-    while !output.is_char_boundary(start) {
-        start += 1;
-    }
-    let tail = &output[start..];
-    if start == 0 && running {
-        if let Some((previous_text, _)) = previous
-            .and_then(|previous| previous["output"].as_str())
-            .map(crate::orchestration_terminal::normalize)
-        {
-            if let Some(append) = (!previous_text.is_empty())
-                .then(|| tail.strip_prefix(&previous_text))
+    let tail = output.as_str();
+    if running {
+        if let Some(previous_raw) = previous.and_then(|previous| previous["output"].as_str()) {
+            if let Some(append) = (!previous_raw.is_empty())
+                .then(|| raw_full.strip_prefix(previous_raw))
                 .flatten()
-                .filter(|text| text.len() <= 16 * 1024)
+                .filter(|text| text.encode_utf16().count() <= 16 * 1024)
             {
-                return json!({"kind":"append", "text":append, "truncated":false, "running":true});
+                return json!({"kind":"append", "text":append, "truncated":normalized, "running":true});
             }
         }
     }
-    json!({"kind":"replace", "text":tail, "truncated":normalized || start > 0, "running":running})
+    json!({"kind":"replace", "text":tail, "truncated":normalized, "running":running})
 }
 
 pub(crate) fn output(state: &AppState, input: &Value) -> Result<Value, String> {
     let thread = required(input, "threadId")?;
     let item = required(input, "itemId")?;
-    state
+    let mut stored = state
         .db
         .turn_item(thread, item)?
         .filter(|item| item["type"] == "command_execution")
-        .ok_or_else(|| "No such command.".to_owned())
+        .ok_or_else(|| "No such command.".to_owned())?;
+    let running = matches!(
+        stored["status"].as_str(),
+        Some("pending" | "running" | "waiting")
+    );
+    if let Some(live) = live_command_output(thread, item) {
+        if running || stored.get("output").is_none() || stored["output"].is_null() {
+            stored["output"] = json!(live);
+        }
+    }
+    Ok(stored)
 }
 
 pub(crate) fn record_command(
@@ -131,10 +201,18 @@ pub(crate) fn record_command(
     run: &str,
     item: &Value,
     complete: bool,
+    driver: Option<&str>,
 ) -> Result<(), String> {
     let native = required(item, "id")?;
     let time = crate::threads::now();
-    let item_id = format!("turn-item:rs3:{run}:{native}");
+    let item_id = match driver {
+        Some(driver) => format!(
+            "turn-item:provider:{}:native-item:{}",
+            crate::threads::encode_uri_component(driver),
+            crate::threads::encode_uri_component(native),
+        ),
+        None => format!("turn-item:rs3:{run}:{native}"),
+    };
     let status = if !complete {
         "running"
     } else if item["status"] == "failed" {
@@ -176,6 +254,12 @@ pub(crate) fn record_command(
             keep_command_tail(&mut output);
             row["output"] = json!(output);
         }
+        remember_live_command(
+            thread,
+            &item_id,
+            item["aggregated_output"].as_str(),
+            complete,
+        );
         if let Some(code) = item["exit_code"].as_i64() {
             row["exitCode"] = json!(code);
         }
@@ -227,7 +311,13 @@ pub(crate) fn subscribe_command_output(
             return;
         }
     };
-    let frame = crate::orchestration_work::output_frame(&item, None);
+    let snapshot_only = payload["itemId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("turn-item:provider:"));
+    let mut frame = crate::orchestration_work::output_frame(&item, None);
+    if snapshot_only && frame["kind"] == "append" {
+        frame = crate::orchestration_work::output_frame(&item, None);
+    }
     let running = frame["running"] == true;
     if tx.send(chunk(&id, vec![frame])).is_err() {
         return;
@@ -269,7 +359,10 @@ pub(crate) fn subscribe_command_output(
                 if item == previous {
                     continue;
                 }
-                let frame = crate::orchestration_work::output_frame(&item, Some(&previous));
+                let mut frame = crate::orchestration_work::output_frame(&item, Some(&previous));
+                if snapshot_only && frame["kind"] == "append" {
+                    frame = crate::orchestration_work::output_frame(&item, None);
+                }
                 let running = frame["running"] == true;
                 if tx.send(chunk(&request, vec![frame])).is_err() {
                     break;

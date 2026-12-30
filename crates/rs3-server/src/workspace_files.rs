@@ -1139,7 +1139,7 @@ fn scratch_root(state: &AppState) -> PathBuf {
     state.t3_home.join("scratch")
 }
 
-fn is_scratch_project(state: &AppState, project_id: &str) -> bool {
+pub(crate) fn is_scratch_project(state: &AppState, project_id: &str) -> bool {
     state
         .db
         .project_root(project_id)
@@ -1168,12 +1168,51 @@ fn ensure_scratch(state: &AppState) -> Result<String, String> {
     Ok(new_id)
 }
 
+fn fold_scratch_letter(c: char) -> String {
+    match c {
+        'Ŀ' => "L".into(),
+        'ŀ' => "l".into(),
+        'ŉ' => "n".into(),
+        'Đ' | 'Ð' => "D".into(),
+        'đ' | 'ð' => "d".into(),
+        'ß' => "ss".into(),
+        'ẞ' => "SS".into(),
+        'Ł' => "L".into(),
+        'ł' => "l".into(),
+        'Ø' => "O".into(),
+        'ø' => "o".into(),
+        'Æ' => "AE".into(),
+        'æ' => "ae".into(),
+        'Œ' => "OE".into(),
+        'œ' => "oe".into(),
+        'Þ' => "TH".into(),
+        'þ' => "th".into(),
+        'Ħ' => "H".into(),
+        'ħ' => "h".into(),
+        'ı' => "i".into(),
+        'ĸ' => "q".into(),
+        'Ŋ' => "N".into(),
+        'ŋ' => "n".into(),
+        'Ŧ' => "T".into(),
+        'ŧ' => "t".into(),
+        _ => c.to_string(),
+    }
+}
+
 fn folder_words(text: &str) -> String {
-    let words: Vec<String> = text
+    use unicode_normalization::UnicodeNormalization;
+    // Scratch folder names fold Latin accents, as the TS managed folders do.
+    let folded: String = text.chars().map(fold_scratch_letter).collect();
+    let folded: String = folded
+        .nfkd()
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .collect();
+    let words: Vec<String> = folded
+        .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .take(5)
-        .map(|w| w.to_ascii_lowercase())
+        .map(str::to_owned)
         .collect();
     let joined = words.join("-");
     joined
@@ -1184,7 +1223,11 @@ fn folder_words(text: &str) -> String {
         .to_string()
 }
 
-fn claim_scratch_folder(state: &AppState, thread_id: &str, title: &str) -> Result<String, String> {
+pub(crate) fn claim_scratch_folder(
+    state: &AppState,
+    thread_id: &str,
+    title: &str,
+) -> Result<String, String> {
     let root = scratch_root(state);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let date = iso(now_ms()).chars().take(10).collect::<String>();
@@ -2576,4 +2619,14 @@ mod tests {
         assert!(task_root.join("app").join("README.md").is_file());
         let _ = fs::remove_dir_all(home);
     }
+}
+
+/// Folders a project works in besides its own, as the TS task-folder plan reads them.
+pub(crate) fn project_folders_for_launch(root: &Path, tracked: &[Value]) -> Vec<Value> {
+    merge_folders(discovered_folders(root), tracked)
+}
+
+pub(crate) fn project_has_worktree_layout(root: &Path) -> bool {
+    let (create, remove) = worktree_layout(root);
+    create.is_some() || remove.is_some()
 }
