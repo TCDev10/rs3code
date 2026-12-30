@@ -628,6 +628,14 @@ fn metadata(thread: &mut Value, cmd: &Value, now: &Value) -> Result<(), String> 
     ] {
         copy_field(thread, cmd, field);
     }
+    if let Some(mode_val) = cmd.get("mode") {
+        match mode_val.as_str() {
+            Some("chat" | "code") => {
+                thread["mode"] = mode_val.clone();
+            }
+            _ => return Err("Thread mode must be 'chat' or 'code'".into()),
+        }
+    }
     if cmd.get("title").is_some() {
         thread["titleRenamed"] = json!(true);
     }
@@ -1622,6 +1630,24 @@ impl Database {
             )
         });
         let sequence = if thread != original {
+            if kind == "thread.metadata.update" && original["mode"] != thread["mode"] {
+                let active_turn: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM orchestration_v2_projection_runs
+                            WHERE thread_id = ?1
+                              AND status IN ('starting', 'running', 'waiting')
+                        )",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if active_turn {
+                    return Err(
+                        "Stop the active turn before switching between Chat and Code mode.".into(),
+                    );
+                }
+            }
             if kind == "thread.metadata.update"
                 && original["worktreePath"] != thread["worktreePath"]
                 && cmd.get("expectedWorktreePath").is_none()

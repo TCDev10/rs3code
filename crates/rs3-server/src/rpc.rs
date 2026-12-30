@@ -844,6 +844,38 @@ fn handle_request(
                 let _ = tx.send(failure(&id, e));
             }
         },
+        "memories.list" => match crate::memories::list(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "memories.create" => match crate::memories::create(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "memories.update" => match crate::memories::update(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "memories.delete" => match crate::memories::delete(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
         "secrets.storePasted" => {
             let thread_id = payload["threadId"].as_str().unwrap_or_default().trim();
             let value = payload["value"].as_str().unwrap_or_default().trim();

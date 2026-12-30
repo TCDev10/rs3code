@@ -42,6 +42,7 @@ mod local_synthesis;
 mod maintenance;
 mod mcp_gateway;
 mod mcp_oauth;
+mod memories;
 mod orchestration;
 mod orchestration_attachments;
 mod orchestration_checkpoints;
