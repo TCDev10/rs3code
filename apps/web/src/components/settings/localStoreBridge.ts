@@ -1,8 +1,10 @@
 import type { ChatProjectItem } from "./ChatProjectsSection";
 import type { MemoryItem } from "./MemoriesSettingsSection";
+import type { ManagedSkillEntry } from "./SkillManagerSection";
 
 const MEMORIES_STORAGE_KEY = "rs3code.memories.v1";
 const CHAT_PROJECTS_STORAGE_KEY = "rs3code.chatProjects.v1";
+const SKILLS_STORAGE_KEY = "rs3code.skills.v1";
 
 function readJsonArray<T>(key: string): ReadonlyArray<T> {
   if (typeof window === "undefined") return [];
@@ -147,5 +149,29 @@ export const localChatProjectsClient = {
     const next = current.filter((item) => item.id !== input.id);
     writeJsonArray(CHAT_PROJECTS_STORAGE_KEY, next);
     return { deleted: next.length < current.length };
+  },
+};
+
+export const localSkillsStore = {
+  list(): ReadonlyArray<ManagedSkillEntry> {
+    return readJsonArray<ManagedSkillEntry>(SKILLS_STORAGE_KEY);
+  },
+  toggle(id: string, enabled: boolean): ReadonlyArray<ManagedSkillEntry> {
+    const next = readJsonArray<ManagedSkillEntry>(SKILLS_STORAGE_KEY).map((skill) =>
+      skill.id === id ? { ...skill, enabled } : skill,
+    );
+    writeJsonArray(SKILLS_STORAGE_KEY, next);
+    return next;
+  },
+  install(name: string, source: string): ReadonlyArray<ManagedSkillEntry> {
+    const entry: ManagedSkillEntry = { id: newId("skill"), name, source, enabled: true };
+    const next = [entry, ...readJsonArray<ManagedSkillEntry>(SKILLS_STORAGE_KEY)];
+    writeJsonArray(SKILLS_STORAGE_KEY, next);
+    return next;
+  },
+  remove(id: string): ReadonlyArray<ManagedSkillEntry> {
+    const next = readJsonArray<ManagedSkillEntry>(SKILLS_STORAGE_KEY).filter((s) => s.id !== id);
+    writeJsonArray(SKILLS_STORAGE_KEY, next);
+    return next;
   },
 };

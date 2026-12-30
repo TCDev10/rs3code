@@ -73,7 +73,8 @@ import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ChatProjectsSection } from "./ChatProjectsSection";
 import { MemoriesSettingsSection } from "./MemoriesSettingsSection";
-import { localChatProjectsClient, localMemoriesClient } from "./localStoreBridge";
+import { SkillManagerSection, type ManagedSkillEntry } from "./SkillManagerSection";
+import { localChatProjectsClient, localMemoriesClient, localSkillsStore } from "./localStoreBridge";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
 import { SnoozePresetsRow, sameSnoozePresets } from "./SnoozePresetsSettings";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
@@ -1598,7 +1599,25 @@ export function ChatSettingsPanel() {
           deleteProject={localChatProjectsClient.deleteProject}
         />
       </SettingsSection>
+
+      <SettingsSection id="skills-manager" title={gt`Skills`}>
+        <LocalSkillManagerRow />
+      </SettingsSection>
     </SettingsPageContainer>
+  );
+}
+
+function LocalSkillManagerRow() {
+  const [skills, setSkills] = useState<ReadonlyArray<ManagedSkillEntry>>(() =>
+    localSkillsStore.list(),
+  );
+  return (
+    <SkillManagerSection
+      skills={skills}
+      onToggle={(id, enabled) => setSkills(localSkillsStore.toggle(id, enabled))}
+      onInstall={(name, source) => setSkills(localSkillsStore.install(name, source))}
+      onRemove={(id) => setSkills(localSkillsStore.remove(id))}
+    />
   );
 }
 
