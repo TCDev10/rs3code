@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
-pub(super) fn manifest() -> Arc<Value> {
+pub(crate) fn manifest() -> Arc<Value> {
     static BUNDLED: LazyLock<Arc<Value>> = LazyLock::new(|| {
         Arc::new(
             serde_json::from_str(include_str!(

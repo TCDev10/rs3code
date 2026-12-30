@@ -32,18 +32,224 @@ fn model_option<'a>(selection: &'a Value, id: &str) -> Option<&'a Value> {
         .and_then(|option| option.get("value"))
 }
 
-pub(crate) fn compile_claude_model_selection(selection: &Value) -> CompiledClaudeModelSelection {
-    let api_model_id = selection["model"].as_str().unwrap_or("default").to_owned();
-    let effort = model_option(selection, "effort")
+fn string_option(selection: &Value, id: &str) -> Option<String> {
+    model_option(selection, id)
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty() && CLAUDE_EFFORT_LEVELS.contains(value))
-        .map(str::to_owned);
-    let always_thinking_enabled = model_option(selection, "thinking").and_then(Value::as_bool);
-    let fast_mode = model_option(selection, "fastMode").and_then(Value::as_bool);
-    let ultracode = model_option(selection, "ultracode").and_then(Value::as_bool);
-    let pinned_alias = CLAUDE_CODE_MODEL_ALIASES
-        .contains(&api_model_id.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn bool_option(selection: &Value, id: &str) -> Option<bool> {
+    model_option(selection, id).and_then(Value::as_bool)
+}
+
+struct ClaudeCatalogEntry<'a> {
+    slug: &'a str,
+    profile: Option<&'a Value>,
+}
+
+fn resolve_claude_catalog_entry<'a>(
+    manifest: &'a Value,
+    slug_or_alias: &str,
+) -> Option<ClaudeCatalogEntry<'a>> {
+    let trimmed = slug_or_alias.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let catalog = &manifest["providers"]["claudeAgent"];
+    let models = catalog["models"].as_array()?;
+    let model = models
+        .iter()
+        .find(|entry| entry["slug"].as_str() == Some(trimmed))
+        .or_else(|| {
+            models.iter().find(|entry| {
+                entry["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+            })
+        })?;
+    let slug = model["slug"].as_str()?;
+    let profile = model["profile"]
+        .as_str()
+        .and_then(|name| catalog["profiles"].get(name));
+    Some(ClaudeCatalogEntry { slug, profile })
+}
+
+fn with_ultracode_toggle(descriptors: &[Value]) -> Vec<Value> {
+    let Some(effort_index) = descriptors.iter().position(|descriptor| {
+        descriptor["id"].as_str() == Some("effort")
+            && descriptor["type"].as_str() == Some("select")
+            && descriptor["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|option| option["id"].as_str() == Some("ultracode"))
+    }) else {
+        return descriptors.to_vec();
+    };
+    let mut effort = descriptors[effort_index].clone();
+    let options = effort["options"].as_array().cloned().unwrap_or_default();
+    let default_id = effort["currentValue"].as_str().or_else(|| {
+        options
+            .iter()
+            .find(|option| option["isDefault"] == true)
+            .and_then(|option| option["id"].as_str())
+    });
+    let ultracode_by_default = default_id == Some("ultracode");
+    let has_xhigh = options
+        .iter()
+        .any(|option| option["id"].as_str() == Some("xhigh"));
+    let mut next_options = Vec::with_capacity(options.len());
+    for option in &options {
+        let mut copy = option.clone();
+        let is_default = copy
+            .as_object_mut()
+            .and_then(|map| map.remove("isDefault"))
+            .and_then(|value| value.as_bool())
+            == Some(true);
+        match copy["id"].as_str() {
+            Some("ultracode") if !has_xhigh => {
+                let mut xhigh = json!({"id": "xhigh", "label": "Extra High"});
+                if is_default {
+                    xhigh["isDefault"] = json!(true);
+                }
+                next_options.push(xhigh);
+            }
+            Some("ultracode") => {}
+            Some("xhigh") if ultracode_by_default => {
+                copy["isDefault"] = json!(true);
+                next_options.push(copy);
+            }
+            _ => {
+                if is_default && !ultracode_by_default {
+                    copy["isDefault"] = json!(true);
+                }
+                next_options.push(copy);
+            }
+        }
+    }
+    if effort["currentValue"].as_str() == Some("ultracode") {
+        effort["currentValue"] = json!("xhigh");
+    }
+    effort["options"] = Value::Array(next_options);
+    let mut ultracode_descriptor = json!({
+        "id": "ultracode",
+        "label": "Ultracode",
+        "type": "boolean",
+    });
+    if ultracode_by_default {
+        ultracode_descriptor["currentValue"] = json!(true);
+    }
+    let mut result = descriptors.to_vec();
+    result.splice(effort_index..=effort_index, [effort, ultracode_descriptor]);
+    result
+}
+
+fn descriptor_current_select_value<'a>(
+    descriptor: &'a Value,
+    selected: Option<&'a str>,
+) -> Option<&'a str> {
+    let options = descriptor["options"].as_array()?;
+    if let Some(value) = selected {
+        if options
+            .iter()
+            .any(|option| option["id"].as_str() == Some(value))
+        {
+            return Some(value);
+        }
+    }
+    descriptor["currentValue"].as_str().or_else(|| {
+        options
+            .iter()
+            .find(|option| option["isDefault"] == true)
+            .and_then(|option| option["id"].as_str())
+    })
+}
+
+pub(crate) fn compile_claude_model_selection(selection: &Value) -> CompiledClaudeModelSelection {
+    let raw_model = selection["model"].as_str().unwrap_or("default");
+    let manifest = crate::providers::bundled_manifest();
+    let entry = resolve_claude_catalog_entry(&manifest, raw_model);
+    let raw_descriptors = entry
+        .as_ref()
+        .and_then(|entry| entry.profile)
+        .and_then(|profile| profile["capabilities"]["optionDescriptors"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let descriptors = with_ultracode_toggle(raw_descriptors);
+    let supports_boolean = |id: &str| {
+        descriptors
+            .iter()
+            .any(|descriptor| descriptor["type"] == "boolean" && descriptor["id"] == id)
+    };
+    let raw_effort = string_option(selection, "effort");
+    let resolved_effort = if entry.is_some() {
+        descriptors
+            .iter()
+            .find(|descriptor| descriptor["id"] == "effort" && descriptor["type"] == "select")
+            .and_then(|descriptor| {
+                descriptor_current_select_value(descriptor, raw_effort.as_deref())
+            })
+            .map(str::to_owned)
+    } else {
+        raw_effort.filter(|value| CLAUDE_EFFORT_LEVELS.contains(&value.as_str()))
+    };
+    let effort = resolved_effort.and_then(|effort_value| {
+        let effort_map = entry
+            .as_ref()
+            .and_then(|entry| entry.profile)
+            .and_then(|profile| profile["adapter"]["claudeCode"]["effortMap"].as_object());
+        if let Some(mapped) = effort_map.and_then(|map| map.get(&effort_value)) {
+            mapped.as_str().map(str::to_owned)
+        } else {
+            Some(effort_value)
+        }
+    });
+    let fast_mode =
+        supports_boolean("fastMode").then(|| bool_option(selection, "fastMode").unwrap_or(false));
+    let always_thinking_enabled = if entry.is_none() || supports_boolean("thinking") {
+        bool_option(selection, "thinking")
+    } else {
+        None
+    };
+    let ultracode = descriptors
+        .iter()
+        .find(|descriptor| descriptor["id"] == "ultracode" && descriptor["type"] == "boolean")
+        .and_then(|descriptor| {
+            bool_option(selection, "ultracode").or_else(|| descriptor["currentValue"].as_bool())
+        });
+    let base_slug = entry.as_ref().map_or(raw_model, |entry| entry.slug);
+    let mut api_model_id = base_slug.to_owned();
+    if let Some(model_suffixes) = entry
+        .as_ref()
+        .and_then(|entry| entry.profile)
+        .and_then(|profile| profile["adapter"]["claudeCode"]["modelSuffixes"].as_object())
+    {
+        for (option_id, suffixes) in model_suffixes {
+            let selected = string_option(selection, option_id);
+            let value = descriptors
+                .iter()
+                .find(|descriptor| descriptor["id"] == option_id.as_str())
+                .and_then(|descriptor| {
+                    descriptor_current_select_value(descriptor, selected.as_deref())
+                });
+            if let Some(suffix) = value
+                .and_then(|value| suffixes.get(value))
+                .and_then(Value::as_str)
+                .filter(|suffix| !suffix.is_empty())
+            {
+                api_model_id = format!("{base_slug}{suffix}");
+                break;
+            }
+        }
+    }
+    let resolved_slug = entry.as_ref().map_or(raw_model, |entry| entry.slug);
+    let pinned_alias = (CLAUDE_CODE_MODEL_ALIASES.contains(&api_model_id.as_str())
+        && resolved_slug == api_model_id)
         .then(|| api_model_id.clone());
     let mut settings = serde_json::Map::new();
     if let Some(value) = always_thinking_enabled {
@@ -861,7 +1067,7 @@ mod tests {
         assert_eq!(base.api_model_id, "claude-sonnet-4-5");
         assert_eq!(base.effort.as_deref(), Some("high"));
         assert_eq!(base.always_thinking_enabled, Some(true));
-        assert_eq!(base.fast_mode, Some(false));
+        assert_eq!(base.fast_mode, None);
         assert_eq!(base.pinned_alias, None);
 
         let flag_change = compile_claude_model_selection(&json!({
@@ -876,6 +1082,23 @@ mod tests {
         assert!(can_apply_claude_selection_live(&base, &flag_change));
         assert_eq!(
             claude_live_selection_flag_settings(&flag_change),
+            json!({"effortLevel": "max", "fastMode": null, "ultracode": null})
+        );
+
+        let opus_base = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "options": [{"id": "effort", "value": "medium"}, {"id": "fastMode", "value": false}]
+        }));
+        let opus_fast = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "options": [{"id": "effort", "value": "max"}, {"id": "fastMode", "value": true}]
+        }));
+        assert_eq!(opus_base.fast_mode, Some(false));
+        assert!(can_apply_claude_selection_live(&opus_base, &opus_fast));
+        assert_eq!(
+            claude_live_selection_flag_settings(&opus_fast),
             json!({"effortLevel": "max", "fastMode": true, "ultracode": null})
         );
 
@@ -901,8 +1124,81 @@ mod tests {
             "model": "opus",
             "options": [{"id": "thinking", "value": true}]
         }));
-        assert_eq!(aliased.pinned_alias.as_deref(), Some("opus"));
-        assert!(!can_apply_claude_selection_live(&base, &aliased));
+        // Built-in alias routes through the catalog to claude-opus-5-5 and is not pinned.
+        assert_eq!(aliased.api_model_id, "claude-opus-5-5");
+        assert_eq!(aliased.pinned_alias, None);
+        assert_eq!(aliased.effort.as_deref(), Some("medium"));
+        assert_eq!(aliased.fast_mode, Some(false));
+        assert_eq!(aliased.always_thinking_enabled, None);
+    }
+
+    #[test]
+    fn compile_uses_bundled_claude_catalog_rules() {
+        // claude-opus-4-6 defaults to 1m context window suffix and supports fastMode, not thinking.
+        let opus_46 = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-4-6",
+            "options": [{"id": "thinking", "value": true}]
+        }));
+        assert_eq!(opus_46.api_model_id, "claude-opus-4-6[1m]");
+        assert_eq!(opus_46.effort.as_deref(), Some("high"));
+        assert_eq!(opus_46.fast_mode, Some(false));
+        assert_eq!(opus_46.always_thinking_enabled, None);
+        assert_eq!(opus_46.ultracode, None);
+
+        // Explicit 200k omits the [1m] suffix.
+        let opus_46_200k = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-4-6",
+            "options": [{"id": "contextWindow", "value": "200k"}]
+        }));
+        assert_eq!(opus_46_200k.api_model_id, "claude-opus-4-6");
+
+        // claude-opus-4-7 maps xhigh -> max via effortMap.
+        let opus_47 = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-4-7",
+            "options": [{"id": "effort", "value": "xhigh"}]
+        }));
+        assert_eq!(opus_47.effort.as_deref(), Some("max"));
+
+        // claude-sonnet-4-6 maps max -> high via effortMap.
+        let sonnet_46 = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-4-6",
+            "options": [{"id": "effort", "value": "max"}]
+        }));
+        assert_eq!(sonnet_46.effort.as_deref(), Some("high"));
+        assert_eq!(sonnet_46.api_model_id, "claude-sonnet-4-6");
+
+        // claude-haiku-4-5 supports thinking, not effort/fastMode/ultracode.
+        let haiku_45 = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-haiku-4-5",
+            "options": [
+                {"id": "thinking", "value": false},
+                {"id": "effort", "value": "high"},
+                {"id": "fastMode", "value": true},
+                {"id": "ultracode", "value": true}
+            ]
+        }));
+        assert_eq!(haiku_45.always_thinking_enabled, Some(false));
+        assert_eq!(haiku_45.effort, None);
+        assert_eq!(haiku_45.fast_mode, None);
+        assert_eq!(haiku_45.ultracode, None);
+
+        // ultrathink maps to null effort in catalog effortMap.
+        let ultrathink = compile_claude_model_selection(&json!({
+            "instanceId": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "options": [
+                {"id": "effort", "value": "ultrathink"},
+                {"id": "ultracode", "value": true}
+            ]
+        }));
+        assert_eq!(ultrathink.effort, None);
+        assert_eq!(ultrathink.ultracode, Some(true));
+        assert_eq!(ultrathink.fast_mode, Some(false));
     }
 
     #[test]

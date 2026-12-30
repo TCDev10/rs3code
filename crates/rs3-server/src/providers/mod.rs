@@ -14,6 +14,7 @@ pub(crate) mod process;
 mod projection;
 mod turn;
 pub(crate) use cursor::rewind_cursor;
+pub(crate) use installation::manifest as bundled_manifest;
 pub(crate) use opencode::rewind_opencode;
 pub(crate) use probe::cursor_api_key;
 pub(crate) use turn::rewind_pi;
