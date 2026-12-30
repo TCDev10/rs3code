@@ -2090,7 +2090,6 @@ function ScheduledTaskEditorForm({
                   models={activeEntry.models}
                   model={activeModel}
                   modelOptions={activeSelection.options ?? []}
-                  allowPromptInjectedEffort={false}
                   includePlanAgent={selectsPlanAgent(activeSelection.options)}
                   disabled={saving || !connected}
                   triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}

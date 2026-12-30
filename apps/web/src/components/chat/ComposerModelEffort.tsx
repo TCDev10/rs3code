@@ -12,6 +12,7 @@ import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide
 import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
+import { isElectron } from "~/env";
 import { cn } from "~/lib/utils";
 import {
   Menu,
@@ -30,7 +31,6 @@ import { DockedPickerContext } from "./ProviderModelPicker";
 import {
   getTraitsSectionVisibility,
   type TraitsSelectionInput,
-  ULTRATHINK_IN_BODY_NOTE,
   useTraitsSelection,
 } from "./TraitsPicker";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -96,12 +96,9 @@ export function describeComposerEffort(
     traits.instanceId && traits.model
       ? { instanceId: traits.instanceId, model: traits.model, options: traits.modelOptions ?? [] }
       : null;
-  const primary = visibility.primarySelectDescriptor;
   const display = buildTraitsTriggerDisplay(
     {
       descriptors: visibility.descriptors,
-      primarySelectDescriptorId: primary?.id ?? null,
-      ultrathinkPromptControlled: visibility.ultrathinkPromptControlled,
       modelSelection,
       reportedModelSelection: traits.reportedModelSelection,
     },
@@ -111,14 +108,11 @@ export function describeComposerEffort(
   const reasoning =
     columnControls(visibility.selectDescriptors, visibility.booleanDescriptors).effort
       ?.descriptor ?? null;
-  const ultrathink = visibility.ultrathinkPromptControlled && reasoning === primary;
   const glyph =
     reasoning?.type === "select"
       ? resolveEffortGlyph(
           reasoning,
-          ultrathink
-            ? "ultrathink"
-            : getDescriptorStringValue(reasoning, modelSelection, traits.reportedModelSelection),
+          getDescriptorStringValue(reasoning, modelSelection, traits.reportedModelSelection),
         )
       : null;
   // Workflow levels such as Ultracode always show their name; the setting names every level.
@@ -130,13 +124,11 @@ export function describeComposerEffort(
         ? reasoning.currentValue === true
           ? resolve(msg`${{ option: reasoning.label }} On`)
           : resolve(msg`${{ option: reasoning.label }} Off`)
-        : ultrathink
-          ? "Ultrathink"
-          : (getProviderOptionCurrentLabel(
-              reasoning,
-              modelSelection,
-              traits.reportedModelSelection,
-            ) ?? (reasoning.id === "thinking" ? reasoning.label : null));
+        : (getProviderOptionCurrentLabel(
+            reasoning,
+            modelSelection,
+            traits.reportedModelSelection,
+          ) ?? (reasoning.id === "thinking" ? reasoning.label : null));
   const fast = display.speedLabel === "Fast" || display.speedLabel === "Ultrafast";
   // Agent options such as modes live in the picker; the trigger adds only the context window.
   const contextWindow =
@@ -196,7 +188,6 @@ function ColumnRow(props: {
   /** The column's one tab stop: the selected level, else the first when none shows as selected. */
   tabStop: boolean;
   isDefault?: boolean | undefined;
-  disabled?: boolean;
   onPick: () => void;
 }) {
   const gt = useGT();
@@ -204,7 +195,6 @@ function ColumnRow(props: {
     type: "button",
     role: "radio",
     "aria-checked": props.selected,
-    disabled: props.disabled,
     "data-effort-row": true,
     // Focus lands on a level after a model pick, and a typed letter finds one by its label.
     "data-effort-level": props.label,
@@ -292,12 +282,9 @@ function EffortLevels(props: { traits: TraitsSelectionInput }) {
     );
   }
   if (!effort && others.length === 0) return <NoEffortRow />;
-  // Ultrathink in the prompt locks the levels; the first option then holds the tab stop.
-  const locked =
-    effort?.descriptor.id === traits.primarySelectDescriptor?.id && traits.ultrathinkInBodyText;
   return (
     <>
-      {effort ? <EffortRows control={effort} traits={traits} locked={locked} /> : null}
+      {effort ? <EffortRows control={effort} traits={traits} /> : null}
       {others.length > 0 ? (
         <div
           className={cn("flex flex-col gap-0.5", effort && "mt-1 border-t border-border/70 pt-1")}
@@ -308,14 +295,14 @@ function EffortLevels(props: { traits: TraitsSelectionInput }) {
                 key={control.descriptor.id}
                 descriptor={control.descriptor}
                 traits={traits}
-                tabStop={(!effort || locked) && index === 0}
+                tabStop={!effort && index === 0}
               />
             ) : (
               <OptionMenuRow
                 key={control.descriptor.id}
                 descriptor={control.descriptor}
                 traits={traits}
-                tabStop={(!effort || locked) && index === 0}
+                tabStop={!effort && index === 0}
               />
             ),
           )}
@@ -325,11 +312,95 @@ function EffortLevels(props: { traits: TraitsSelectionInput }) {
   );
 }
 
+/**
+ * Desktop: the reasoning levels as a stepped slider. Each stop is one level; the level names sit
+ * under the track and can be clicked. Arrow keys, Home and End move between stops.
+ */
+function EffortSlider(props: {
+  descriptor: SelectDescriptor;
+  choices: ReturnType<typeof selectableProviderOptionChoices>;
+  value: string;
+  onPick: (id: string) => void;
+}) {
+  const { choices, value } = props;
+  const found = choices.findIndex((option) => option.id === value);
+  const index =
+    found >= 0
+      ? found
+      : Math.max(
+          0,
+          choices.findIndex((option) => option.isDefault),
+        );
+  const last = choices.length - 1;
+  const pick = (next: number) => {
+    const clamped = Math.min(last, Math.max(0, next));
+    const option = choices[clamped];
+    if (option && option.id !== value) props.onPick(option.id);
+  };
+  const percent = last > 0 ? (index / last) * 100 : 0;
+  return (
+    <div className="flex flex-col gap-1.5 px-2 pt-1 pb-1.5" data-effort-slider>
+      <div className="flex items-center justify-end text-xs">
+        <span className="font-medium">{choices[index]?.label}</span>
+      </div>
+      <div className="relative mx-1.5 h-5">
+        <div className="absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-foreground/10" />
+        <div
+          className="absolute top-1/2 left-0 h-1 -translate-y-1/2 rounded-full bg-primary"
+          style={{ width: `${percent}%` }}
+        />
+        {choices.map((option, i) => (
+          <span
+            key={option.id}
+            aria-hidden="true"
+            className={cn(
+              "absolute top-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full",
+              i <= index ? "bg-primary" : "bg-foreground/30",
+            )}
+            style={{ left: `${last > 0 ? (i / last) * 100 : 0}%` }}
+          />
+        ))}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-border bg-background shadow"
+          style={{ left: `${percent}%` }}
+        />
+        <input
+          type="range"
+          data-effort-row
+          min={0}
+          max={last}
+          step={1}
+          value={index}
+          aria-label={props.descriptor.label}
+          aria-valuetext={choices[index]?.label}
+          className="absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0"
+          onChange={(event) => pick(Number(event.currentTarget.value))}
+          onKeyDown={(event) => {
+            const moves: Record<string, number> = {
+              ArrowLeft: index - 1,
+              ArrowDown: index - 1,
+              ArrowRight: index + 1,
+              ArrowUp: index + 1,
+              Home: 0,
+              End: last,
+            };
+            const next = moves[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            event.stopPropagation();
+            pick(next);
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 type TraitsSelection = ReturnType<typeof useTraitsSelection>;
 
-function EffortRows(props: { control: ColumnControl; traits: TraitsSelection; locked: boolean }) {
+function EffortRows(props: { control: ColumnControl; traits: TraitsSelection }) {
   const gt = useGT();
-  const messages = useMessages();
   const { control, traits } = props;
   const { descriptor } = control;
   if (control.kind === "boolean") {
@@ -349,18 +420,22 @@ function EffortRows(props: { control: ColumnControl; traits: TraitsSelection; lo
       </div>
     );
   }
-  const { locked } = props;
   const value = traits.selectValue(control.descriptor);
   const choices = selectableProviderOptionChoices(control.descriptor);
-  // An "Ultrathink:" prefix selects a level the column does not offer.
+  // A legacy Ultrathink selection is a level the column does not offer.
   const shown = choices.some((option) => option.id === value);
+  if (isElectron && choices.length > 1) {
+    return (
+      <EffortSlider
+        descriptor={control.descriptor}
+        choices={choices}
+        value={value}
+        onPick={(id) => traits.changeSelect(control.descriptor, id)}
+      />
+    );
+  }
   return (
     <div role="radiogroup" aria-label={descriptor.label} className="flex flex-col gap-0.5">
-      {locked ? (
-        <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">
-          {messages(ULTRATHINK_IN_BODY_NOTE)}
-        </div>
-      ) : null}
       {choices.map((option, index) => (
         <ColumnRow
           key={option.id}
@@ -369,7 +444,6 @@ function EffortRows(props: { control: ColumnControl; traits: TraitsSelection; lo
           tabStop={shown ? option.id === value : index === 0}
           description={option.description}
           isDefault={option.isDefault}
-          disabled={locked}
           onPick={() => traits.changeSelect(control.descriptor, option.id)}
         />
       ))}

@@ -450,6 +450,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             ref={revealRef}
             hidden={!expanded}
             className={cn("px-3 pb-3", !ctx.findActive && "max-h-96 overflow-auto")}
+            data-user-message-body="true"
             data-thread-find-text="true"
           >
             <UserMessageBody text={text} skills={ctx.skills} markdownCwd={ctx.markdownCwd} />
@@ -505,7 +506,7 @@ export function useScheduledTaskTitle(
   return tasksQuery.data?.tasks.find((task) => task.id === scheduledTaskId)?.title;
 }
 
-export function FoldedMessageHeader(props: {
+function FoldedMessageHeader(props: {
   icon: LucideIcon;
   label: string;
   /** A generic label (not a thread title) never truncates, whatever its length in the UI language. */
