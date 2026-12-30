@@ -1034,8 +1034,25 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
         }
         "steer_active" => {
             if let Some(model) = cmd.get("modelSelection") {
-                if running.is_none_or(|run| run["modelSelection"] != *model) {
-                    return Err("A steer must use the active turn's model selection".into());
+                let run = running.ok_or("The target run is no longer active")?;
+                if run["providerInstanceId"] != model["instanceId"] {
+                    return Err("A steer must use the active turn's provider instance".into());
+                }
+                if run["modelSelection"] != *model {
+                    let conn = state.db.conn.lock().unwrap();
+                    let instance_id = run["providerInstanceId"].as_str().unwrap_or_default();
+                    let driver = crate::orchestration_runtime::instance_driver(&conn, instance_id)?;
+                    let caps = crate::orchestration_runtime::current_session_capabilities(
+                        &conn,
+                        thread,
+                        instance_id,
+                    )?;
+                    crate::orchestration_runtime::plan_selection_transition(
+                        driver.as_deref(),
+                        &run["modelSelection"],
+                        model,
+                        caps.as_ref(),
+                    )?;
                 }
             }
             let target = required(&cmd["dispatchMode"], "targetRunId")?;

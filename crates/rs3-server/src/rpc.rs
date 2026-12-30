@@ -788,6 +788,77 @@ fn handle_request(
             });
             streams.insert(id, handle);
         }
+        "homeWidgets.subscribe" => {
+            let mut changes = state.home_widgets.subscribe();
+            let state = state.clone();
+            let tx = tx.clone();
+            let id2 = id.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match crate::home_widgets::list(&state) {
+                        Ok(list) => {
+                            if tx.send(chunk(&id2, vec![list])).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(failure(&id2, err));
+                            break;
+                        }
+                    }
+                    if changes.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            streams.insert(id, handle);
+            return;
+        }
+        "homeWidgets.delete" => match crate::home_widgets::delete(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(e) => {
+                let _ = tx.send(failure(&id, e));
+            }
+        },
+        "homeWidgets.applyEdits" => match crate::home_widgets::apply_edits(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(e) => {
+                let _ = tx.send(failure(&id, e));
+            }
+        },
+        "secrets.storePasted" => match crate::secrets::store_pasted(state, &payload) {
+            Ok(v) => {
+                let _ = tx.send(success(&id, v));
+            }
+            Err(e) => {
+                let _ = tx.send(failure(&id, e));
+            }
+        },
+        "sourceControl.publishHost" => {
+            let v = crate::source_control::publish_host(&payload);
+            let _ = tx.send(success(&id, v));
+        }
+        "issues.summaries" => match crate::issues::validate_summary_keys(&payload) {
+            Ok(_) => {
+                let _ = tx.send(failure(
+                    &id,
+                    json!({ "_tag": "IssueUnavailableError", "reason": "tracker-unsupported" }),
+                ));
+            }
+            Err(msg) => {
+                let _ = tx.send(defect(&id, msg));
+            }
+        },
+        "pullRequests.artifacts" => {
+            let _ = tx.send(failure(
+                &id,
+                json!({ "_tag": "PullRequestUnavailableError", "reason": "provider-unsupported" }),
+            ));
+        }
         method if crate::pull_requests::is_method(method) => {
             let result = if method == "pullRequests.generateReviewGuide" {
                 crate::pull_requests::generate_review_guide_rpc(state, &payload)

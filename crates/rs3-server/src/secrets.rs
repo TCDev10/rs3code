@@ -2,6 +2,7 @@
 
 use crate::auth::{iso, now_ms};
 use crate::db::Database;
+use crate::state::AppState;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -310,6 +311,49 @@ pub fn answer_feedback(db: &Database, input: &Value) -> Result<(), Value> {
     Ok(())
 }
 
+fn pasted_secret_path(t3_home: &Path, thread_id: &str, key: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(thread_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(b"pasted\0composer\0");
+    hasher.update(key.as_bytes());
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    t3_home
+        .join("userdata")
+        .join("secrets")
+        .join("files")
+        .join(format!("secret-pasted-{}", &hex[..32]))
+}
+
+/// `secrets.storePasted` (T3 Code v0.1.17), matching Ferrum `secret_requests::Store::save_pasted`.
+pub fn store_pasted(state: &AppState, input: &Value) -> Result<Value, Value> {
+    let thread_id = input["threadId"].as_str().unwrap_or_default().trim();
+    let value = input["value"].as_str().unwrap_or_default().trim();
+    if thread_id.is_empty() || value.is_empty() || value.encode_utf16().count() > 4096 {
+        return Err(secret_error("invalid_value"));
+    }
+    let key = uuid::Uuid::new_v4().to_string();
+    let file = pasted_secret_path(&state.t3_home, thread_id, &key);
+    let Some(parent) = file.parent() else {
+        return Err(secret_error("store_failed"));
+    };
+    std::fs::create_dir_all(parent).map_err(|_| secret_error("store_failed"))?;
+    if !file.exists() {
+        std::fs::write(&file, value).map_err(|_| secret_error("store_failed"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(json!({ "file": file.to_string_lossy() }))
+}
+
 fn secret_error(reason: &str) -> Value {
     json!({ "_tag": "SecretRequestError", "reason": reason })
 }
@@ -342,5 +386,14 @@ mod tests {
         );
         assert_eq!(result["_tag"], "Failed");
         assert!(result.get("value").is_none());
+    }
+
+    #[test]
+    fn pasted_secret_path_stays_inside_userdata_secrets() {
+        let home = Path::new("C:/tmp/rs3-test-home");
+        let p = pasted_secret_path(home, "thread-1", "key-1");
+        assert!(p.starts_with(home.join("userdata").join("secrets").join("files")));
+        let p2 = pasted_secret_path(home, "thread-1", "key-2");
+        assert_ne!(p, p2);
     }
 }

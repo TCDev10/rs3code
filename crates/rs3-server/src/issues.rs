@@ -43,8 +43,32 @@ pub fn handle_issue(state: &AppState, method: &str, payload: &Value) -> Result<V
         "issues.update" => update(state, payload),
         "issues.setState" => set_state(state, payload),
         "issues.react" => react(state, payload),
+        "issues.summaries" => {
+            validate_summary_keys(payload)?;
+            Err("Issue tracker does not support summaries.".into())
+        }
         other => Err(format!("{other} is not an issue method")),
     }
+}
+
+pub fn validate_summary_keys(payload: &Value) -> Result<Vec<String>, String> {
+    let keys = payload["keys"]
+        .as_array()
+        .ok_or_else(|| "Expected 1 to 64 issue keys".to_owned())?;
+    if !(1..=64).contains(&keys.len()) {
+        return Err("Expected 1 to 64 issue keys".to_owned());
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(trimmed) = key.as_str().map(str::trim) else {
+            return Err("Expected 1 to 64 issue keys".to_owned());
+        };
+        if trimmed.is_empty() || trimmed.encode_utf16().count() > 128 {
+            return Err("Expected 1 to 64 issue keys".to_owned());
+        }
+        out.push(trimmed.to_owned());
+    }
+    Ok(out)
 }
 
 fn str_field<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {

@@ -32,6 +32,7 @@ mod git_dispatch;
 mod git_runtime;
 mod git_worktrees;
 mod guest_share;
+mod home_widgets;
 mod http;
 mod http_auth;
 mod integrations;

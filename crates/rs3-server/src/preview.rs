@@ -732,6 +732,55 @@ fn tunnel_enabled(state: &AppState) -> bool {
         .unwrap_or(true)
 }
 
+fn validate_preview_open_request(body: &Value) -> Option<(String, String)> {
+    let thread = body["threadId"].as_str()?.trim();
+    let url = body["url"].as_str()?.trim();
+    if thread.is_empty() || url.encode_utf16().count() > 2048 {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some((thread.to_owned(), url.to_owned()))
+}
+
+/// `POST /api/preview/open` (T3 Code v0.1.17), matching Ferrum `environment_http::preview_open`.
+pub async fn open_http(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return json_text(StatusCode::BAD_REQUEST, "Bad Request", &[]);
+    };
+    let Some((thread, url)) = validate_preview_open_request(&body) else {
+        return json_text(StatusCode::BAD_REQUEST, "Bad Request", &[]);
+    };
+    if state.bootstrap.mode == "desktop" {
+        let client_settings =
+            std::fs::read_to_string(state.t3_home.join("userdata").join("client-settings.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or_default();
+        let target = client_settings.get("settings").unwrap_or(&client_settings)
+            ["browserLinkTarget"]
+            .as_str();
+        if target != Some("app") {
+            return http::json_response(StatusCode::OK, json!({ "target": "system" }));
+        }
+    }
+    let input = json!({
+        "threadId": thread,
+        "url": url,
+        "runtime": "server",
+        "reveal": true,
+    });
+    match state.preview.open(&input) {
+        Ok(_) => http::json_response(StatusCode::OK, json!({ "target": "app" })),
+        Err(_) => http::json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "_tag": "EnvironmentInternalError", "reason": "preview_open_failed" }),
+        ),
+    }
+}
+
 pub async fn tunnel(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -939,5 +988,26 @@ mod tests {
         let home = std::path::Path::new("C:/tmp/t3");
         let dir = profile_directory(home, "work/team");
         assert!(dir.ends_with("work%2Fteam"));
+    }
+
+    #[test]
+    fn validates_preview_open_request() {
+        assert_eq!(
+            validate_preview_open_request(&json!({
+                "threadId": " t1 ",
+                "url": "https://example.com/app"
+            })),
+            Some(("t1".to_owned(), "https://example.com/app".to_owned()))
+        );
+        assert!(validate_preview_open_request(&json!({
+            "threadId": "",
+            "url": "https://example.com"
+        }))
+        .is_none());
+        assert!(validate_preview_open_request(&json!({
+            "threadId": "t1",
+            "url": "javascript:alert(1)"
+        }))
+        .is_none());
     }
 }

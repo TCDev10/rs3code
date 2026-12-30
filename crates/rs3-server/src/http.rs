@@ -129,6 +129,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .patch(crate::scheduled_tasks::handle_webhook),
         )
         .route("/api/preview/tunnel", get(crate::preview::tunnel))
+        .route("/api/preview/open", post(crate::preview::open_http))
         .route("/ws/voice", get(crate::voice::ws_upgrade))
         .route(
             "/api/voice/synthesis/audio",

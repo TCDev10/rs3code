@@ -15,13 +15,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 
 | Area                                                   | Items | done | partial | empty stub | missing |
 | ------------------------------------------------------ | ----- | ---- | ------- | ---------- | ------- |
-| RPC methods and streams                                | 274   | 269  | 5       | 0          | 0       |
-| HTTP endpoints                                         | 98    | 96   | 2       | 0          | 0       |
+| RPC methods and streams                                | 281   | 276  | 5       | 0          | 0       |
+| HTTP endpoints                                         | 99    | 97   | 2       | 0          | 0       |
 | Orchestration commands (orchestration.dispatchCommand) | 65    | 56   | 9       | 0          | 0       |
 | Project mutations                                      | 3     | 3    | 0       | 0          | 0       |
 | Providers                                              | 10    | 10   | 0       | 0          | 0       |
 | Feature areas                                          | 24    | 22   | 2       | 0          | 0       |
-| **Total**                                              | 474   | 456  | 18      | 0          | 0       |
+| **Total**                                              | 482   | 464  | 18      | 0          | 0       |
 
 100% parity means every row below is **done** and verified on the PC.
 
@@ -205,6 +205,13 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | mcpGateway.signIn.start | request | done | OAuth start against the server metadata |
 | mcpGateway.signIn.complete | request | done | exchanges the callback code and stores the grant |
 | mcpGateway.signOut | request | done | forgets the stored grant |
+| homeWidgets.subscribe | stream | done | T3 Code v0.1.17 SQLite-backed widget snapshot stream, updated on delete/edit mutations |
+| homeWidgets.delete | request | done | T3 Code v0.1.17 deletes a stored widget or returns typed `HomeWidgetError` |
+| homeWidgets.applyEdits | request | done | T3 Code v0.1.17 applies counter and toggleable list item edits in SQLite and notifies subscribers |
+| secrets.storePasted | request | done | T3 Code v0.1.17 writes pasted composer secrets under `userdata/secrets/files/` (0600 on Unix) and returns `{ file }` |
+| sourceControl.publishHost | request | done | T3 Code v0.1.17 detects single GitLab remote host or `glab config get host` fallback |
+| issues.summaries | request | done | T3 Code v0.1.17 validates 1–64 non-blank keys and returns typed `IssueUnavailableError` (`tracker-unsupported`) matching Ferrum |
+| pullRequests.artifacts | request | done | T3 Code v0.1.17 returns typed `PullRequestUnavailableError` (`provider-unsupported`) matching Ferrum |
 | subscribeVcsBranch | stream | done | git branch via git CLI; HEAD/index file watching plus refresh calls |
 | vcs.refreshBranch | request | done | re-reads the branch and notifies subscribers |
 | subscribeVcsStatus | stream | done | git status via git CLI; HEAD/index file watching plus refresh calls |
@@ -389,6 +396,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | GET | /ws/voice | done | auth, PCM validation, throttled live caption updates (committed/tentative) during recording, and final transcript on finish |
 | GET | /api/voice/synthesis/audio | done | streams MP3/WAV chunks live with `audio/mpeg`, `no-store, no-transform`, `?at=` frame seeking, reader tracking, and error propagation |
 | GET | /api/preview/tunnel | done | WebSocket to loopback TCP, refuses the server port and disabled setting |
+| POST | /api/preview/open | done | T3 Code v0.1.17 opens an HTTP/HTTPS URL in the thread preview (honors `browserLinkTarget` in desktop mode, matching Ferrum `environment_http::preview_open`) |
 | * | /mcp/up/* | done | origin 403; missing bearer 401; unrouted 404; relays a signed-in upstream |
 | * | /api/device-hub/* | done | allowlisted proxy to the local expo-device-hub, including WebSocket |
 | GET | /api/links/thread/stream | done | link session SSE of the thread projection |
@@ -436,7 +444,7 @@ The cloud relay endpoints in `packages/contracts/src/relay.ts` belong to the hos
 | run.interrupt | done | Interrupts the owning Codex or Claude turn, retires its process tree and closes active command output with optional queue hold. |
 | runtime-request.respond | done | Delivers live approvals, elicitation and user input answers, and resolves message-backed input using the native request ID. Provider-specific variants and delivery recovery remain. |
 | start_immediately | done | Starts an idle turn across Codex, Claude, and all other drivers in `OTHER_DRIVERS` after claiming pending attachments, rejecting when busy, matching TS. |
-| steer_active | partial | Sends steering through the active Codex app-server or Claude session. Cancel/restart fallback and provider recovery differences remain. |
+| steer_active | partial | Sends steering through the active Codex app-server or Claude session and wires `plan_selection_transition` when a steer carries a different model on the same instance (matching TS `Orchestrator.ts:7292`). Cancel/restart fallback and provider recovery differences remain. |
 | subagent.stop | done | Interrupts an app-owned child thread via `thread.stop` or requests stop for a native Claude task; TS `Orchestrator.ts` likewise only supports `claudeAgent` with `nativeTaskRef.strength === "strong"` for native task stops. |
 | thread.active.reorder | done | Sets the active order key and timestamp without changing thread activity |
 | thread.archive | done | applied to the projection |

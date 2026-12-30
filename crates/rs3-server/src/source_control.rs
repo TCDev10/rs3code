@@ -1024,6 +1024,69 @@ pub fn star(payload: &Value) -> bool {
     run_cli("gh", &["api", "-X", "PUT", "-i", &path]).ok
 }
 
+fn valid_publish_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+}
+
+fn parse_remote_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return parsed.host_str().map(str::to_lowercase);
+    }
+    // SCP-like git@host:owner/repo.git
+    if let Some((_, rest)) = trimmed.split_once('@') {
+        if let Some((host, _)) = rest.split_once(':') {
+            let host = host.trim().to_lowercase();
+            return valid_publish_host(&host).then_some(host);
+        }
+    }
+    None
+}
+
+/// `sourceControl.publishHost` (T3 Code v0.1.17), matching Ferrum `source_control_lookup::publish_host`.
+pub fn publish_host(payload: &Value) -> Value {
+    let provider = payload["provider"].as_str().unwrap_or_default();
+    if provider != "gitlab" {
+        return json!({ "host": Value::Null });
+    }
+    let cwd = payload["cwd"].as_str().unwrap_or_default();
+    let git = crate::vcs::run_git(cwd, &["remote", "-v"]);
+    if !git.ok {
+        return json!({ "host": Value::Null });
+    }
+    let host = if git.stdout.trim().is_empty() {
+        let config = run_cli("glab", &["config", "get", "host"]);
+        if !config.ok {
+            None
+        } else {
+            let h = config.stdout.trim();
+            if h.is_empty() {
+                Some("gitlab.com".to_owned())
+            } else {
+                valid_publish_host(h).then(|| h.to_owned())
+            }
+        }
+    } else {
+        let mut hosts = std::collections::BTreeSet::new();
+        for line in git.stdout.lines() {
+            if let Some(remote) = line.split_whitespace().nth(1) {
+                if let Some(h) = parse_remote_host(remote) {
+                    hosts.insert(h);
+                }
+            }
+        }
+        if hosts.len() == 1 {
+            hosts.into_iter().next()
+        } else {
+            None
+        }
+    };
+    json!({ "host": host })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,6 +1103,22 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p["kind"] == "github"));
+    }
+
+    #[test]
+    fn publish_host_parses_gitlab_remotes_and_ignores_github() {
+        assert_eq!(
+            publish_host(&json!({ "provider": "github", "cwd": "." })),
+            json!({ "host": null })
+        );
+        assert_eq!(
+            parse_remote_host("https://gitlab.example.com/group/repo.git").as_deref(),
+            Some("gitlab.example.com")
+        );
+        assert_eq!(
+            parse_remote_host("git@gitlab.com:group/repo.git").as_deref(),
+            Some("gitlab.com")
+        );
     }
 
     #[test]
