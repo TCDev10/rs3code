@@ -71,6 +71,9 @@ import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
+import { ChatProjectsSection } from "./ChatProjectsSection";
+import { MemoriesSettingsSection } from "./MemoriesSettingsSection";
+import { localChatProjectsClient, localMemoriesClient } from "./localStoreBridge";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
 import { SnoozePresetsRow, sameSnoozePresets } from "./SnoozePresetsSettings";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
@@ -1577,6 +1580,24 @@ export function ChatSettingsPanel() {
         <ScreenReaderAnnouncementsRow />
         <ScreenReaderWindowTitleRow />
       </SettingsSection>
+
+      <SettingsSection id="memories" title={gt`Memories`}>
+        <MemoriesSettingsSection
+          listMemories={localMemoriesClient.listMemories}
+          createMemory={localMemoriesClient.createMemory}
+          updateMemory={localMemoriesClient.updateMemory}
+          deleteMemory={localMemoriesClient.deleteMemory}
+        />
+      </SettingsSection>
+
+      <SettingsSection id="chat-projects" title={gt`Chat projects`}>
+        <ChatProjectsSection
+          listProjects={localChatProjectsClient.listProjects}
+          createProject={localChatProjectsClient.createProject}
+          updateProject={localChatProjectsClient.updateProject}
+          deleteProject={localChatProjectsClient.deleteProject}
+        />
+      </SettingsSection>
     </SettingsPageContainer>
   );
 }
@@ -1952,7 +1973,8 @@ function PromptSuggestionsRow() {
         description={gt`Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.`}
         resetAction={
           mixed ||
-          settings.promptSuggestionsEnabled !== DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled ? (
+          settings.promptSuggestionsEnabled !==
+            DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled ? (
             <SettingResetButton
               ariaLabel={gt`Reset suggest next prompt to default`}
               onClick={() =>
@@ -1998,7 +2020,7 @@ function PromptSuggestionsRow() {
                 updateSettings({
                   promptSuggestionModelSelection: next
                     ? createModelSelection(
-                        pinnedModel?.instanceId ?? ProviderInstanceId.make("codex"),
+                        pinnedModel?.instanceId ?? ("codex" as ProviderInstanceId),
                         next,
                         pinnedModel?.options,
                       )
