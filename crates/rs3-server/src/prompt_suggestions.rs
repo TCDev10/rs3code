@@ -79,6 +79,17 @@ pub fn enabled(state: &AppState) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_suggestion_model(settings: &Value, run_model: Option<&str>) -> Option<String> {
+    settings
+        .get("promptSuggestionModelSelection")
+        .and_then(|sel| sel.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| run_model.map(str::trim).filter(|m| !m.is_empty()))
+        .map(str::to_owned)
+}
+
 /// Best-effort sample after a completed Codex turn. Failures leave the previous value.
 pub fn sample_after_completed_turn(state: Arc<AppState>, thread_id: String, run_id: String) {
     if !enabled(&state) {
@@ -111,11 +122,12 @@ pub fn sample_after_completed_turn(state: Arc<AppState>, thread_id: String, run_
             return;
         }
         let cwd = crate::threads::thread_cwd(&state, &projection["thread"]);
-        let model = projection["runs"]
+        let run_model = projection["runs"]
             .as_array()
             .and_then(|runs| runs.iter().find(|run| run["id"] == run_id))
-            .and_then(|run| run["modelSelection"]["model"].as_str())
-            .map(str::to_owned);
+            .and_then(|run| run["modelSelection"]["model"].as_str());
+        let settings = state.settings.current();
+        let model = resolve_suggestion_model(&settings, run_model);
         sample_after_turn(
             state,
             thread_id,
@@ -241,6 +253,27 @@ async fn sample_codex(cwd: &str, model: Option<&str>, prompt: &str) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_suggestion_model_prefers_explicit_setting_then_run_model() {
+        assert_eq!(
+            resolve_suggestion_model(
+                &json!({ "promptSuggestionModelSelection": { "instanceId": "codex", "model": "gpt-5-mini" } }),
+                Some("gpt-5")
+            )
+            .as_deref(),
+            Some("gpt-5-mini")
+        );
+        assert_eq!(
+            resolve_suggestion_model(
+                &json!({ "promptSuggestionModelSelection": null }),
+                Some("gpt-5")
+            )
+            .as_deref(),
+            Some("gpt-5")
+        );
+        assert_eq!(resolve_suggestion_model(&json!({}), Some("  ")), None);
+    }
 
     #[test]
     fn stores_and_clears_per_thread() {
