@@ -11,6 +11,11 @@ fn main() {
             "open_external",
             "reveal_window",
             "set_theme",
+            "window_minimize",
+            "window_toggle_maximize",
+            "window_close",
+            "window_is_maximized",
+            "window_start_dragging",
         ])),
     )
     .expect("failed to run tauri-build");

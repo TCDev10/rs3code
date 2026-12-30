@@ -1,4 +1,5 @@
 mod bridge;
+#[cfg(target_os = "macos")]
 mod menu;
 mod sidecar;
 mod state;
@@ -84,6 +85,45 @@ fn set_theme(app: AppHandle, theme: String) {
     }
 }
 
+#[tauri::command]
+fn window_minimize(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.minimize();
+    }
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_maximized().unwrap_or(false) {
+            let _ = window.unmaximize();
+        } else {
+            let _ = window.maximize();
+        }
+    }
+}
+
+#[tauri::command]
+fn window_close(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.close();
+    }
+}
+
+#[tauri::command]
+fn window_is_maximized(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|window| window.is_maximized().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_start_dragging(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.start_dragging();
+    }
+}
+
 fn is_external_http_url(url: &tauri::Url, local_port: u16) -> bool {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
@@ -119,6 +159,11 @@ pub fn run() {
             open_external,
             reveal_window,
             set_theme,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            window_is_maximized,
+            window_start_dragging,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().map_err(|err| {
@@ -206,6 +251,10 @@ pub fn run() {
             }
             if saved_window.maximized {
                 builder = builder.maximized(true);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                builder = builder.decorations(false);
             }
 
             let window = builder.build()?;

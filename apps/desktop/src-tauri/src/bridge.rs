@@ -33,7 +33,7 @@ pub fn build_desktop_bridge_script(
     .to_string();
 
     format!(
-        r#"(function () {{
+        r##"(function () {{
   if (window.desktopBridge) return;
   const CFG = {config_json};
 
@@ -338,7 +338,167 @@ pub fn build_desktop_bridge_script(
       onFindResult: noopUnsub,
     }},
   }};
+
+  if (CFG.platform === "win32") {{
+    function installWindowsTitlebarOverlay() {{
+      const root = document.documentElement;
+      if (!root) return;
+      root.classList.add("wco", "rs3-frameless");
+
+      if (!document.getElementById("rs3-wco-style")) {{
+        const style = document.createElement("style");
+        style.id = "rs3-wco-style";
+        style.textContent = [
+          "html.rs3-frameless {{",
+          "  --native-titlebar-height: 40px !important;",
+          "  --workspace-topbar-height: 40px !important;",
+          "  --workspace-controls-top: 0px !important;",
+          "  --workspace-controls-right: 146px !important;",
+          "  --workspace-native-controls-inset: 146px !important;",
+          "}}",
+          "#rs3-window-controls {{",
+          "  position: fixed;",
+          "  top: 0;",
+          "  right: 0;",
+          "  z-index: 2147483647;",
+          "  display: flex;",
+          "  align-items: stretch;",
+          "  height: 40px;",
+          "  width: 138px;",
+          "  pointer-events: auto;",
+          "  -webkit-app-region: no-drag;",
+          "  color: var(--foreground, #f5f5f5);",
+          "}}",
+          "#rs3-window-controls button {{",
+          "  appearance: none;",
+          "  border: 0;",
+          "  margin: 0;",
+          "  padding: 0;",
+          "  width: 46px;",
+          "  height: 40px;",
+          "  display: flex;",
+          "  align-items: center;",
+          "  justify-content: center;",
+          "  background: transparent;",
+          "  color: inherit;",
+          "  opacity: 0.78;",
+          "  cursor: default;",
+          "  transition: background-color 120ms ease, opacity 120ms ease, color 120ms ease;",
+          "}}",
+          "#rs3-window-controls button:hover {{",
+          "  background: color-mix(in srgb, var(--foreground, #ffffff) 10%, transparent);",
+          "  opacity: 1;",
+          "}}",
+          "#rs3-window-controls button[data-action='close']:hover {{",
+          "  background: #c42b1c;",
+          "  color: #ffffff;",
+          "  opacity: 1;",
+          "}}",
+          "#rs3-window-controls svg {{",
+          "  width: 11px;",
+          "  height: 11px;",
+          "  stroke: currentColor;",
+          "  stroke-width: 1.1;",
+          "  fill: none;",
+          "  shape-rendering: crispEdges;",
+          "}}",
+        ].join("\n");
+        (document.head || root).appendChild(style);
+      }}
+
+      if (!document.body || document.getElementById("rs3-window-controls")) return;
+
+      const bar = document.createElement("div");
+      bar.id = "rs3-window-controls";
+      bar.setAttribute("aria-label", "Window controls");
+      bar.innerHTML =
+        '<button type="button" data-action="minimize" aria-label="Minimize" title="Minimize">' +
+        '<svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg>' +
+        '</button>' +
+        '<button type="button" data-action="maximize" aria-label="Maximize" title="Maximize">' +
+        '<svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7"/></svg>' +
+        '</button>' +
+        '<button type="button" data-action="close" aria-label="Close" title="Close">' +
+        '<svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg>' +
+        '</button>';
+
+      const maxBtn = bar.querySelector("button[data-action='maximize']");
+      function syncMaxIcon() {{
+        if (!maxBtn) return;
+        invoke("window_is_maximized").then((maximized) => {{
+          if (maximized) {{
+            maxBtn.setAttribute("aria-label", "Restore");
+            maxBtn.setAttribute("title", "Restore");
+            maxBtn.innerHTML =
+              '<svg viewBox="0 0 10 10"><path d="M3 1.5h5.5V7M1.5 3h5.5v5.5H1.5z"/></svg>';
+          }} else {{
+            maxBtn.setAttribute("aria-label", "Maximize");
+            maxBtn.setAttribute("title", "Maximize");
+            maxBtn.innerHTML =
+              '<svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7"/></svg>';
+          }}
+        }}).catch(noop);
+      }}
+
+      bar.addEventListener("click", (event) => {{
+        const btn = event.target && event.target.closest("button[data-action]");
+        if (!btn) return;
+        const action = btn.getAttribute("data-action");
+        if (action === "minimize") invoke("window_minimize").catch(noop);
+        else if (action === "maximize") invoke("window_toggle_maximize").then(syncMaxIcon).catch(noop);
+        else if (action === "close") invoke("window_close").catch(noop);
+      }});
+
+      document.body.appendChild(bar);
+      syncMaxIcon();
+      window.addEventListener("resize", syncMaxIcon);
+
+      const INTERACTIVE_SELECTOR =
+        "button, input, textarea, select, a, [role='button'], [role='tab'], [contenteditable], #rs3-window-controls, [data-workspace-titlebar-controls]";
+
+      function isDragTarget(target) {{
+        if (!target || typeof target.closest !== "function") return false;
+        const dragHost = target.closest(".drag-region, [data-chat-header]");
+        if (!dragHost) return false;
+        if (target.closest(INTERACTIVE_SELECTOR)) return false;
+        let node = target;
+        while (node && node !== dragHost) {{
+          if (node.getAttribute && node.getAttribute("style")?.includes("no-drag")) return false;
+          const style = window.getComputedStyle(node);
+          if (style && style.webkitAppRegion === "no-drag") return false;
+          node = node.parentElement;
+        }}
+        return true;
+      }}
+
+      document.addEventListener(
+        "mousedown",
+        (event) => {{
+          if (event.button !== 0 || event.detail > 1) return;
+          if (!isDragTarget(event.target)) return;
+          invoke("window_start_dragging").catch(noop);
+        }},
+        true,
+      );
+
+      document.addEventListener(
+        "dblclick",
+        (event) => {{
+          if (event.button !== 0) return;
+          if (!isDragTarget(event.target)) return;
+          invoke("window_toggle_maximize").then(syncMaxIcon).catch(noop);
+        }},
+        true,
+      );
+    }}
+
+    if (document.readyState === "loading") {{
+      document.addEventListener("DOMContentLoaded", installWindowsTitlebarOverlay, {{ once: true }});
+    }} else {{
+      installWindowsTitlebarOverlay();
+    }}
+  }}
 }})();
-"#
+"##
     )
 }

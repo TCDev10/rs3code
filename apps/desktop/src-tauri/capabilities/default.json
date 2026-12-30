@@ -15,6 +15,11 @@
     "allow-pick-folder",
     "allow-open-external",
     "allow-reveal-window",
-    "allow-set-theme"
+    "allow-set-theme",
+    "allow-window-minimize",
+    "allow-window-toggle-maximize",
+    "allow-window-close",
+    "allow-window-is-maximized",
+    "allow-window-start-dragging"
   ]
 }

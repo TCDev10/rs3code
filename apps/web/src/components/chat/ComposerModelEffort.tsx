@@ -365,21 +365,24 @@ function EffortSlider(props: {
           <T>Smarter</T>
         </span>
       </div>
-      <div className="relative h-8 w-full overflow-hidden rounded-full border border-border/60 bg-foreground/[0.06]">
-        {/* Dotted gradient shimmer fill matching the Claude/Codex effort slider */}
+      <div className="relative h-8 w-full overflow-hidden rounded-full border border-border/70 bg-foreground/[0.08]">
+        {/* Dotted gradient shimmer fill ending cleanly at the thumb center */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 left-0 rounded-full transition-[width] duration-150"
+          className="pointer-events-none absolute inset-y-0 left-0 rounded-l-full transition-[width] duration-150"
           style={{
-            width: `${percent}%`,
+            width: `calc(10px + (${percent} / 100) * (100% - 20px))`,
             backgroundImage: isUltra
-              ? "radial-gradient(color-mix(in srgb, var(--primary) 60%, transparent) 1px, transparent 1.25px), linear-gradient(90deg, color-mix(in srgb, var(--primary) 8%, transparent) 0%, color-mix(in srgb, var(--primary) 34%, transparent) 100%)"
-              : "radial-gradient(color-mix(in srgb, var(--primary) 30%, transparent) 1px, transparent 1.2px), linear-gradient(90deg, color-mix(in srgb, var(--foreground) 10%, transparent) 0%, color-mix(in srgb, var(--primary) 20%, transparent) 100%)",
-            backgroundSize: "5px 5px, 100% 100%",
+              ? "radial-gradient(color-mix(in srgb, var(--primary) 85%, transparent) 1px, transparent 1.25px), linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--primary) 26%, transparent) 60%, color-mix(in srgb, var(--primary) 42%, transparent) 100%)"
+              : "radial-gradient(color-mix(in srgb, var(--primary) 48%, transparent) 0.9px, transparent 1.2px), linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--primary) 16%, transparent) 65%, color-mix(in srgb, var(--primary) 26%, transparent) 100%)",
+            backgroundSize: "4px 4px, 100% 100%",
+            maskImage: "linear-gradient(90deg, transparent 0%, black 45%, black 100%)",
+            WebkitMaskImage: "linear-gradient(90deg, transparent 0%, black 45%, black 100%)",
           }}
         />
-        {/* Discrete step dots inside the pill track */}
+        {/* Discrete step dots inside the pill track (hide the one under the thumb) */}
         {choices.map((option, i) => {
+          if (i === index) return null;
           const dotPercent = last > 0 ? (i / last) * 100 : 0;
           return (
             <span
@@ -387,22 +390,25 @@ function EffortSlider(props: {
               aria-hidden="true"
               className={cn(
                 "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full",
-                i === last ? "size-1.5 bg-primary/70" : "size-1 bg-foreground/25",
+                i === last ? "size-1.5 bg-primary/80" : "size-1 bg-foreground/30",
               )}
               style={{ left: `calc(10px + (${dotPercent} / 100) * (100% - 20px))` }}
             />
           );
         })}
-        {/* Vertical rounded white pill thumb */}
+        {/* Vertical rounded white pill thumb matching the Claude/Codex effort slider */}
         <span
           aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute top-1/2 h-6.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border bg-background transition-[left,box-shadow] duration-150",
+            "pointer-events-none absolute top-1/2 h-6 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border transition-[left,box-shadow] duration-150",
             isUltra
-              ? "border-primary/80 shadow-md ring-2 ring-primary/30"
-              : "border-border/80 shadow-sm",
+              ? "border-primary shadow-md ring-2 ring-primary/40"
+              : "border-foreground/20 shadow-sm",
           )}
-          style={{ left: `calc(10px + (${percent} / 100) * (100% - 20px))` }}
+          style={{
+            left: `calc(10px + (${percent} / 100) * (100% - 20px))`,
+            backgroundColor: "var(--effort-slider-thumb, #fff)",
+          }}
         />
         <input
           type="range"
