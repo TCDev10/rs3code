@@ -1326,6 +1326,25 @@ impl Database {
                     current_instance,
                     target_instance,
                 )?;
+                let selection_transition = if current_instance == target_instance
+                    && original["modelSelection"] != cmd["modelSelection"]
+                {
+                    let caps = crate::orchestration_runtime::current_session_capabilities(
+                        &tx,
+                        id,
+                        current_instance,
+                    )?;
+                    Some(crate::orchestration_runtime::plan_selection_transition(
+                        target_driver.as_deref(),
+                        &original["modelSelection"],
+                        &cmd["modelSelection"],
+                        caps.as_ref(),
+                    )?)
+                } else if current_instance == target_instance {
+                    Some(crate::orchestration_runtime::SelectionTransition::ApplyOnNextTurn)
+                } else {
+                    None
+                };
                 let (_, release_ids) = crate::orchestration_runtime::plan_replaced_sessions(
                     &tx,
                     &crate::orchestration_runtime::SessionSwitch {
@@ -1343,9 +1362,7 @@ impl Database {
                         target_driver: target_driver.as_deref(),
                         current_continuation_key: current_continuation_key.as_deref(),
                         target_continuation_key: target_continuation_key.as_deref(),
-                        selection_transition: (current_instance == target_instance).then_some(
-                            crate::orchestration_runtime::SelectionTransition::ApplyOnNextTurn,
-                        ),
+                        selection_transition,
                         reason: "Provider or model selection changed.",
                         command,
                         time: now,
@@ -2739,5 +2756,62 @@ mod tests {
                 > 0
         );
         assert_eq!(db.thread_payload("t1").unwrap()["worktreePath"], "/repo-2");
+    }
+
+    #[test]
+    fn model_selection_acp_rejects_model_switch_without_capability() {
+        let db = Database::open_in_memory();
+        let t = "2026-01-01T10:00:00.000Z";
+        db.create_thread(
+            &json!({
+                "id":"t1","projectId":"p","title":"Test","providerInstanceId":"agy",
+                "modelSelection":{"instanceId":"agy","model":"model-a"},
+                "runtimeMode":"full-access","interactionMode":"default","worktreePath":"/repo",
+                "updatedAt":t
+            }),
+            "create",
+            t,
+        )
+        .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let payload = json!({
+                "id": "s1",
+                "provider": "antigravity",
+                "driver": "antigravity",
+                "providerInstanceId": "agy",
+                "status": "running",
+                "threadIds": ["t1"],
+                "updatedAt": t,
+                "capabilities": {"sessions": {"supportsModelSwitchInSession": false}},
+            });
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_sessions
+                    (provider_session_id, provider, driver, provider_instance_id, status, updated_at, payload_json)
+                 VALUES ('s1', 'antigravity', 'antigravity', 'agy', 'running', ?1, ?2)",
+                params![t, payload.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_session_bindings
+                    (provider_session_id, thread_id)
+                 VALUES ('s1', 't1')",
+                [],
+            )
+            .unwrap();
+        }
+        let err = db
+            .thread_command(
+                &json!({
+                    "type":"thread.model-selection.set","commandId":"acp-reject","threadId":"t1",
+                    "modelSelection":{"instanceId":"agy","model":"model-b"}
+                }),
+                t,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "The active ACP session does not expose a model-switch capability."
+        );
     }
 }

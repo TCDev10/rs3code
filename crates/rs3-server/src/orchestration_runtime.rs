@@ -190,6 +190,65 @@ pub(crate) enum SelectionTransition {
     CreateWithHandoff,
 }
 
+fn is_acp_driver(driver: &str) -> bool {
+    matches!(
+        driver,
+        "antigravity" | "kiro" | "fx" | "grok" | "acpRegistry"
+    )
+}
+
+/// Mirrors TypeScript `adapter.planSelectionTransition` (`selectionTransition.ts` and
+/// `ProviderSwitchService.ts`): every non-ACP adapter returns `apply_on_next_turn`, while ACP
+/// rejects model changes when the session capabilities do not expose `supportsModelSwitchInSession`.
+pub(crate) fn plan_selection_transition(
+    driver: Option<&str>,
+    current_model_selection: &Value,
+    target_model_selection: &Value,
+    negotiated_capabilities: Option<&Value>,
+) -> Result<SelectionTransition, String> {
+    if let (Some(driver), Some(caps)) = (driver, negotiated_capabilities) {
+        if is_acp_driver(driver)
+            && current_model_selection["model"] != target_model_selection["model"]
+            && caps["sessions"]["supportsModelSwitchInSession"] != true
+        {
+            return Err("The active ACP session does not expose a model-switch capability.".into());
+        }
+    }
+    Ok(SelectionTransition::ApplyOnNextTurn)
+}
+
+/// Reads the negotiated capabilities JSON of the thread's current provider session for
+/// `instance_id` (preferring a live session, else the most recently updated session), matching
+/// `ProviderSwitchService.ts`.
+pub(crate) fn current_session_capabilities(
+    tx: &Connection,
+    thread_id: &str,
+    instance_id: &str,
+) -> Result<Option<Value>, String> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT s.payload_json
+             FROM orchestration_v2_projection_provider_session_bindings b
+             JOIN orchestration_v2_projection_provider_sessions s
+               ON s.provider_session_id = b.provider_session_id
+             WHERE b.thread_id = ?1
+               AND COALESCE(NULLIF(s.provider_instance_id, ''), s.provider) = ?2
+             ORDER BY CASE WHEN s.status NOT IN ('stopped', 'error') THEN 0 ELSE 1 END,
+                      s.updated_at DESC
+             LIMIT 1",
+            params![thread_id, instance_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|payload| {
+            let caps = &payload["capabilities"];
+            caps.is_object().then(|| caps.clone())
+        }))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionTransition {
     Reuse,
@@ -1584,5 +1643,36 @@ mod tests {
         assert!(seq.is_some());
         assert_eq!(session_status(&conn, "s-current"), "stopped");
         assert_eq!(session_status(&conn, "s-peer"), "running");
+    }
+
+    #[test]
+    fn plan_selection_transition_matches_ts_acp_and_non_acp_rules() {
+        let m1 = json!({"instanceId":"antigravity","model":"model-a"});
+        let m2 = json!({"instanceId":"antigravity","model":"model-b"});
+        let no_switch = json!({"sessions":{"supportsModelSwitchInSession":false}});
+        let can_switch = json!({"sessions":{"supportsModelSwitchInSession":true}});
+
+        let err =
+            plan_selection_transition(Some("antigravity"), &m1, &m2, Some(&no_switch)).unwrap_err();
+        assert_eq!(
+            err,
+            "The active ACP session does not expose a model-switch capability."
+        );
+        assert_eq!(
+            plan_selection_transition(Some("antigravity"), &m1, &m1, Some(&no_switch)).unwrap(),
+            SelectionTransition::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan_selection_transition(Some("antigravity"), &m1, &m2, Some(&can_switch)).unwrap(),
+            SelectionTransition::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan_selection_transition(Some("antigravity"), &m1, &m2, None).unwrap(),
+            SelectionTransition::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan_selection_transition(Some("codex"), &m1, &m2, Some(&no_switch)).unwrap(),
+            SelectionTransition::ApplyOnNextTurn
+        );
     }
 }
