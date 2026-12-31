@@ -895,10 +895,10 @@ fn send_steer(
         .get(thread)
         .filter(|turn| turn.run == target && turn.stop.is_some())
         .ok_or("The target provider turn is no longer active")?;
-    let permit = turn
-        .controls
-        .try_reserve()
-        .map_err(|_| "The provider cannot receive another steer now")?;
+    let permit = turn.controls.try_reserve().map_err(|_| {
+        let fallback = crate::orchestration_runtime::plan_steer_fallback(false, true);
+        format!("The provider cannot receive another steer now (fallback: {fallback})")
+    })?;
     let (seq, message, item_id) =
         crate::orchestration_runtime::record_steer(&tx, thread, target, cmd, queued, &time)?;
     receipt(&tx, command, name, thread, &time, seq)?;

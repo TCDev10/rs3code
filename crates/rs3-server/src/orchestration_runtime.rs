@@ -1714,7 +1714,6 @@ mod tests {
 }
 
 /// Decides what to do when a provider refuses or loses control during live steering.
-#[allow(dead_code)]
 pub(crate) fn plan_steer_fallback(provider_accepted: bool, session_live: bool) -> &'static str {
     if provider_accepted {
         "steered"
@@ -1726,7 +1725,6 @@ pub(crate) fn plan_steer_fallback(provider_accepted: bool, session_live: bool) -
 }
 
 /// Marks unreferenced provider sessions as `stopped` once idle past `max_idle_ms`.
-#[allow(dead_code)]
 pub(crate) fn release_idle_sessions(
     conn: &Connection,
     max_idle_ms: i64,
@@ -1771,4 +1769,23 @@ pub(crate) fn release_idle_sessions(
         }
     }
     Ok(retired)
+}
+
+/// Periodically retires unreferenced provider sessions that have been idle for 30 minutes.
+pub(crate) fn start_idle_release(state: &std::sync::Arc<AppState>) {
+    let weak = std::sync::Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            let now = crate::threads::now();
+            if let Ok(conn) = state.db.conn.lock() {
+                let _ = release_idle_sessions(&conn, 30 * 60_000, &now);
+            };
+        }
+    });
 }
