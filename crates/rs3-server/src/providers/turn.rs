@@ -190,6 +190,7 @@ pub(crate) async fn run_turn(
     let cwd_path = Path::new(&turn.cwd);
     std::fs::create_dir_all(cwd_path).map_err(|_| "Could not open the provider workspace.")?;
     let mut projection = Projection::new(state, thread_id, turn)?;
+    let recorder = CommandRecorder::new(state, thread_id, turn.driver);
     let result = match turn.driver {
         "fx" => acp_live::run(&mut projection, &cfg.binary("fx"), &["acp"], controls).await,
         "kiro" => {
@@ -231,6 +232,7 @@ pub(crate) async fn run_turn(
             })
         }
     };
+    recorder.finish_open(result.is_err());
     match &result {
         Ok(_) => projection.settle("completed"),
         Err(message) => {

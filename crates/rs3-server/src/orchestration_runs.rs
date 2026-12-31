@@ -1098,8 +1098,20 @@ pub(crate) fn dispatch_message(state: &Arc<AppState>, cmd: &Value) -> Result<i64
     if status == "preparing" && cmd["dispatchMode"]["workspaceStrategy"].is_object() {
         crate::orchestration_prepare::start(state, thread, &run, &run);
     } else if mode == "restart_active" {
-        if let Some(stop) = turns.get_mut(thread).and_then(|turn| turn.stop.take()) {
-            let _ = stop.send(());
+        if let Some(active) = turns.get_mut(thread) {
+            let active_run = active.run.clone();
+            if let Some(stop) = active.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Ok(conn) = state.db.conn.lock() {
+                let _ = crate::orchestration_runtime::expire_steers(
+                    &conn,
+                    thread,
+                    &active_run,
+                    &now(),
+                );
+            };
+            crate::orchestration_runtime::expire(state, thread, &active_run);
         }
     }
     publish(state, thread, seq);
