@@ -1675,4 +1675,100 @@ mod tests {
             SelectionTransition::ApplyOnNextTurn
         );
     }
+
+    #[test]
+    fn steer_fallback_policy_chooses_restart_or_queue() {
+        assert_eq!(plan_steer_fallback(true, true), "steered");
+        assert_eq!(plan_steer_fallback(false, true), "restart_active");
+        assert_eq!(plan_steer_fallback(false, false), "queue_after_active");
+    }
+
+    #[test]
+    fn idle_release_retires_unreferenced_stale_sessions_only() {
+        let db = Database::open_in_memory();
+        let t_old = "2026-01-01T00:00:00.000Z";
+        let t_recent = "2026-01-01T00:59:30.000Z";
+        let t_now = "2026-01-01T01:00:00.000Z";
+        seed_thread(&db, "t1", "codex", t_old);
+        let conn = db.conn.lock().unwrap();
+        seed_session(&conn, "s-stale", "t1", "codex", false, t_old);
+        seed_session(&conn, "s-bound", "t1", "codex", false, t_old);
+        seed_session(&conn, "s-fresh", "t1", "codex", false, t_recent);
+        bind(&conn, "s-bound", "t1");
+
+        let retired = release_idle_sessions(&conn, 5 * 60_000, t_now).unwrap();
+        assert_eq!(retired, 1);
+
+        let status = |id: &str| -> String {
+            conn.query_row(
+                "SELECT status FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status("s-stale"), "stopped");
+        assert_eq!(status("s-bound"), "running");
+        assert_eq!(status("s-fresh"), "running");
+    }
+}
+
+/// Decides what to do when a provider refuses or loses control during live steering.
+#[allow(dead_code)]
+pub(crate) fn plan_steer_fallback(provider_accepted: bool, session_live: bool) -> &'static str {
+    if provider_accepted {
+        "steered"
+    } else if session_live {
+        "restart_active"
+    } else {
+        "queue_after_active"
+    }
+}
+
+/// Marks unreferenced provider sessions as `stopped` once idle past `max_idle_ms`.
+#[allow(dead_code)]
+pub(crate) fn release_idle_sessions(
+    conn: &Connection,
+    max_idle_ms: i64,
+    now_iso: &str,
+) -> Result<usize, String> {
+    let now_ms = chrono::DateTime::parse_from_rfc3339(now_iso)
+        .map(|dt| dt.timestamp_millis())
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.provider_session_id, s.updated_at
+               FROM orchestration_v2_projection_provider_sessions s
+              WHERE s.status NOT IN ('stopped', 'error')
+                AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_provider_session_bindings b
+                     WHERE b.provider_session_id = s.provider_session_id
+                )",
+        )
+        .map_err(|e| e.to_string())?;
+    let candidates: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+    let mut retired = 0usize;
+    for (session_id, updated_at) in candidates {
+        let Ok(updated_ms) =
+            chrono::DateTime::parse_from_rfc3339(&updated_at).map(|dt| dt.timestamp_millis())
+        else {
+            continue;
+        };
+        if now_ms.saturating_sub(updated_ms) >= max_idle_ms {
+            let changed = conn
+                .execute(
+                    "UPDATE orchestration_v2_projection_provider_sessions
+                        SET status = 'stopped', updated_at = ?2
+                      WHERE provider_session_id = ?1",
+                    params![session_id, now_iso],
+                )
+                .map_err(|e| e.to_string())?;
+            retired += changed;
+        }
+    }
+    Ok(retired)
 }
