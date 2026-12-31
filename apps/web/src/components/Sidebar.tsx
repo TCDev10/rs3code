@@ -1251,7 +1251,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setDepartingThreadKey((current) => (current === threadKey ? null : current));
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const rowLayout = resolveSidebarRowLayout(storedRowLayout);
-  const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
+  const chatFilteredGroups =
+    appMode === "chat"
+      ? chosenProjectGroups.filter((group) =>
+          group.memberProjectRefs.some(
+            (ref) => projectByKey.get(`${ref.environmentId}:${ref.projectId}`)?.isScratch === true,
+          ),
+        )
+      : chosenProjectGroups;
+  const scopedProjectGroups = revealWidensScope ? [] : chatFilteredGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
   const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
   const searchEnvironmentLabels =
