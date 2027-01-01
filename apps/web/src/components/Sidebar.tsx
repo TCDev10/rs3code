@@ -261,7 +261,8 @@ import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { blockConfirmationShortcut, isInsideKeybindingCapture } from "../shortcuts/dispatcher";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
 import { AppModeToggle } from "./AppModeToggle";
-import { readStoredAppMode, type AppMode } from "../lib/appMode";
+import { ChatToCodeModal } from "./chat/ChatToCodeModal";
+import { applyAppMode, readStoredAppMode, type AppMode } from "../lib/appMode";
 import {
   joinableGroups,
   openThreadGroupDialog,
@@ -1092,6 +1093,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [appMode, setAppMode] = useState<AppMode>(() => readStoredAppMode());
+  const [chatToCodeOpen, setChatToCodeOpen] = useState(false);
+  const handleAppModeChange = (next: AppMode) => {
+    if (appMode === "chat" && next === "code") {
+      const hasRepos = projects.some((project) => !project.isScratch);
+      if (hasRepos) {
+        setChatToCodeOpen(true);
+        return;
+      }
+    }
+    setAppMode(next);
+    applyAppMode(next);
+  };
   const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
   const [scrollActiveSearchResult, setScrollActiveSearchResult] = useState(true);
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
@@ -3524,8 +3537,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         fixedHeader={
           <SidebarGroup className="z-[1]">
             <div className="flex items-center justify-between px-2 pb-1">
-              <AppModeToggle value={appMode} onChange={setAppMode} />
+              <AppModeToggle value={appMode} onChange={handleAppModeChange} />
             </div>
+            {chatToCodeOpen ? (
+              <ChatToCodeModal
+                repos={projects
+                  .filter((project) => !project.isScratch)
+                  .map((project) => ({
+                    projectId: project.id,
+                    name: project.title,
+                    workspaceRoot: project.workspaceRoot,
+                  }))}
+                estimatedTokens={0}
+                isTurnActive={false}
+                onCancel={() => {
+                  setChatToCodeOpen(false);
+                  applyAppMode("chat");
+                }}
+                onConfirm={() => {
+                  setChatToCodeOpen(false);
+                  setAppMode("code");
+                  applyAppMode("code");
+                }}
+              />
+            ) : null}
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
               projectScope={
