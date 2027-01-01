@@ -20,6 +20,8 @@ import { Button } from "../ui/button";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppGroupCard } from "./InteractiveCards";
+import { ArtifactPanel } from "./ArtifactPanel";
+import { ClaudeArtifactCard } from "./ClaudeArtifactCard";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
 import { MessageCopyButton } from "./MessageCopyButton";
@@ -387,15 +389,18 @@ export function HtmlRenderTimelineRow({
 }: {
   row: Extract<TimelineRow, { kind: "html-render" }>;
 }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const { onAppFullscreenChange } = ctx;
+  const [artifactOpen, setArtifactOpen] = useState(false);
   const onFullscreenChange = (fullscreen: boolean) => onAppFullscreenChange(row.id, fullscreen);
+  const artifactTitle = row.htmlRender.title || gt`HTML Artifact`;
 
   if (ctx.renderHtmlRender) {
     return <div className="min-w-0 px-1">{ctx.renderHtmlRender(row)}</div>;
   }
   return (
-    <div className="html-preview-lane min-w-0 px-1">
+    <div className="html-preview-lane flex min-w-0 flex-col gap-1.5 px-1">
       <HtmlRenderFrame
         key={row.htmlRender.attachmentId}
         environmentId={ctx.activeThreadEnvironmentId}
@@ -410,6 +415,20 @@ export function HtmlRenderTimelineRow({
             }
           : {})}
       />
+      <ClaudeArtifactCard title={artifactTitle} kind="html" onOpen={() => setArtifactOpen(true)} />
+      {artifactOpen ? (
+        <div className="fixed inset-y-0 right-0 z-40 w-full max-w-2xl shadow-xl">
+          <ArtifactPanel
+            artifact={{
+              id: row.htmlRender.attachmentId,
+              title: artifactTitle,
+              kind: "html",
+              versions: [{ version: 1, content: "" }],
+            }}
+            onClose={() => setArtifactOpen(false)}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

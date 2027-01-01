@@ -361,6 +361,7 @@ import {
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { PlanModeToggle, type InteractionModeValue } from "./PlanModeToggle";
+import { readStoredAppMode } from "~/lib/appMode";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -3142,12 +3143,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? 0
       : expandedControlsIconOnlyBlockCount;
   const [quickInteractionMode, setQuickInteractionMode] = useState<InteractionModeValue>("default");
+  const isChatMode = readStoredAppMode() === "chat";
   const composerControls = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       <div className="flex min-w-0 items-center gap-1.5">
-        <div data-plan-mode-toggle className="inline-flex shrink-0 items-center">
-          <PlanModeToggle value={quickInteractionMode} onChange={setQuickInteractionMode} />
-        </div>
+        {isChatMode ? null : (
+          <div data-plan-mode-toggle className="inline-flex shrink-0 items-center">
+            <PlanModeToggle value={quickInteractionMode} onChange={setQuickInteractionMode} />
+          </div>
+        )}
         <ComposerControlsBar
           environmentId={environmentId}
           workspaceCwd={gitCwd}
