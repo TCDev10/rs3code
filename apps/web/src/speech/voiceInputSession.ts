@@ -32,6 +32,11 @@ import {
 } from "./browserVoiceInput";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
 import { bindAudioGrant, readCleanupGrant } from "./voiceConsent";
+import {
+  nextConversationalVoicePhase,
+  type ConversationalVoiceEvent,
+  type ConversationalVoicePhase,
+} from "../lib/conversationalVoice";
 import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
@@ -127,12 +132,22 @@ export class VoiceInputSession {
     draftHadText: false,
   };
   private activity = SILENT_ACTIVITY;
+  private conversationalPhase: ConversationalVoicePhase = "idle";
   // Kept here, not in a meter, so a meter that remounts (a thread switch) draws the same recording.
   private readonly levelHistory = new Float32Array(VOICE_LEVEL_HISTORY);
   private readonly listeners = new Set<() => void>();
   private readonly activityListeners = new Set<() => void>();
   private disposed = false;
   private onSpeechStatus: ((status: EnvironmentSpeechStatus) => void) | undefined;
+
+  getConversationalPhase(): ConversationalVoicePhase {
+    return this.conversationalPhase;
+  }
+
+  dispatchConversationalVoiceEvent(event: ConversationalVoiceEvent): ConversationalVoicePhase {
+    this.conversationalPhase = nextConversationalVoicePhase(this.conversationalPhase, event);
+    return this.conversationalPhase;
+  }
 
   constructor(key: SessionKey) {
     this.key = key;

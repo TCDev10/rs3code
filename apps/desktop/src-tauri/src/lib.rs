@@ -1,8 +1,12 @@
 mod bridge;
 #[cfg(target_os = "macos")]
 mod menu;
+mod preview;
 mod sidecar;
+mod snapshot;
+mod ssh;
 mod state;
+mod updater;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,6 +23,8 @@ use tauri_plugin_opener::OpenerExt;
 struct AppState {
     app_data_dir: PathBuf,
     sidecar: Mutex<Option<sidecar::SidecarState>>,
+    ssh_tunnels: Mutex<ssh::SshTunnelManager>,
+    updater: Mutex<updater::UpdateManager>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +130,159 @@ fn window_start_dragging(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+fn ssh_discover_hosts() -> Vec<ssh::SshHostEntry> {
+    ssh::discover_hosts()
+}
+
+#[tauri::command]
+fn ssh_resolve_host(host: String) -> Result<Value, String> {
+    ssh::resolve_host(&host)
+}
+
+#[tauri::command]
+fn ssh_ensure_tunnel(
+    state: tauri::State<'_, AppState>,
+    host: String,
+    remote_port: u16,
+) -> Result<Value, String> {
+    let mut mgr = state
+        .ssh_tunnels
+        .lock()
+        .map_err(|_| "SSH tunnel manager lock poisoned".to_string())?;
+    mgr.ensure_tunnel(&host, remote_port)
+}
+
+#[tauri::command]
+fn ssh_release_tunnel(state: tauri::State<'_, AppState>, id: String) {
+    if let Ok(mut mgr) = state.ssh_tunnels.lock() {
+        mgr.release_tunnel(&id);
+    }
+}
+
+#[tauri::command]
+fn ssh_disconnect_all(state: tauri::State<'_, AppState>) {
+    if let Ok(mut mgr) = state.ssh_tunnels.lock() {
+        mgr.shutdown_all();
+    }
+}
+
+#[tauri::command]
+fn snapshot_get_state() -> Value {
+    snapshot::get_state()
+}
+
+#[tauri::command]
+fn snapshot_capture(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    snapshot::capture_screen(&state.app_data_dir)
+}
+
+#[tauri::command]
+fn snapshot_list_pending(state: tauri::State<'_, AppState>) -> Vec<Value> {
+    snapshot::list_pending(&state.app_data_dir)
+}
+
+#[tauri::command]
+fn snapshot_read(state: tauri::State<'_, AppState>, id: String) -> Result<Value, String> {
+    snapshot::read_snapshot(&state.app_data_dir, &id)
+}
+
+#[tauri::command]
+fn snapshot_acknowledge(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    snapshot::acknowledge_snapshot(&state.app_data_dir, &id)
+}
+
+fn current_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else {
+        "other"
+    }
+}
+
+#[tauri::command]
+fn update_get_state(app: AppHandle, state: tauri::State<'_, AppState>) -> Value {
+    let version = app.package_info().version.to_string();
+    state
+        .updater
+        .lock()
+        .map(|u| u.state_json(&version, current_arch()))
+        .unwrap_or_else(|_| serde_json::json!({ "enabled": false, "status": "error" }))
+}
+
+#[tauri::command]
+fn update_set_channel(app: AppHandle, state: tauri::State<'_, AppState>, channel: String) -> Value {
+    let version = app.package_info().version.to_string();
+    if let Ok(mut u) = state.updater.lock() {
+        u.set_channel(&channel);
+        return u.state_json(&version, current_arch());
+    }
+    serde_json::json!({ "enabled": false, "status": "error" })
+}
+
+#[tauri::command]
+fn update_check(app: AppHandle, state: tauri::State<'_, AppState>) -> Value {
+    let version = app.package_info().version.to_string();
+    if let Ok(mut u) = state.updater.lock() {
+        let checked = u.check_for_update(&version);
+        return serde_json::json!({
+            "checked": checked,
+            "state": u.state_json(&version, current_arch()),
+        });
+    }
+    serde_json::json!({ "checked": false, "state": { "enabled": false, "status": "error" } })
+}
+
+#[tauri::command]
+fn update_download(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let version = app.package_info().version.to_string();
+    let mut u = state
+        .updater
+        .lock()
+        .map_err(|_| "Updater lock poisoned".to_string())?;
+    let accepted = u.download_update(&state.app_data_dir)?;
+    Ok(serde_json::json!({
+        "accepted": accepted,
+        "state": u.state_json(&version, current_arch()),
+    }))
+}
+
+#[tauri::command]
+fn update_install(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let version = app.package_info().version.to_string();
+    let mut u = state
+        .updater
+        .lock()
+        .map_err(|_| "Updater lock poisoned".to_string())?;
+    let accepted = u.install_update()?;
+    Ok(serde_json::json!({
+        "accepted": accepted,
+        "state": u.state_json(&version, current_arch()),
+    }))
+}
+
+#[tauri::command]
+fn preview_navigate(app: AppHandle, url: String) -> Result<(), String> {
+    preview::navigate(&app, &url)
+}
+
+#[tauri::command]
+fn preview_set_bounds(app: AppHandle, bounds: preview::PreviewBounds) -> Result<(), String> {
+    preview::set_bounds(&app, bounds)
+}
+
+#[tauri::command]
+fn preview_hide(app: AppHandle) {
+    preview::hide(&app);
+}
+
+#[tauri::command]
+fn preview_close(app: AppHandle) {
+    preview::close(&app);
+}
+
 fn is_external_http_url(url: &tauri::Url, local_port: u16) -> bool {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
@@ -164,6 +323,25 @@ pub fn run() {
             window_close,
             window_is_maximized,
             window_start_dragging,
+            ssh_discover_hosts,
+            ssh_resolve_host,
+            ssh_ensure_tunnel,
+            ssh_release_tunnel,
+            ssh_disconnect_all,
+            snapshot_get_state,
+            snapshot_capture,
+            snapshot_list_pending,
+            snapshot_read,
+            snapshot_acknowledge,
+            update_get_state,
+            update_set_channel,
+            update_check,
+            update_download,
+            update_install,
+            preview_navigate,
+            preview_set_bounds,
+            preview_hide,
+            preview_close,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().map_err(|err| {
@@ -196,6 +374,8 @@ pub fn run() {
             app.manage(AppState {
                 app_data_dir: app_data_dir.clone(),
                 sidecar: Mutex::new(Some(sidecar_state)),
+                ssh_tunnels: Mutex::new(ssh::SshTunnelManager::default()),
+                updater: Mutex::new(updater::UpdateManager::default()),
             });
 
             #[cfg(target_os = "macos")]
@@ -277,6 +457,9 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                if let Ok(mut ssh_mgr) = state.ssh_tunnels.lock() {
+                    ssh_mgr.shutdown_all();
+                }
                 if let Ok(mut guard) = state.sidecar.lock() {
                     if let Some(mut sidecar) = guard.take() {
                         sidecar.shutdown();

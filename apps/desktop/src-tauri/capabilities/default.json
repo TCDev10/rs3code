@@ -20,6 +20,25 @@
     "allow-window-toggle-maximize",
     "allow-window-close",
     "allow-window-is-maximized",
-    "allow-window-start-dragging"
+    "allow-window-start-dragging",
+    "allow-ssh-discover-hosts",
+    "allow-ssh-resolve-host",
+    "allow-ssh-ensure-tunnel",
+    "allow-ssh-release-tunnel",
+    "allow-ssh-disconnect-all",
+    "allow-snapshot-get-state",
+    "allow-snapshot-capture",
+    "allow-snapshot-list-pending",
+    "allow-snapshot-read",
+    "allow-snapshot-acknowledge",
+    "allow-update-get-state",
+    "allow-update-set-channel",
+    "allow-update-check",
+    "allow-update-download",
+    "allow-update-install",
+    "allow-preview-navigate",
+    "allow-preview-set-bounds",
+    "allow-preview-hide",
+    "allow-preview-close"
   ]
 }

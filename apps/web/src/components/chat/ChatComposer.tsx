@@ -1,4 +1,9 @@
 import { copySnapshot } from "./copySnapshot";
+import {
+  createLargeFileAttachmentRef,
+  formatLargeFilePromptReference,
+  shouldAttachByPath,
+} from "~/lib/largeFileAttachments";
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
@@ -3465,6 +3470,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readonly originTargetKey: string;
       readonly selection?: { start: number; end: number };
       readonly focus?: boolean;
+      readonly largeFileMetaByPath?: ReadonlyMap<
+        string,
+        { readonly sizeBytes: number; readonly mimeType?: string | undefined }
+      >;
     },
     verifiedTarget?: FolderDropTarget,
   ): boolean => {
@@ -3477,7 +3486,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return false;
     }
     const text = `${paths
-      .map((path) => (isLiteralPendingAnswer ? path : serializeComposerFileLink(path)))
+      .map((path) => {
+        const meta = options.largeFileMetaByPath?.get(path);
+        if (!isLiteralPendingAnswer && meta && shouldAttachByPath(meta.sizeBytes)) {
+          return formatLargeFilePromptReference(
+            createLargeFileAttachmentRef({
+              path,
+              sizeBytes: meta.sizeBytes,
+              mimeType: meta.mimeType,
+            }),
+          );
+        }
+        return isLiteralPendingAnswer ? path : serializeComposerFileLink(path);
+      })
       .join(" ")} `;
     const prompt = promptRef.current;
     const selection = options.selection ?? readLiveComposerSelection();
@@ -3517,12 +3538,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     const promptBeforeConvert = promptRef.current;
     const initialSelection = options.selection ?? readLiveComposerSelection();
+    const largeFileMetaByPath = new Map<
+      string,
+      { readonly sizeBytes: number; readonly mimeType?: string | undefined }
+    >();
+    for (const entry of entries) {
+      if (entry.file && shouldAttachByPath(entry.file.size)) {
+        largeFileMetaByPath.set(entry.path, {
+          sizeBytes: entry.file.size,
+          mimeType: entry.file.type || undefined,
+        });
+      }
+    }
     if (typeof target === "string") {
       const inserted = commitLocalFileFallbackPaths(
         entries.map((entry) => entry.path),
         {
           originTargetKey: options.originTargetKey,
           selection: initialSelection,
+          ...(largeFileMetaByPath.size > 0 ? { largeFileMetaByPath } : {}),
           ...(options.focus === undefined ? {} : { focus: options.focus }),
         },
         target,
@@ -3544,9 +3578,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         const paths = converted.filter((path): path is string => path !== null);
         const failedEntries = entries.filter((_, index) => converted[index] === null);
         if (paths.length === 0) return { insertedCount: 0, failedEntries };
+        const convertedLargeFileMetaByPath = new Map<
+          string,
+          { readonly sizeBytes: number; readonly mimeType?: string | undefined }
+        >();
+        for (let i = 0; i < converted.length; i += 1) {
+          const convertedPath = converted[i];
+          const sourceFile = entries[i]?.file;
+          if (convertedPath && sourceFile && shouldAttachByPath(sourceFile.size)) {
+            convertedLargeFileMetaByPath.set(convertedPath, {
+              sizeBytes: sourceFile.size,
+              mimeType: sourceFile.type || undefined,
+            });
+          }
+        }
         const selection = promptRef.current === promptBeforeConvert ? initialSelection : undefined;
         const inserted = commitLocalFileFallbackPathsStable(paths, {
           originTargetKey: options.originTargetKey,
+          ...(convertedLargeFileMetaByPath.size > 0
+            ? { largeFileMetaByPath: convertedLargeFileMetaByPath }
+            : {}),
           ...(selection === undefined ? {} : { selection }),
           ...(options.focus === undefined ? {} : { focus: options.focus }),
         });

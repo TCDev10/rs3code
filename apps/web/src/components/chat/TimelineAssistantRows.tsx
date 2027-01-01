@@ -19,7 +19,7 @@ import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
-import { McpAppGroupCard } from "./InteractiveCards";
+import { extractInlineQuestion, InlineQuestionCard, McpAppGroupCard } from "./InteractiveCards";
 import { ArtifactPanel } from "./ArtifactPanel";
 import { ClaudeArtifactCard } from "./ClaudeArtifactCard";
 import { McpAppFrame } from "./McpAppFrame";
@@ -49,6 +49,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     !row.message.streaming && !row.suppressEmptyResponse && text.trim().length === 0
       ? gt`(empty response)`
       : text;
+  const inlineQuestion =
+    !row.message.streaming && ctx.onSendAppMessage ? extractInlineQuestion(messageText) : null;
 
   return (
     <>
@@ -94,6 +96,17 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </AssistantCitationSource>
         </div>
+        {inlineQuestion && ctx.onSendAppMessage ? (
+          <div className="mt-2">
+            <InlineQuestionCard
+              question={inlineQuestion.question}
+              {...(inlineQuestion.options ? { options: inlineQuestion.options } : {})}
+              onAnswer={(answer) => {
+                void ctx.onSendAppMessage?.(answer);
+              }}
+            />
+          </div>
+        ) : null}
         {!row.showAssistantMeta &&
         !row.assistantMetaBelow &&
         row.projectedItem?.item.status === "interrupted" ? (

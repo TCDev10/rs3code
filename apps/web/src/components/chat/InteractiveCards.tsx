@@ -41,6 +41,32 @@ export function McpAppGroupCard(props: {
   );
 }
 
+export interface ParsedInlineQuestion {
+  readonly question: string;
+  readonly options?: ReadonlyArray<string>;
+}
+
+/**
+ * Extracts a structured inline question block from assistant markdown (` ```question ` fence).
+ */
+export function extractInlineQuestion(markdown: string): ParsedInlineQuestion | null {
+  const match = markdown.match(/```question\s*\r?\n([\s\S]*?)```/i);
+  if (!match) return null;
+  const raw = (match[1] ?? "").trim();
+  if (!raw) return null;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return null;
+  const question = lines[0] ?? "";
+  const options = lines
+    .slice(1)
+    .map((line) => line.replace(/^[-*]\s+/, "").trim())
+    .filter((line) => line.length > 0);
+  return options.length > 0 ? { question, options } : { question };
+}
+
 /**
  * Inline interactive question card inside the thread timeline.
  */
