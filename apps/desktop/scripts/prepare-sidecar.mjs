@@ -167,4 +167,19 @@ for (const cleanupTarget of [
   NodeFS.rmSync(NodePath.join(stageDir, cleanupTarget), { recursive: true, force: true });
 }
 
+const rustBinaryName = isWindows ? "rs3-server.exe" : "rs3-server";
+const rustCandidates = [
+  NodePath.join(repoRoot, "crates", "rs3-server", "target", "release", rustBinaryName),
+  NodePath.join(repoRoot, "crates", "rs3-server", "target", "debug", rustBinaryName),
+];
+const rustBinarySrc = rustCandidates.find((candidate) => NodeFS.existsSync(candidate));
+if (!rustBinarySrc) {
+  console.error(
+    `Missing built rs3-server binary. Checked: ${rustCandidates.join(", ")}. Build crates/rs3-server first.`,
+  );
+  process.exit(1);
+}
+NodeFS.copyFileSync(rustBinarySrc, NodePath.join(stageDir, rustBinaryName));
+console.log(`Bundled Rust sidecar binary from ${rustBinarySrc}`);
+
 console.log(`Prepared sidecar resources in ${stageDir}`);

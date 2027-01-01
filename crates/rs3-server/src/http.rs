@@ -120,6 +120,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/projects", get(projects_snapshot))
         .route("/api/projects/mutate", post(projects_mutate))
+        .route(
+            "/api/memories",
+            get(memories_list)
+                .post(memories_create)
+                .patch(memories_update)
+                .delete(memories_delete),
+        )
+        .route(
+            "/api/chat-projects",
+            get(chat_projects_list)
+                .post(chat_projects_create)
+                .patch(chat_projects_update)
+                .delete(chat_projects_delete),
+        )
         .merge(crate::orchestration_http::routes())
         .route("/api/attachments/upload/{*token}", post(attachment_upload))
         .route(
@@ -153,7 +167,126 @@ pub fn json_response(status: StatusCode, body: Value) -> Response {
 }
 
 async fn environment(State(state): State<Arc<AppState>>) -> Response {
-    json_response(StatusCode::OK, state.environment())
+    let mut env = state.environment();
+    if let Some(version) = env.get("serverVersion").cloned() {
+        env["version"] = version;
+    }
+    json_response(StatusCode::OK, env)
+}
+
+async fn memories_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload = serde_json::to_value(query).unwrap_or_else(|_| json!({}));
+    match crate::memories::list(&state, &payload) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn memories_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    match crate::memories::create(&state, &payload) {
+        Ok(val) => json_response(StatusCode::CREATED, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn memories_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    match crate::memories::update(&state, &payload) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn memories_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    match crate::memories::delete(&state, &payload) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn chat_projects_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    match crate::chat_projects::list(&state) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn chat_projects_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    match crate::chat_projects::create(&state, &payload) {
+        Ok(val) => json_response(StatusCode::CREATED, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn chat_projects_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    match crate::chat_projects::update(&state, &payload) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
+}
+
+async fn chat_projects_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if authenticate(&state, &headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    match crate::chat_projects::delete(&state, &payload) {
+        Ok(val) => json_response(StatusCode::OK, val),
+        Err(err) => json_response(StatusCode::BAD_REQUEST, json!({ "error": err })),
+    }
 }
 
 async fn desktop_readiness(

@@ -304,6 +304,13 @@ fn find_rust_server_binary(app: &AppHandle) -> Option<PathBuf> {
         candidates.push(
             resource_dir
                 .join("resources")
+                .join("server")
+                .join(binary_name),
+        );
+        candidates.push(resource_dir.join("server").join(binary_name));
+        candidates.push(
+            resource_dir
+                .join("resources")
                 .join("rust-server")
                 .join(binary_name),
         );

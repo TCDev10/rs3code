@@ -214,7 +214,7 @@ import {
 import { resolveLinkTarget } from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 import { IssueLinkPreview, IssueLinkPreviewFallback } from "./issue/IssueLinkPreview";
-import { InlineShellBlock } from "./chat/InlineShellBlock";
+import { InlineShellBlock, type InlineShellStatus } from "./chat/InlineShellBlock";
 import { MarkdownCodeBlock, SuspenseShikiCodeBlock } from "./chat/MarkdownCodeBlock";
 import { createMarkdownRenderer } from "./chat/markdownRenderer";
 import type { MarkdownExtensions, WordsHastOptions } from "../markdown/wordsHast";
@@ -2084,7 +2084,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       isClosedCodeFence(node, text, codeBlock.code) &&
       /^(?:bash|sh|shell|zsh|fish|powershell|pwsh|cmd|console)$/i.test(language)
     ) {
-      return <InlineShellBlock command={codeBlock.code.trim()} onRun={onRunShellCommand} />;
+      return <StatefulInlineShellBlock command={codeBlock.code.trim()} onRun={onRunShellCommand} />;
     }
     return (
       <MarkdownCodeBlock
@@ -2104,6 +2104,26 @@ const CHAT_MARKDOWN_COMPONENTS = {
     );
   },
 } satisfies MarkdownComponents;
+
+function StatefulInlineShellBlock({
+  command,
+  onRun,
+}: {
+  command: string;
+  onRun: (command: string) => void;
+}) {
+  const [status, setStatus] = useState<InlineShellStatus>("idle");
+  const handleRun = (cmd: string) => {
+    setStatus("running");
+    try {
+      onRun(cmd);
+      setStatus("completed");
+    } catch {
+      setStatus("failed");
+    }
+  };
+  return <InlineShellBlock command={command} status={status} onRun={handleRun} />;
+}
 
 function PreviewableMarkdownFence({
   code,

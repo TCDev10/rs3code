@@ -46,6 +46,7 @@ export function HtmlRenderFrame(props: {
   readonly threadRef: ScopedThreadRef | undefined;
   readonly onFullscreenChange?: (fullscreen: boolean) => void;
   readonly onSubmit?: (message: string, submission: HtmlRenderSubmission) => void;
+  readonly onSourceResolved?: (src: string) => void;
 }) {
   const gt = useGT();
   const { attachmentId, title } = props.htmlRender;
@@ -76,6 +77,7 @@ export function HtmlRenderFrame(props: {
   const assetUrl = useLongLivedAssetUrl(loaded === null ? props.environmentId : null, resource);
   if (loaded === null && assetUrl._tag === "Success") {
     setLoaded({ src: assetUrl.url, expiresAt: assetUrl.expiresAt });
+    props.onSourceResolved?.(assetUrl.url);
   }
   const src = loaded?.src ?? null;
   const failed = loaded === null && assetUrl._tag === "Failure";
@@ -83,6 +85,7 @@ export function HtmlRenderFrame(props: {
   const [expandedSrc, setExpandedSrc] = useState<string | null>(null);
   const [submittedLabel, setSubmittedLabel] = useState<string | null>(null);
   const { onFullscreenChange, onSubmit } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to iframe postMessage submissions while mounted
   useEffect(() => {
     if (!onSubmit) return;
     const handleMessage = (event: MessageEvent) => {
@@ -90,12 +93,12 @@ export function HtmlRenderFrame(props: {
       if (!iframeWindow || event.source !== iframeWindow) return;
       const submission = parseHtmlRenderSubmission(event.data);
       if (submission === null) return;
-      setSubmittedLabel(submission.label ?? "Sent");
+      setSubmittedLabel(submission.label ?? gt`Sent`);
       onSubmit(formatHtmlRenderSubmissionMessage(submission), submission);
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [onSubmit]);
+  }, [onSubmit, gt]);
   // Tied to the viewer's lifetime: unmounting while expanded must still release
   // the timeline's follow pin, which a close handler alone never reaches.
   const expanded = expandedSrc !== null;
@@ -124,7 +127,7 @@ export function HtmlRenderFrame(props: {
           />
           <div className="absolute end-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
             {submittedLabel !== null ? (
-              <span className="rounded bg-background/90 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground shadow-xs">
+              <span className="rounded bg-background/90 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground shadow-xs">
                 {submittedLabel}
               </span>
             ) : null}

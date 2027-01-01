@@ -366,6 +366,7 @@ import {
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { PlanModeToggle, type InteractionModeValue } from "./PlanModeToggle";
+import { applyPlanMode, readPlanMode, subscribeAppMode } from "~/lib/appMode";
 import { readStoredAppMode } from "~/lib/appMode";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
@@ -3147,14 +3148,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : composerControlsCollapsed
       ? 0
       : expandedControlsIconOnlyBlockCount;
-  const [quickInteractionMode, setQuickInteractionMode] = useState<InteractionModeValue>("default");
-  const isChatMode = readStoredAppMode() === "chat";
+  const [quickInteractionMode, setQuickInteractionMode] = useState<InteractionModeValue>(() =>
+    readPlanMode(),
+  );
+  const [appModeState, setAppModeState] = useState(() => readStoredAppMode());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to external rs3code:app-mode-change window event
+  useEffect(() => subscribeAppMode(setAppModeState), []);
+  const handleQuickInteractionModeChange = (next: InteractionModeValue) => {
+    setQuickInteractionMode(next);
+    applyPlanMode(next);
+  };
+  const isChatMode = appModeState === "chat";
   const composerControls = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       <div className="flex min-w-0 items-center gap-1.5">
         {isChatMode ? null : (
           <div data-plan-mode-toggle className="inline-flex shrink-0 items-center">
-            <PlanModeToggle value={quickInteractionMode} onChange={setQuickInteractionMode} />
+            <PlanModeToggle
+              value={quickInteractionMode}
+              onChange={handleQuickInteractionModeChange}
+            />
           </div>
         )}
         <ComposerControlsBar

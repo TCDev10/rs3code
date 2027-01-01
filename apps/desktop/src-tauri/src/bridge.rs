@@ -169,7 +169,8 @@ pub fn build_desktop_bridge_script(
     resolveSshHost: (host) => invoke("ssh_resolve_host", {{ host }}),
     requestSnapShotPermissions: () => Promise.resolve(),
     getSnapShotState: () => invoke("snapshot_get_state"),
-    setupSnapShot: () => invoke("snapshot_capture"),
+    setupSnapShot: () => invoke("snapshot_get_state"),
+    captureSnapShot: () => invoke("snapshot_capture"),
     previewSnapShotConfig: () => Promise.resolve(null),
     applySnapShotConfig: () => Promise.resolve({{ backupPath: null, warning: null }}),
     checkSnapShotShortcut: () => Promise.resolve({{ available: false, message: null }}),
@@ -247,7 +248,26 @@ pub fn build_desktop_bridge_script(
     checkForUpdate: () => invoke("update_check"),
     downloadUpdate: () => invoke("update_download"),
     installUpdate: () => invoke("update_install"),
-    onUpdateState: noopUnsub,
+    onUpdateState: (listener) => {{
+      if (typeof listener !== "function") return noop;
+      let active = true;
+      let unlistenFn = null;
+      const ev = window.__TAURI__ && window.__TAURI__.event;
+      if (ev && typeof ev.listen === "function") {{
+        ev.listen("update-state", (event) => {{
+          if (active && event && event.payload) {{
+            listener(event.payload);
+          }}
+        }}).then((fn) => {{
+          if (active) unlistenFn = fn;
+          else fn();
+        }}).catch(noop);
+      }}
+      return () => {{
+        active = false;
+        if (unlistenFn) unlistenFn();
+      }};
+    }},
     cliCommand: {{
       getState: () => Promise.resolve(disabledCliCommandState),
       install: () => Promise.resolve(disabledCliCommandState),
@@ -268,7 +288,10 @@ pub fn build_desktop_bridge_script(
       createTab: () => Promise.resolve(),
       closeTab: () => invoke("preview_close"),
       registerWebview: () => Promise.resolve(),
-      navigate: (url) => invoke("preview_navigate", {{ url: String(url || "") }}),
+      navigate: (arg1, arg2) => {{
+        const url = typeof arg2 === "string" ? arg2 : (typeof arg1 === "string" ? arg1 : (arg1 && arg1.url) || "");
+        return invoke("preview_navigate", {{ url: String(url) }});
+      }},
       goBack: () => Promise.resolve(),
       goForward: () => Promise.resolve(),
       refresh: () => Promise.resolve(),
@@ -292,7 +315,10 @@ pub fn build_desktop_bridge_script(
       onSelectionCaptured: noopUnsub,
       onAnnotationVoiceEvent: noopUnsub,
       setAnnotationVoiceState: () => Promise.resolve(),
-      setBounds: (bounds) => invoke("preview_set_bounds", {{ bounds }}),
+      setBounds: (arg1, arg2) => {{
+        const bounds = arg2 && typeof arg2 === "object" ? arg2 : arg1;
+        return invoke("preview_set_bounds", {{ bounds }});
+      }},
       hide: () => invoke("preview_hide"),
       // Safe no-ops for preview features the Tauri shell does not provide yet.
       setAudioMuted: () => Promise.resolve(),

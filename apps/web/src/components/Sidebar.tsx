@@ -3552,12 +3552,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 isTurnActive={false}
                 onCancel={() => {
                   setChatToCodeOpen(false);
+                  setAppMode("chat");
                   applyAppMode("chat");
                 }}
-                onConfirm={() => {
+                onConfirm={(choice) => {
                   setChatToCodeOpen(false);
                   setAppMode("code");
                   applyAppMode("code");
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(
+                      new CustomEvent("rs3code:chat-to-code-confirm", { detail: choice }),
+                    );
+                  }
                 }}
               />
             ) : null}

@@ -406,8 +406,24 @@ export function HtmlRenderTimelineRow({
   const ctx = use(TimelineRowCtx);
   const { onAppFullscreenChange } = ctx;
   const [artifactOpen, setArtifactOpen] = useState(false);
+  const [artifactSrc, setArtifactSrc] = useState<string | null>(null);
+  const [artifactContent, setArtifactContent] = useState<string>("");
   const onFullscreenChange = (fullscreen: boolean) => onAppFullscreenChange(row.id, fullscreen);
   const artifactTitle = row.htmlRender.title || gt`HTML Artifact`;
+
+  const openArtifactPanel = () => {
+    setArtifactOpen(true);
+    if (artifactSrc && artifactContent.length === 0) {
+      void fetch(artifactSrc)
+        .then((res) => (res.ok ? res.text() : ""))
+        .then((html) => {
+          if (html) setArtifactContent(html);
+        })
+        .catch(() => {
+          // Preview URL may have expired or be restricted.
+        });
+    }
+  };
 
   if (ctx.renderHtmlRender) {
     return <div className="min-w-0 px-1">{ctx.renderHtmlRender(row)}</div>;
@@ -420,6 +436,7 @@ export function HtmlRenderTimelineRow({
         htmlRender={row.htmlRender}
         threadRef={ctx.threadRef ?? undefined}
         onFullscreenChange={onFullscreenChange}
+        onSourceResolved={setArtifactSrc}
         {...(ctx.onSendAppMessage
           ? {
               onSubmit: (message: string) => {
@@ -428,7 +445,7 @@ export function HtmlRenderTimelineRow({
             }
           : {})}
       />
-      <ClaudeArtifactCard title={artifactTitle} kind="html" onOpen={() => setArtifactOpen(true)} />
+      <ClaudeArtifactCard title={artifactTitle} kind="html" onOpen={openArtifactPanel} />
       {artifactOpen ? (
         <div className="fixed inset-y-0 right-0 z-40 w-full max-w-2xl shadow-xl">
           <ArtifactPanel
@@ -436,7 +453,7 @@ export function HtmlRenderTimelineRow({
               id: row.htmlRender.attachmentId,
               title: artifactTitle,
               kind: "html",
-              versions: [{ version: 1, content: "" }],
+              versions: [{ version: 1, content: artifactContent }],
             }}
             onClose={() => setArtifactOpen(false)}
           />

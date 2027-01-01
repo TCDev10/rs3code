@@ -679,7 +679,7 @@ pub async fn uninstall_acp_binary(state: &AppState, payload: &Value) -> Result<V
     Ok(json!({ "agentId": agent_id, "removed": removed }))
 }
 
-pub(super) struct UrlAuth {
+pub(crate) struct UrlAuth {
     pub action: Value,
     pub accept: tokio::sync::oneshot::Sender<()>,
 }

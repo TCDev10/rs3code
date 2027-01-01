@@ -9,8 +9,13 @@
 export type AppMode = "code" | "chat";
 
 export const APP_MODE_STORAGE_KEY = "rs3code.appMode";
+export const APP_MODE_CHANGE_EVENT = "rs3code:app-mode-change";
+export const PLAN_MODE_STORAGE_KEY = "rs3code.planMode";
+export const PLAN_MODE_CHANGE_EVENT = "rs3code:plan-mode-change";
 /** Token threshold above which `Chat -> Code` offers an optional context summary. */
 export const CHAT_TO_CODE_SUMMARIZE_THRESHOLD_TOKENS = 16_000;
+
+export type PlanModeValue = "default" | "plan";
 
 export function parseAppMode(raw: string | null | undefined): AppMode {
   return raw === "chat" ? "chat" : "code";
@@ -37,6 +42,40 @@ export function applyAppMode(mode: AppMode): void {
     } catch {
       // Storage may be unavailable in restricted contexts.
     }
+    window.dispatchEvent(new CustomEvent<AppMode>(APP_MODE_CHANGE_EVENT, { detail: mode }));
+  }
+}
+
+export function subscribeAppMode(listener: (mode: AppMode) => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = (event: Event) => {
+    const custom = event as CustomEvent<AppMode>;
+    listener(parseAppMode(custom.detail));
+  };
+  window.addEventListener(APP_MODE_CHANGE_EVENT, handler);
+  return () => window.removeEventListener(APP_MODE_CHANGE_EVENT, handler);
+}
+
+export function readPlanMode(): PlanModeValue {
+  if (typeof window === "undefined") return "default";
+  try {
+    return window.localStorage.getItem(PLAN_MODE_STORAGE_KEY) === "plan" ? "plan" : "default";
+  } catch {
+    return "default";
+  }
+}
+
+export function applyPlanMode(mode: PlanModeValue): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.rs3PlanMode = mode;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(PLAN_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Storage may be unavailable in restricted contexts.
+    }
+    window.dispatchEvent(new CustomEvent<PlanModeValue>(PLAN_MODE_CHANGE_EVENT, { detail: mode }));
   }
 }
 

@@ -1364,6 +1364,6 @@ fn browse_filesystem(partial: &str, cwd: Option<&str>) -> Result<Value, String> 
     entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     Ok(json!({
         "parentPath": parent.to_string_lossy(),
-        "entries": entries.into_iter().map(|(name, fullPath)| json!({ "name": name, "fullPath": fullPath })).collect::<Vec<_>>(),
+        "entries": entries.into_iter().map(|(name, full_path)| json!({ "name": name, "fullPath": full_path })).collect::<Vec<_>>(),
     }))
 }

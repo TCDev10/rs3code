@@ -279,6 +279,15 @@ export class VoiceInputSession {
       },
       onStateChange: (state) => {
         if (this.disposed) return;
+        if (state.phase === "recording") {
+          this.dispatchConversationalVoiceEvent({ type: "start" });
+        } else if (state.phase === "transcribing") {
+          this.dispatchConversationalVoiceEvent({ type: "transcript-final" });
+        } else if (state.phase === "error") {
+          this.dispatchConversationalVoiceEvent({ type: "error" });
+        } else if (state.phase === "idle") {
+          this.dispatchConversationalVoiceEvent({ type: "stop" });
+        }
         const recordingStartedAt =
           state.phase !== "recording" ? null : (this.snapshot.recordingStartedAt ?? Date.now());
         this.publish({ ...this.snapshot, state, recordingStartedAt });

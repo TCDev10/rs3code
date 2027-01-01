@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, RunEvent, Theme, WebviewUrl,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, Theme, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -217,7 +217,9 @@ fn update_set_channel(app: AppHandle, state: tauri::State<'_, AppState>, channel
     let version = app.package_info().version.to_string();
     if let Ok(mut u) = state.updater.lock() {
         u.set_channel(&channel);
-        return u.state_json(&version, current_arch());
+        let next = u.state_json(&version, current_arch());
+        let _ = app.emit("update-state", &next);
+        return next;
     }
     serde_json::json!({ "enabled": false, "status": "error" })
 }
@@ -227,9 +229,11 @@ fn update_check(app: AppHandle, state: tauri::State<'_, AppState>) -> Value {
     let version = app.package_info().version.to_string();
     if let Ok(mut u) = state.updater.lock() {
         let checked = u.check_for_update(&version);
+        let next = u.state_json(&version, current_arch());
+        let _ = app.emit("update-state", &next);
         return serde_json::json!({
             "checked": checked,
-            "state": u.state_json(&version, current_arch()),
+            "state": next,
         });
     }
     serde_json::json!({ "checked": false, "state": { "enabled": false, "status": "error" } })
@@ -243,9 +247,11 @@ fn update_download(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<
         .lock()
         .map_err(|_| "Updater lock poisoned".to_string())?;
     let accepted = u.download_update(&state.app_data_dir)?;
+    let next = u.state_json(&version, current_arch());
+    let _ = app.emit("update-state", &next);
     Ok(serde_json::json!({
         "accepted": accepted,
-        "state": u.state_json(&version, current_arch()),
+        "state": next,
     }))
 }
 
@@ -257,9 +263,11 @@ fn update_install(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<V
         .lock()
         .map_err(|_| "Updater lock poisoned".to_string())?;
     let accepted = u.install_update()?;
+    let next = u.state_json(&version, current_arch());
+    let _ = app.emit("update-state", &next);
     Ok(serde_json::json!({
         "accepted": accepted,
-        "state": u.state_json(&version, current_arch()),
+        "state": next,
     }))
 }
 

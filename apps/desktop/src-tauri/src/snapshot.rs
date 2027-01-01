@@ -87,17 +87,51 @@ pub fn list_pending(app_data_dir: &Path) -> Vec<Value> {
     items
 }
 
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub fn read_snapshot(app_data_dir: &Path, id: &str) -> Result<Value, String> {
     if id.contains('/') || id.contains('\\') || id.contains("..") {
         return Err("Invalid snapshot id".to_string());
     }
     let path = snapshots_dir(app_data_dir).join(format!("{id}.png"));
     let bytes = fs::read(&path).map_err(|err| format!("Failed to read snapshot {id}: {err}"))?;
+    let encoded = base64_encode(&bytes);
     Ok(json!({
         "id": id,
         "mimeType": "image/png",
         "sizeBytes": bytes.len(),
         "path": path.to_string_lossy().into_owned(),
+        "dataUrl": format!("data:image/png;base64,{encoded}"),
     }))
 }
 
